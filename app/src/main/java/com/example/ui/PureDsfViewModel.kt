@@ -27,6 +27,7 @@ import com.example.data.StreamingPlatformRepository
 import com.example.data.UserCustomPlaylist
 import com.example.data.UserPlaylistStore
 import com.example.dsf.AudioBufferMode
+import com.example.dsf.AudioFocusMode
 import com.example.dsf.AudioFormatSupport
 import com.example.dsf.DspSettings
 import com.example.dsf.EocoEqPreset
@@ -762,8 +763,8 @@ class PureDsfViewModel(
         viewModelScope.launch { dspPreferences.setBackgroundThreadBoost(enabled) }
     }
 
-    fun setAudioFocusEnabled(enabled: Boolean) {
-        viewModelScope.launch { dspPreferences.setAudioFocusEnabled(enabled) }
+    fun setAudioFocusMode(mode: AudioFocusMode) {
+        viewModelScope.launch { dspPreferences.setAudioFocusMode(mode) }
     }
 
     fun setPlaybackQuality(quality: PlaybackQualityPreference) {
@@ -933,7 +934,7 @@ class PureDsfViewModel(
             dspPreferences.setUsbExclusiveMode(false)
             dspPreferences.setAntiStutterBuffer(true)
             dspPreferences.setBackgroundThreadBoost(true)
-            dspPreferences.setAudioFocusEnabled(true)
+            dspPreferences.setAudioFocusMode(AudioFocusMode.NONE)
             controls.update { it.copy(statusMessage = "已恢复默认参考级音频参数。") }
         }
     }

@@ -55,6 +55,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.LightBackgroundPreset
+import com.example.dsf.AudioFocusMode
 import com.example.dsf.DspSettings
 import com.example.dsf.EocoEqSettings
 import com.example.dsf.OutputBitFormat
@@ -83,7 +84,7 @@ fun SettingsScreen(
     onToggleUsbExclusive: (Boolean) -> Unit,
     onToggleAntiStutter: (Boolean) -> Unit,
     onToggleBackgroundBoost: (Boolean) -> Unit,
-    onToggleAudioFocus: (Boolean) -> Unit = {},
+    onSelectAudioFocusMode: (AudioFocusMode) -> Unit = {},
     onToggleDarkTheme: (Boolean) -> Unit,
     lightBackgroundPreset: LightBackgroundPreset = LightBackgroundPreset.PURE_WHITE,
     lightBackgroundImagePath: String? = null,
@@ -150,11 +151,12 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
+                        val eqActive = !eocoEqSettings.isEffectivelyBypassed()
                         Box(
                             modifier = Modifier
                                 .size(38.dp)
                                 .background(
-                                    if (eocoEqSettings.enabled) {
+                                    if (eqActive) {
                                         BlushPink.copy(alpha = 0.18f)
                                     } else {
                                         MaterialTheme.colorScheme.surfaceContainerHigh
@@ -166,7 +168,7 @@ fun SettingsScreen(
                             Icon(
                                 imageVector = AppIcons.Equalizer,
                                 contentDescription = null,
-                                tint = if (eocoEqSettings.enabled) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                tint = if (eqActive) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp),
                             )
                         }
@@ -177,13 +179,13 @@ fun SettingsScreen(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = if (eocoEqSettings.enabled) {
-                                    "EocoEQ · ${eocoEqSettings.preset.label}"
-                                } else {
-                                    "EocoEQ · 已旁路"
+                                text = when {
+                                    eqActive -> "EocoEQ · ${eocoEqSettings.preset.label}"
+                                    eocoEqSettings.enabled -> "EocoEQ · 全 0 真旁路"
+                                    else -> "EocoEQ · 已旁路"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (eocoEqSettings.enabled) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = if (eqActive) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -244,7 +246,7 @@ fun SettingsScreen(
                             )
                             val bitSummary = if (dspSettings.outputBitFormat == OutputBitFormat.FLOAT_32) "32-bit 浮点" else "16-bit TPDF"
                             Text(
-                                text = "${dspSettings.targetSampleRate.label} · $bitSummary",
+                                text = "$bitSummary · ${dspSettings.stereoMode.label} · ${dspSettings.bufferMode.label}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -293,13 +295,51 @@ fun SettingsScreen(
                         testTag = "settings_usb_exclusive_switch",
                     )
 
-                    CompactSwitchRow(
-                        title = "系统音频焦点 (AudioFocus)",
-                        subtitle = "切歌/来电自动暂停或降低音量，停止时释放焦点",
-                        checked = dspSettings.audioFocusEnabled,
-                        onCheckedChange = onToggleAudioFocus,
-                        testTag = "settings_audio_focus_switch",
-                    )
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "系统音频焦点 (AudioFocus)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = dspSettings.audioFocusMode.subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            AudioFocusMode.entries.forEach { mode ->
+                                val selected = dspSettings.audioFocusMode == mode
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onSelectAudioFocusMode(mode) },
+                                    shape = RectangleShape,
+                                    label = {
+                                        Text(
+                                            text = mode.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = BlushPink.copy(alpha = 0.22f),
+                                        selectedLabelColor = BlushPink,
+                                    ),
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = selected,
+                                        selectedBorderColor = BlushPink,
+                                        borderColor = MaterialTheme.colorScheme.outlineVariant,
+                                    ),
+                                    modifier = Modifier.testTag("settings_audio_focus_${mode.name.lowercase()}"),
+                                )
+                            }
+                        }
+                    }
 
                     CompactSwitchRow(
                         title = "后台抗抖动缓冲",

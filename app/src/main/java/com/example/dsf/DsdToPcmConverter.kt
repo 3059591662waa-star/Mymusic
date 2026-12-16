@@ -1,13 +1,13 @@
 package com.example.dsf
 
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
-import kotlin.random.Random
 
 enum class TargetSampleRateSetting(val label: String, val base44kHz: Int?, val base48kHz: Int?) {
     AUTO("自适应 (最佳)", null, null),
@@ -42,8 +42,14 @@ enum class StereoOutputMode(val label: String, val subtitle: String) {
 }
 
 enum class AudioBufferMode(val label: String, val multiplier: Int) {
-    LOW_LATENCY("低延迟 (2x)", 2),
-    HIGH_STABILITY("抗抖动高缓冲 (4x)", 4),
+    LOW_LATENCY("低延迟 (4x)", 4),
+    HIGH_STABILITY("抗抖动高缓冲 (8x)", 8),
+}
+
+enum class AudioFocusMode(val label: String, val subtitle: String) {
+    NONE("不请求焦点", "完全不影响其他应用音量，支持自由混音"),
+    TRANSIENT_MAY_DUCK("允许混音 (May Duck)", "请求 AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK 允许系统混音"),
+    GAIN("独占焦点 (Gain)", "接管系统音频焦点，来电或切歌时自动暂停或降音"),
 }
 
 data class DspSettings(
@@ -60,7 +66,7 @@ data class DspSettings(
     val usbExclusiveMode: Boolean = false,
     val antiStutterBufferEnabled: Boolean = true,
     val backgroundThreadBoost: Boolean = true,
-    val audioFocusEnabled: Boolean = true,
+    val audioFocusMode: AudioFocusMode = AudioFocusMode.NONE,
 )
 
 /**
@@ -90,6 +96,23 @@ class DsdToPcmConverter(
     private var cfStateL = 0f
     private var cfStateR = 0f
     private val cfAlpha: Float
+    private var ditherSeed: Int = 0x13579BDF
+    private lateinit var peakLimiter: PurePeakLimiter
+
+    private fun nextDitherUnit(): Float {
+        var x = ditherSeed
+        x = x xor (x shl 13)
+        x = x xor (x ushr 17)
+        x = x xor (x shl 5)
+        ditherSeed = x
+        val r1 = ((x ushr 8) and 0xFFFF) / 65535.0f
+        x = x xor (x shl 13)
+        x = x xor (x ushr 17)
+        x = x xor (x shl 5)
+        ditherSeed = x
+        val r2 = ((x ushr 8) and 0xFFFF) / 65535.0f
+        return r1 - r2
+    }
 
     init {
         val is48kFamily = (dsdSampleRateHz % 48_000 == 0) && (dsdSampleRateHz % 44_100 != 0)
@@ -111,6 +134,7 @@ class DsdToPcmConverter(
         outputSampleRateHz = (dsdSampleRateHz / (bytesPerStep * 8)).coerceIn(22_050, 384_000)
 
         cfAlpha = (1.0 - exp(-2.0 * PI * 700.0 / outputSampleRateHz)).toFloat().coerceIn(0.01f, 0.5f)
+        peakLimiter = PurePeakLimiter(outputSampleRateHz)
 
         filterBytes = (bytesPerStep * 4).coerceIn(16, 64)
         val numTaps = filterBytes * 8
@@ -186,6 +210,7 @@ class DsdToPcmConverter(
         }
         cfStateL = 0f
         cfStateR = 0f
+        peakLimiter.reset()
     }
 
     fun convertInterleavedBlock(
@@ -201,7 +226,6 @@ class DsdToPcmConverter(
         val fBytes = filterBytes
         val stepBytes = bytesPerStep
         val totalGain = baseSacdGain * 10.0.pow(preampGainDb / 20.0).toFloat()
-        val useLimiter = softLimiterEnabled
 
         var outIdx = 0
         for (step in 0 until steps) {
@@ -226,14 +250,8 @@ class DsdToPcmConverter(
                     if (idx == fBytes) idx = 0
                 }
 
-                var sample = sum * totalGain
-                if (useLimiter) {
-                    if (sample > 0.90f || sample < -0.90f) {
-                        sample = tanh(sample.toDouble()).toFloat()
-                    }
-                } else {
-                    sample = sample.coerceIn(-1.0f, 1.0f)
-                }
+                val scaled = sum * totalGain
+                val sample = if (scaled.isFinite()) scaled else 0f
 
                 if (outIdx < outPcm.size) {
                     outPcm[outIdx++] = sample
@@ -251,7 +269,9 @@ class DsdToPcmConverter(
         channelBalance: Float,
     ) {
         if (outputChannels != 2) {
-            // Mono source: balance doesn't apply meaningfully, keep as-is
+            for (i in 0 until floatCount) {
+                if (!stereoBuffer[i].isFinite()) stereoBuffer[i] = 0f
+            }
             return
         }
 
@@ -260,21 +280,19 @@ class DsdToPcmConverter(
 
         var i = 0
         while (i + 1 < floatCount) {
-            var l = stereoBuffer[i]
-            var r = stereoBuffer[i + 1]
+            var l = if (stereoBuffer[i].isFinite()) stereoBuffer[i] else 0f
+            var r = if (stereoBuffer[i + 1].isFinite()) stereoBuffer[i + 1] else 0f
 
             when (stereoMode) {
                 StereoOutputMode.STEREO -> Unit
                 StereoOutputMode.HEADPHONE_CROSSFEED -> {
                     cfStateL += cfAlpha * (l - cfStateL)
                     cfStateR += cfAlpha * (r - cfStateR)
-                    val newL = (l * 0.86f + cfStateR * 0.28f).coerceIn(-1f, 1f)
-                    val newR = (r * 0.86f + cfStateL * 0.28f).coerceIn(-1f, 1f)
-                    l = newL
-                    r = newR
+                    l = l * 0.86f + cfStateR * 0.28f
+                    r = r * 0.86f + cfStateL * 0.28f
                 }
                 StereoOutputMode.MONO_SUM -> {
-                    val m = ((l + r) * 0.5f).coerceIn(-1f, 1f)
+                    val m = (l + r) * 0.5f
                     l = m
                     r = m
                 }
@@ -285,17 +303,28 @@ class DsdToPcmConverter(
                 }
             }
 
-            stereoBuffer[i] = (l * leftGain).coerceIn(-1f, 1f)
-            stereoBuffer[i + 1] = (r * rightGain).coerceIn(-1f, 1f)
+            stereoBuffer[i] = l * leftGain
+            stereoBuffer[i + 1] = r * rightGain
             i += 2
         }
+    }
+
+    fun applyFinalSafetyCeiling(
+        buffer: FloatArray,
+        floatCount: Int,
+        channels: Int,
+        softLimiterEnabled: Boolean,
+    ) {
+        val ceiling = if (softLimiterEnabled) 0.950f else 0.992f
+        peakLimiter.process(buffer, floatCount, channels, ceiling)
     }
 
     fun quantizeTo16BitTpdf(srcFloat: FloatArray, floatCount: Int, dstShort: ShortArray) {
         val scale = 32767.0f
         for (i in 0 until floatCount) {
-            val tpdfDither = (Random.nextFloat() - Random.nextFloat())
-            val scaled = (srcFloat[i] * scale) + tpdfDither
+            val raw = srcFloat[i]
+            val safe = if (raw.isFinite()) raw.coerceIn(-1.0f, 1.0f) else 0f
+            val scaled = (safe * scale) + nextDitherUnit()
             dstShort[i] = scaled.toInt().coerceIn(-32768, 32767).toShort()
         }
     }
@@ -323,29 +352,44 @@ class PcmPostProcessor(sampleRateHz: Int) {
     private val cfAlpha: Float = (1.0 - exp(-2.0 * PI * 700.0 / sampleRateHz.coerceAtLeast(8000)))
         .toFloat()
         .coerceIn(0.01f, 0.5f)
+    private val fadeInTotalFrames: Int = (sampleRateHz / 200).coerceIn(64, 512)
+    private var fadeInFramePos: Int = 0
+    private var ditherSeed: Int = 0x2468ACE1
+    private val peakLimiter = PurePeakLimiter(sampleRateHz)
+
+    private fun nextDitherUnit(): Float {
+        var x = ditherSeed
+        x = x xor (x shl 13)
+        x = x xor (x ushr 17)
+        x = x xor (x shl 5)
+        ditherSeed = x
+        val r1 = ((x ushr 8) and 0xFFFF) / 65535.0f
+        x = x xor (x shl 13)
+        x = x xor (x ushr 17)
+        x = x xor (x shl 5)
+        ditherSeed = x
+        val r2 = ((x ushr 8) and 0xFFFF) / 65535.0f
+        return r1 - r2
+    }
 
     fun reset() {
         cfStateL = 0f
         cfStateR = 0f
+        fadeInFramePos = 0
+        peakLimiter.reset()
     }
 
     fun applyGainAndLimiter(
         buffer: FloatArray,
         floatCount: Int,
         preampGainDb: Float,
-        softLimiterEnabled: Boolean,
+        @Suppress("UNUSED_PARAMETER") softLimiterEnabled: Boolean,
     ) {
-        val gain = 10.0.pow(preampGainDb / 20.0).toFloat()
+        val hasPreamp = abs(preampGainDb) >= 0.01f
+        val gain = if (hasPreamp) 10.0.pow(preampGainDb / 20.0).toFloat() else 1.0f
         for (i in 0 until floatCount) {
-            var sample = buffer[i] * gain
-            if (softLimiterEnabled) {
-                if (sample > 0.90f || sample < -0.90f) {
-                    sample = tanh(sample.toDouble()).toFloat()
-                }
-            } else {
-                sample = sample.coerceIn(-1.0f, 1.0f)
-            }
-            buffer[i] = sample
+            val raw = buffer[i]
+            buffer[i] = if (raw.isFinite()) (if (hasPreamp) raw * gain else raw) else 0f
         }
     }
 
@@ -356,28 +400,36 @@ class PcmPostProcessor(sampleRateHz: Int) {
         stereoMode: StereoOutputMode,
         channelBalance: Float,
     ) {
-        if (outputChannels != 2) return
+        if (outputChannels != 2) {
+            if (fadeInFramePos < fadeInTotalFrames) {
+                for (i in 0 until floatCount) {
+                    val ramp = (fadeInFramePos.toFloat() / fadeInTotalFrames).coerceIn(0f, 1f)
+                    val s = stereoBuffer[i]
+                    stereoBuffer[i] = if (s.isFinite()) s * ramp else 0f
+                    if (fadeInFramePos < fadeInTotalFrames) fadeInFramePos++
+                }
+            }
+            return
+        }
 
         val leftGain = (1.0f - channelBalance.coerceAtLeast(0f)).coerceIn(0f, 1f)
         val rightGain = (1.0f + channelBalance.coerceAtMost(0f)).coerceIn(0f, 1f)
 
         var i = 0
         while (i + 1 < floatCount) {
-            var l = stereoBuffer[i]
-            var r = stereoBuffer[i + 1]
+            var l = if (stereoBuffer[i].isFinite()) stereoBuffer[i] else 0f
+            var r = if (stereoBuffer[i + 1].isFinite()) stereoBuffer[i + 1] else 0f
 
             when (stereoMode) {
                 StereoOutputMode.STEREO -> Unit
                 StereoOutputMode.HEADPHONE_CROSSFEED -> {
                     cfStateL += cfAlpha * (l - cfStateL)
                     cfStateR += cfAlpha * (r - cfStateR)
-                    val newL = (l * 0.86f + cfStateR * 0.28f).coerceIn(-1f, 1f)
-                    val newR = (r * 0.86f + cfStateL * 0.28f).coerceIn(-1f, 1f)
-                    l = newL
-                    r = newR
+                    l = l * 0.86f + cfStateR * 0.28f
+                    r = r * 0.86f + cfStateL * 0.28f
                 }
                 StereoOutputMode.MONO_SUM -> {
-                    val m = ((l + r) * 0.5f).coerceIn(-1f, 1f)
+                    val m = (l + r) * 0.5f
                     l = m
                     r = m
                 }
@@ -388,18 +440,173 @@ class PcmPostProcessor(sampleRateHz: Int) {
                 }
             }
 
-            stereoBuffer[i] = (l * leftGain).coerceIn(-1f, 1f)
-            stereoBuffer[i + 1] = (r * rightGain).coerceIn(-1f, 1f)
+            val ramp = if (fadeInFramePos < fadeInTotalFrames) {
+                val g = fadeInFramePos.toFloat() / fadeInTotalFrames
+                fadeInFramePos++
+                g
+            } else {
+                1.0f
+            }
+
+            stereoBuffer[i] = l * leftGain * ramp
+            stereoBuffer[i + 1] = r * rightGain * ramp
             i += 2
         }
+    }
+
+    fun applyFinalSafetyCeiling(
+        buffer: FloatArray,
+        floatCount: Int,
+        softLimiterEnabled: Boolean,
+        channels: Int = 2,
+    ) {
+        val ceiling = if (softLimiterEnabled) 0.950f else 0.992f
+        peakLimiter.process(buffer, floatCount, channels, ceiling)
     }
 
     fun quantizeTo16BitTpdf(srcFloat: FloatArray, floatCount: Int, dstShort: ShortArray) {
         val scale = 32767.0f
         for (i in 0 until floatCount) {
-            val tpdfDither = (Random.nextFloat() - Random.nextFloat())
-            val scaled = (srcFloat[i] * scale) + tpdfDither
+            val raw = srcFloat[i]
+            val safe = if (raw.isFinite()) raw.coerceIn(-1.0f, 1.0f) else 0f
+            val scaled = (safe * scale) + nextDitherUnit()
             dstShort[i] = scaled.toInt().coerceIn(-32768, 32767).toShort()
         }
+    }
+}
+
+/**
+ * Pure transparent envelope peak limiter:
+ * - Strictly 1:1 unity gain (no compression, no waveshaping) whenever signal peaks <= ceiling.
+ * - Smoothly attenuates transient overs above ceiling with instant peak-tracking attack
+ *   and gentle ~80ms exponential release, eliminating harmonic distortion and hard clipping.
+ */
+class PurePeakLimiter(sampleRateHz: Int) {
+    private val releaseCoeff: Float = exp(-1.0 / (0.080 * sampleRateHz.coerceAtLeast(8000))).toFloat()
+    private var envelopeGain: Float = 1.0f
+
+    fun reset() {
+        envelopeGain = 1.0f
+    }
+
+    fun process(
+        buffer: FloatArray,
+        floatCount: Int,
+        channels: Int,
+        ceiling: Float,
+    ) {
+        if (floatCount <= 0) return
+        val ch = channels.coerceAtLeast(1)
+        var i = 0
+        while (i < floatCount) {
+            var framePeak = 0f
+            val end = (i + ch).coerceAtMost(floatCount)
+            for (c in i until end) {
+                val raw = buffer[c]
+                if (!raw.isFinite()) {
+                    buffer[c] = 0f
+                } else {
+                    val a = abs(raw)
+                    if (a > framePeak) framePeak = a
+                }
+            }
+
+            val neededGain = if (framePeak > ceiling && framePeak > 1e-6f) {
+                (ceiling / framePeak).coerceIn(0.01f, 1.0f)
+            } else {
+                1.0f
+            }
+
+            envelopeGain = if (neededGain < envelopeGain) {
+                neededGain
+            } else {
+                1.0f - releaseCoeff * (1.0f - envelopeGain)
+            }
+
+            if (envelopeGain < 0.99999f) {
+                for (c in i until end) {
+                    buffer[c] = (buffer[c] * envelopeGain).coerceIn(-0.999f, 0.999f)
+                }
+            } else if (framePeak > 0.999f) {
+                for (c in i until end) {
+                    buffer[c] = buffer[c].coerceIn(-0.999f, 0.999f)
+                }
+            }
+            i += ch
+        }
+    }
+}
+
+/**
+ * Stateful multi-channel linear resampler used whenever hardware AudioTrack forces
+ * a different sample rate than the upstream decoder so Decoder -> DSP/EQ -> AudioTrack stay locked.
+ */
+class InterleavedLinearResampler(
+    private val inputRateHz: Int,
+    private val outputRateHz: Int,
+    private val channels: Int,
+) {
+    private val step = inputRateHz.toDouble() / outputRateHz.toDouble().coerceAtLeast(1.0)
+    private var phase = 0.0
+    private val prevFrame = FloatArray(channels.coerceAtLeast(1))
+    private var hasPrev = false
+
+    fun reset() {
+        phase = 0.0
+        prevFrame.fill(0f)
+        hasPrev = false
+    }
+
+    fun resample(
+        src: FloatArray,
+        srcFloatCount: Int,
+        ensureCapacity: (Int) -> FloatArray,
+    ): Int {
+        val ch = channels.coerceAtLeast(1)
+        val inFrames = srcFloatCount / ch
+        if (inFrames <= 0) return 0
+        if (inputRateHz == outputRateHz) {
+            val out = ensureCapacity(srcFloatCount)
+            System.arraycopy(src, 0, out, 0, srcFloatCount)
+            return srcFloatCount
+        }
+
+        val estimatedOutFrames = ((inFrames / step).toInt() + 8).coerceAtLeast(16)
+        val out = ensureCapacity(estimatedOutFrames * ch)
+        var outIdx = 0
+
+        if (!hasPrev) {
+            for (c in 0 until ch) prevFrame[c] = src[c]
+            hasPrev = true
+        }
+
+        while (phase < inFrames.toDouble()) {
+            val idx0 = kotlin.math.floor(phase).toInt()
+            val frac = (phase - idx0).toFloat()
+            if (idx0 < 0) {
+                for (c in 0 until ch) {
+                    val s0 = prevFrame[c]
+                    val s1 = src[c]
+                    out[outIdx++] = s0 + (s1 - s0) * (1.0f + frac)
+                }
+            } else if (idx0 + 1 < inFrames) {
+                val base0 = idx0 * ch
+                val base1 = (idx0 + 1) * ch
+                for (c in 0 until ch) {
+                    val s0 = src[base0 + c]
+                    val s1 = src[base1 + c]
+                    out[outIdx++] = s0 + (s1 - s0) * frac
+                }
+            } else {
+                // Need next block's frame 0 for exact boundary interpolation; stop cleanly and carry prevFrame
+                break
+            }
+            phase += step
+        }
+
+        val lastBase = (inFrames - 1) * ch
+        for (c in 0 until ch) prevFrame[c] = src[lastBase + c]
+        phase -= inFrames.toDouble()
+        return outIdx
     }
 }

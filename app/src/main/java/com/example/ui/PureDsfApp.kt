@@ -905,7 +905,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                 onToggleUsbExclusive = viewModel::setUsbExclusiveMode,
                                                 onToggleAntiStutter = viewModel::setAntiStutterBuffer,
                                                 onToggleBackgroundBoost = viewModel::setBackgroundThreadBoost,
-                                                onToggleAudioFocus = viewModel::setAudioFocusEnabled,
+                                                onSelectAudioFocusMode = viewModel::setAudioFocusMode,
                                                 onToggleDarkTheme = viewModel::setDarkTheme,
                                                 lightBackgroundPreset = lightBackgroundPreset,
                                                 lightBackgroundImagePath = lightBackgroundImagePath,

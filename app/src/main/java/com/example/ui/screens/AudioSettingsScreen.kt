@@ -155,6 +155,10 @@ fun AudioSettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            val currentTrack = playerState.currentTrack
+            val isNonDsdPlaying = currentTrack != null && !currentTrack.isDsd
+            val isDsdPlaying = currentTrack?.isDsd == true
+
             // 输出设备实时状态
             Surface(
                 shape = RectangleShape,
@@ -182,14 +186,21 @@ fun AudioSettingsScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         val outInfo = if (playerState.outputPcmSampleRateHz > 0) {
+                            val bitLabel = if (playerState.outputBitFormat == OutputBitFormat.FLOAT_32) "32-bit 浮点" else "16-bit TPDF"
+                            val pathLabel = when {
+                                isDsdPlaying -> "DSD 解码生效"
+                                isNonDsdPlaying -> "非 DSD · DSD 项已旁路"
+                                else -> "DSP 管线已对齐"
+                            }
                             String.format(
                                 Locale.US,
-                                "实时输出 %.1f kHz · %s",
+                                "实时输出 %.1f kHz · %s · %s",
                                 playerState.outputPcmSampleRateHz / 1000.0,
-                                if (playerState.outputBitFormat == OutputBitFormat.FLOAT_32) "32-bit 浮点" else "16-bit TPDF",
+                                bitLabel,
+                                pathLabel,
                             )
                         } else {
-                            "待机中 · 支持 DSD / FLAC / WAV / MP3 实时 DSP"
+                            "待机中 · 采样率全程同步，DSD 设置仅对 DSF/DFF 生效"
                         }
                         Text(
                             text = outInfo,
@@ -213,7 +224,7 @@ fun AudioSettingsScreen(
                 }
             }
 
-            // 采样率与声场
+            // 通用音频输出设置（对所有音频格式生效）
             Surface(
                 shape = RectangleShape,
                 color = MaterialTheme.colorScheme.surfaceContainer,
@@ -224,33 +235,18 @@ fun AudioSettingsScreen(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text("目标采样率", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        TargetSampleRateSetting.entries.forEach { setting ->
-                            val selected = dspSettings.targetSampleRate == setting
-                            FilterChip(
-                                selected = selected,
-                                onClick = { onSelectSampleRate(setting) },
-                                shape = RectangleShape,
-                                label = { Text(setting.label, style = MaterialTheme.typography.labelMedium) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                                    selectedLabelColor = BlushPink,
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selected,
-                                    selectedBorderColor = BlushPink,
-                                    borderColor = MaterialTheme.colorScheme.outlineVariant,
-                                ),
-                            )
-                        }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "通用音频输出",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "对本地与在线全部音频格式生效",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                     Text("声场模式", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                     FlowRow(
@@ -277,20 +273,35 @@ fun AudioSettingsScreen(
                             )
                         }
                     }
-                }
-            }
 
-            // 位深、电平与声道平衡
-            Surface(
-                shape = RectangleShape,
-                color = MaterialTheme.colorScheme.surfaceContainer,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+                    Text("音频缓冲策略", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        AudioBufferMode.entries.forEach { mode ->
+                            val selected = dspSettings.bufferMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSelectBufferMode(mode) },
+                                shape = RectangleShape,
+                                label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = BlushPink.copy(alpha = 0.22f),
+                                    selectedLabelColor = BlushPink,
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    selectedBorderColor = BlushPink,
+                                    borderColor = MaterialTheme.colorScheme.outlineVariant,
+                                ),
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                     AudioSwitchRow(
                         title = "32-bit 浮点高精度输出",
                         subtitle = "关闭则启用 16-bit TPDF 抖动量化",
@@ -302,14 +313,8 @@ fun AudioSettingsScreen(
                         },
                     )
                     AudioSwitchRow(
-                        title = "+6 dB SACD 电平补偿",
-                        subtitle = "对齐 DSD 与 PCM 响度差异",
-                        checked = dspSettings.sacdGainBoost6Db,
-                        onCheckedChange = onToggleSacdGain,
-                    )
-                    AudioSwitchRow(
-                        title = "模拟软削波限幅保护",
-                        subtitle = "防止高增益 DSD 输出削波爆音",
+                        title = "温和峰值限幅保护",
+                        subtitle = "阈值内 1:1 原声无损直通，仅对过载瞬态峰值平滑衰减",
                         checked = dspSettings.softLimiterEnabled,
                         onCheckedChange = onToggleSoftLimiter,
                     )
@@ -364,17 +369,92 @@ fun AudioSettingsScreen(
                 }
             }
 
-            // 高级 DSD 滤波与缓冲
+            // DSD 专用解码设置（仅对 DSD 音频生效）
             Surface(
                 shape = RectangleShape,
                 color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.testTag("audio_settings_dsd_section"),
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "DSD 专用解码设置",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        val statusBadge = when {
+                            isDsdPlaying -> "DSD 生效中"
+                            isNonDsdPlaying -> "非 DSD · 已旁路"
+                            else -> "仅对 DSD 生效"
+                        }
+                        val badgeColor = when {
+                            isDsdPlaying -> BlushPink
+                            isNonDsdPlaying -> SignalTeal
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Surface(
+                            shape = RectangleShape,
+                            color = badgeColor.copy(alpha = 0.14f),
+                        ) {
+                            Text(
+                                text = statusBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = badgeColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "仅对 DSF / DFF 等 1-Bit DSD 音频生效，不对 FLAC / MP3 / WAV / 在线流媒体生效",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Text("DSD 目标采样率", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        TargetSampleRateSetting.entries.forEach { setting ->
+                            val selected = dspSettings.targetSampleRate == setting
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSelectSampleRate(setting) },
+                                shape = RectangleShape,
+                                label = { Text(setting.label, style = MaterialTheme.typography.labelMedium) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = BlushPink.copy(alpha = 0.22f),
+                                    selectedLabelColor = BlushPink,
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    selectedBorderColor = BlushPink,
+                                    borderColor = MaterialTheme.colorScheme.outlineVariant,
+                                ),
+                            )
+                        }
+                    }
+
+                    AudioSwitchRow(
+                        title = "+6 dB SACD 电平补偿",
+                        subtitle = "仅用于补偿 DSD 6 dB 调制电平，不影响非 DSD 音频",
+                        checked = dspSettings.sacdGainBoost6Db,
+                        onCheckedChange = onToggleSacdGain,
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -384,7 +464,7 @@ fun AudioSettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = "高级 DSD 滤波窗与缓冲策略",
+                            text = "DSD 超声波 FIR 滤波与窗函数",
                             style = MaterialTheme.typography.labelLarge,
                             color = BlushPink,
                             fontWeight = FontWeight.SemiBold,
@@ -436,32 +516,6 @@ fun AudioSettingsScreen(
                                         onClick = { onSelectFirWindow(win) },
                                         shape = RectangleShape,
                                         label = { Text(win.label, style = MaterialTheme.typography.labelSmall) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                                            selectedLabelColor = BlushPink,
-                                        ),
-                                        border = FilterChipDefaults.filterChipBorder(
-                                            enabled = true,
-                                            selected = selected,
-                                            selectedBorderColor = BlushPink,
-                                            borderColor = MaterialTheme.colorScheme.outlineVariant,
-                                        ),
-                                    )
-                                }
-                            }
-
-                            Text("音频缓冲策略", style = MaterialTheme.typography.labelMedium)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                AudioBufferMode.entries.forEach { mode ->
-                                    val selected = dspSettings.bufferMode == mode
-                                    FilterChip(
-                                        selected = selected,
-                                        onClick = { onSelectBufferMode(mode) },
-                                        shape = RectangleShape,
-                                        label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) },
                                         colors = FilterChipDefaults.filterChipColors(
                                             selectedContainerColor = BlushPink.copy(alpha = 0.22f),
                                             selectedLabelColor = BlushPink,

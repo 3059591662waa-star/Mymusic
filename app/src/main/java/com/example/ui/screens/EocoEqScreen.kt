@@ -114,10 +114,10 @@ fun EocoEqScreen(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = if (eocoEqSettings.enabled) {
-                                "${eocoEqSettings.preset.label} · 10 段参量曲线"
-                            } else {
-                                "已旁路 · 原声直通"
+                            text = when {
+                                !eocoEqSettings.enabled -> "已关闭 · 原声直通"
+                                eocoEqSettings.isEffectivelyBypassed() -> "全 0 参数 · 原声真旁路直通"
+                                else -> "${eocoEqSettings.preset.label} · 10 段参量曲线 (低 Q 平滑)"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,

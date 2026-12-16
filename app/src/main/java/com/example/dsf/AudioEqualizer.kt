@@ -3,11 +3,11 @@ package com.example.dsf
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
-import kotlin.math.tanh
 
 val EOCO_EQ_BAND_LABELS = listOf(
     "31Hz",
@@ -185,11 +185,23 @@ data class EocoEqSettings(
     val bassBoost: Float = 0f,
     val clarityBoost: Float = 0f,
     val spatialWidening: Float = 0f,
-)
+) {
+    fun isFlatZero(): Boolean {
+        return bandGainsDb.all { abs(it) < 0.05f } &&
+            abs(preampDb) < 0.05f &&
+            bassBoost < 0.01f &&
+            clarityBoost < 0.01f &&
+            spatialWidening <= 0.01f
+    }
+
+    fun isEffectivelyBypassed(): Boolean = !enabled || isFlatZero()
+}
 
 /**
  * EocoEQ 10 段实时双二阶均衡器与声场处理引擎。
- * 支持 10 段参量峰值滤波 (31Hz–16kHz)、低频下潜 Shelf、高频空气感 Shelf、前置增益、M/S 空间声场及柔和峰值限幅。
+ * - 音乐化低 Q 值 (Peaking Q=0.85, Shelf Q=0.65)，降低相位振铃与刺耳感
+ * - 逐样本参数平滑与滤波器状态保留，拖动滑块零爆音
+ * - 开关关闭或全 0 参数时进入真正零接触旁路 (True Bypass)
  */
 class EocoEqProcessor(private val sampleRateHz: Int) {
 
@@ -199,10 +211,19 @@ class EocoEqProcessor(private val sampleRateHz: Int) {
         var b2 = 0.0
         var a1 = 0.0
         var a2 = 0.0
+
+        var tb0 = 1.0
+        var tb1 = 0.0
+        var tb2 = 0.0
+        var ta1 = 0.0
+        var ta2 = 0.0
+
         var z1L = 0.0
         var z2L = 0.0
         var z1R = 0.0
         var z2R = 0.0
+        var needsSmoothing = false
+        var isTargetUnity = true
 
         fun reset() {
             z1L = 0.0
@@ -211,13 +232,28 @@ class EocoEqProcessor(private val sampleRateHz: Int) {
             z2R = 0.0
         }
 
+        fun snapToTarget() {
+            b0 = tb0
+            b1 = tb1
+            b2 = tb2
+            a1 = ta1
+            a2 = ta2
+            needsSmoothing = false
+        }
+
+        fun configureUnity() {
+            tb0 = 1.0
+            tb1 = 0.0
+            tb2 = 0.0
+            ta1 = 0.0
+            ta2 = 0.0
+            isTargetUnity = true
+            updateSmoothingFlag()
+        }
+
         fun configurePeaking(freqHz: Double, q: Double, gainDb: Double, fs: Double) {
             if (abs(gainDb) < 0.05 || freqHz >= fs * 0.47) {
-                b0 = 1.0
-                b1 = 0.0
-                b2 = 0.0
-                a1 = 0.0
-                a2 = 0.0
+                configureUnity()
                 return
             }
             val a = 10.0.pow(gainDb / 40.0)
@@ -227,60 +263,85 @@ class EocoEqProcessor(private val sampleRateHz: Int) {
             val alpha = sinW0 / (2.0 * q)
 
             val a0 = 1.0 + alpha / a
-            b0 = (1.0 + alpha * a) / a0
-            b1 = (-2.0 * cosW0) / a0
-            b2 = (1.0 - alpha * a) / a0
-            a1 = (-2.0 * cosW0) / a0
-            a2 = (1.0 - alpha / a) / a0
+            tb0 = (1.0 + alpha * a) / a0
+            tb1 = (-2.0 * cosW0) / a0
+            tb2 = (1.0 - alpha * a) / a0
+            ta1 = (-2.0 * cosW0) / a0
+            ta2 = (1.0 - alpha / a) / a0
+            isTargetUnity = false
+            updateSmoothingFlag()
         }
 
         fun configureLowShelf(freqHz: Double, gainDb: Double, fs: Double) {
             if (abs(gainDb) < 0.05 || freqHz >= fs * 0.45) {
-                b0 = 1.0
-                b1 = 0.0
-                b2 = 0.0
-                a1 = 0.0
-                a2 = 0.0
+                configureUnity()
                 return
             }
             val a = 10.0.pow(gainDb / 40.0)
             val w0 = 2.0 * PI * freqHz / fs
             val cosW0 = cos(w0)
             val sinW0 = sin(w0)
-            val alpha = sinW0 / sqrt(2.0)
+            val alpha = sinW0 / (2.0 * 0.65)
             val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
 
             val a0 = (a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha
-            b0 = (a * ((a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha)) / a0
-            b1 = (2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0)) / a0
-            b2 = (a * ((a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha)) / a0
-            a1 = (-2.0 * ((a - 1.0) + (a + 1.0) * cosW0)) / a0
-            a2 = ((a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha) / a0
+            tb0 = (a * ((a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha)) / a0
+            tb1 = (2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0)) / a0
+            tb2 = (a * ((a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha)) / a0
+            ta1 = (-2.0 * ((a - 1.0) + (a + 1.0) * cosW0)) / a0
+            ta2 = ((a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha) / a0
+            isTargetUnity = false
+            updateSmoothingFlag()
         }
 
         fun configureHighShelf(freqHz: Double, gainDb: Double, fs: Double) {
             if (abs(gainDb) < 0.05 || freqHz >= fs * 0.47) {
-                b0 = 1.0
-                b1 = 0.0
-                b2 = 0.0
-                a1 = 0.0
-                a2 = 0.0
+                configureUnity()
                 return
             }
             val a = 10.0.pow(gainDb / 40.0)
             val w0 = 2.0 * PI * freqHz / fs
             val cosW0 = cos(w0)
             val sinW0 = sin(w0)
-            val alpha = sinW0 / sqrt(2.0)
+            val alpha = sinW0 / (2.0 * 0.65)
             val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
 
             val a0 = (a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha
-            b0 = (a * ((a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha)) / a0
-            b1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0)) / a0
-            b2 = (a * ((a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha)) / a0
-            a1 = (2.0 * ((a - 1.0) - (a + 1.0) * cosW0)) / a0
-            a2 = ((a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha) / a0
+            tb0 = (a * ((a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha)) / a0
+            tb1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cosW0)) / a0
+            tb2 = (a * ((a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha)) / a0
+            ta1 = (2.0 * ((a - 1.0) - (a + 1.0) * cosW0)) / a0
+            ta2 = ((a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha) / a0
+            isTargetUnity = false
+            updateSmoothingFlag()
         }
+
+        private fun updateSmoothingFlag() {
+            needsSmoothing = abs(tb0 - b0) > 1e-7 ||
+                abs(tb1 - b1) > 1e-7 ||
+                abs(tb2 - b2) > 1e-7 ||
+                abs(ta1 - a1) > 1e-7 ||
+                abs(ta2 - a2) > 1e-7
+        }
+
+        inline fun stepSmoothing(alpha: Double) {
+            if (!needsSmoothing) return
+            b0 += alpha * (tb0 - b0)
+            b1 += alpha * (tb1 - b1)
+            b2 += alpha * (tb2 - b2)
+            a1 += alpha * (ta1 - a1)
+            a2 += alpha * (ta2 - a2)
+            if (abs(tb0 - b0) < 1e-7 &&
+                abs(tb1 - b1) < 1e-7 &&
+                abs(tb2 - b2) < 1e-7 &&
+                abs(ta1 - a1) < 1e-7 &&
+                abs(ta2 - a2) < 1e-7
+            ) {
+                snapToTarget()
+            }
+        }
+
+        inline fun isActiveOrSmoothing(): Boolean = !isTargetUnity || needsSmoothing
 
         inline fun processLeft(x: Double): Double {
             val y = b0 * x + z1L
@@ -297,16 +358,30 @@ class EocoEqProcessor(private val sampleRateHz: Int) {
         }
     }
 
+    private val fs = sampleRateHz.toDouble().coerceAtLeast(8000.0)
+    private val smoothAlpha = (1.0 - exp(-1.0 / (0.015 * fs))).coerceIn(1e-4, 0.25)
+
     private val bandCount = EOCO_EQ_CENTER_FREQS_HZ.size
     private val filters = Array(bandCount) { Biquad() }
     private val bassShelf = Biquad()
     private val clarityShelf = Biquad()
     private var lastAppliedSettings: EocoEqSettings? = null
 
+    private var currentPreampLinear = 1.0
+    private var targetPreampLinear = 1.0
+    private var currentWidening = 0.0
+    private var targetWidening = 0.0
+    private var currentWetMix = 0.0
+    private var targetWetMix = 0.0
+    private var initializedTargets = false
+
     fun reset() {
         filters.forEach { it.reset() }
         bassShelf.reset()
         clarityShelf.reset()
+        currentPreampLinear = targetPreampLinear
+        currentWidening = targetWidening
+        currentWetMix = targetWetMix
     }
 
     fun process(
@@ -315,95 +390,155 @@ class EocoEqProcessor(private val sampleRateHz: Int) {
         channels: Int,
         settings: EocoEqSettings,
     ) {
-        if (!settings.enabled || floatCount <= 0 || channels <= 0) return
-
-        val hasAnyBandGain = settings.bandGainsDb.any { abs(it) >= 0.05f }
-        val hasPreamp = abs(settings.preampDb) >= 0.05f
-        val hasBass = settings.bassBoost >= 0.01f
-        val hasClarity = settings.clarityBoost >= 0.01f
-        val hasSpatial = settings.spatialWidening > 0.01f && channels >= 2
-        if (!hasAnyBandGain && !hasPreamp && !hasBass && !hasClarity && !hasSpatial) return
+        if (floatCount <= 0 || channels <= 0) return
 
         if (lastAppliedSettings != settings) {
-            val fs = sampleRateHz.toDouble().coerceAtLeast(8000.0)
-            for (b in 0 until bandCount) {
-                val gain = settings.bandGainsDb.getOrElse(b) { 0f }.toDouble().coerceIn(-12.0, 12.0)
-                filters[b].configurePeaking(
-                    freqHz = EOCO_EQ_CENTER_FREQS_HZ[b].toDouble(),
-                    q = 1.414,
-                    gainDb = gain,
+            val bypassed = settings.isEffectivelyBypassed()
+            if (bypassed) {
+                targetWetMix = 0.0
+                targetPreampLinear = 1.0
+                targetWidening = 0.0
+                bassShelf.configureUnity()
+                clarityShelf.configureUnity()
+                for (b in 0 until bandCount) {
+                    filters[b].configureUnity()
+                }
+            } else {
+                val comingFromBypass = !initializedTargets || currentWetMix <= 1e-5
+                targetWetMix = 1.0
+                targetPreampLinear = 10.0.pow(settings.preampDb.coerceIn(-12f, 12f) / 20.0)
+                targetWidening = if (channels >= 2) {
+                    settings.spatialWidening.coerceIn(0f, 0.7f).toDouble()
+                } else {
+                    0.0
+                }
+                bassShelf.configureLowShelf(
+                    freqHz = 85.0,
+                    gainDb = (settings.bassBoost.coerceIn(0f, 1f) * 6.0).toDouble(),
                     fs = fs,
                 )
+                for (b in 0 until bandCount) {
+                    val gain = settings.bandGainsDb.getOrElse(b) { 0f }.toDouble().coerceIn(-12.0, 12.0)
+                    filters[b].configurePeaking(
+                        freqHz = EOCO_EQ_CENTER_FREQS_HZ[b].toDouble(),
+                        q = 0.85,
+                        gainDb = gain,
+                        fs = fs,
+                    )
+                }
+                clarityShelf.configureHighShelf(
+                    freqHz = 9500.0,
+                    gainDb = (settings.clarityBoost.coerceIn(0f, 1f) * 5.0).toDouble(),
+                    fs = fs,
+                )
+                if (comingFromBypass) {
+                    reset()
+                    bassShelf.snapToTarget()
+                    filters.forEach { it.snapToTarget() }
+                    clarityShelf.snapToTarget()
+                    currentPreampLinear = targetPreampLinear
+                    currentWidening = targetWidening
+                }
             }
-            bassShelf.configureLowShelf(
-                freqHz = 85.0,
-                gainDb = (settings.bassBoost.coerceIn(0f, 1f) * 6.0).toDouble(),
-                fs = fs,
-            )
-            clarityShelf.configureHighShelf(
-                freqHz = 9500.0,
-                gainDb = (settings.clarityBoost.coerceIn(0f, 1f) * 5.0).toDouble(),
-                fs = fs,
-            )
+            initializedTargets = true
             lastAppliedSettings = settings
         }
 
-        val preampLinear = 10.0.pow(settings.preampDb.coerceIn(-12f, 12f) / 20.0)
-        val widening = settings.spatialWidening.coerceIn(0f, 0.7f).toDouble()
+        // True bit-perfect bypass: when disabled or all-0 and transition settled, never touch buffer
+        if (targetWetMix <= 0.0 && currentWetMix <= 1e-5) {
+            if (currentWetMix != 0.0) {
+                currentWetMix = 0.0
+                reset()
+            }
+            return
+        }
 
         if (channels == 1) {
             for (i in 0 until floatCount) {
-                var s = buffer[i].toDouble() * preampLinear
-                if (hasBass) s = bassShelf.processLeft(s)
-                if (hasAnyBandGain) {
-                    for (b in 0 until bandCount) {
-                        s = filters[b].processLeft(s)
-                    }
+                stepScalarSmoothers()
+                val raw = buffer[i].toDouble()
+                val dry = if (raw.isFinite()) raw else 0.0
+                var s = dry * currentPreampLinear
+                if (bassShelf.isActiveOrSmoothing()) s = bassShelf.processLeft(s)
+                for (b in 0 until bandCount) {
+                    val f = filters[b]
+                    if (f.isActiveOrSmoothing()) s = f.processLeft(s)
                 }
-                if (hasClarity) s = clarityShelf.processLeft(s)
-                if (abs(s) > 0.96) {
-                    s = 0.96 * tanh(s / 0.96)
+                if (clarityShelf.isActiveOrSmoothing()) s = clarityShelf.processLeft(s)
+
+                val out = if (currentWetMix >= 0.99999) {
+                    s
+                } else {
+                    dry + currentWetMix * (s - dry)
                 }
-                buffer[i] = s.toFloat()
+                buffer[i] = if (out.isFinite()) out.toFloat() else 0f
             }
             return
         }
 
         var i = 0
         while (i + 1 < floatCount) {
-            var l = buffer[i].toDouble() * preampLinear
-            var r = buffer[i + 1].toDouble() * preampLinear
+            stepScalarSmoothers()
+            val rawL = buffer[i].toDouble()
+            val rawR = buffer[i + 1].toDouble()
+            val dryL = if (rawL.isFinite()) rawL else 0.0
+            val dryR = if (rawR.isFinite()) rawR else 0.0
+            var l = dryL * currentPreampLinear
+            var r = dryR * currentPreampLinear
 
-            if (hasBass) {
+            if (bassShelf.isActiveOrSmoothing()) {
                 l = bassShelf.processLeft(l)
                 r = bassShelf.processRight(r)
             }
-            if (hasAnyBandGain) {
-                for (b in 0 until bandCount) {
-                    val f = filters[b]
+            for (b in 0 until bandCount) {
+                val f = filters[b]
+                if (f.isActiveOrSmoothing()) {
                     l = f.processLeft(l)
                     r = f.processRight(r)
                 }
             }
-            if (hasClarity) {
+            if (clarityShelf.isActiveOrSmoothing()) {
                 l = clarityShelf.processLeft(l)
                 r = clarityShelf.processRight(r)
             }
 
-            if (hasSpatial) {
+            if (currentWidening > 1e-4) {
                 val mid = 0.5 * (l + r)
-                val side = 0.5 * (l - r) * (1.0 + widening)
+                val side = 0.5 * (l - r) * (1.0 + currentWidening)
                 l = mid + side
                 r = mid - side
             }
 
-            if (abs(l) > 0.96) l = 0.96 * tanh(l / 0.96)
-            if (abs(r) > 0.96) r = 0.96 * tanh(r / 0.96)
-
-            buffer[i] = l.toFloat()
-            buffer[i + 1] = r.toFloat()
+            val outL = if (currentWetMix >= 0.99999) l else dryL + currentWetMix * (l - dryL)
+            val outR = if (currentWetMix >= 0.99999) r else dryR + currentWetMix * (r - dryR)
+            buffer[i] = if (outL.isFinite()) outL.toFloat() else 0f
+            buffer[i + 1] = if (outR.isFinite()) outR.toFloat() else 0f
             i += channels
         }
+    }
+
+    private inline fun stepScalarSmoothers() {
+        val a = smoothAlpha
+        if (abs(targetWetMix - currentWetMix) > 1e-6) {
+            currentWetMix += a * (targetWetMix - currentWetMix)
+        } else {
+            currentWetMix = targetWetMix
+        }
+        if (abs(targetPreampLinear - currentPreampLinear) > 1e-6) {
+            currentPreampLinear += a * (targetPreampLinear - currentPreampLinear)
+        } else {
+            currentPreampLinear = targetPreampLinear
+        }
+        if (abs(targetWidening - currentWidening) > 1e-6) {
+            currentWidening += a * (targetWidening - currentWidening)
+        } else {
+            currentWidening = targetWidening
+        }
+        bassShelf.stepSmoothing(a)
+        for (b in 0 until bandCount) {
+            filters[b].stepSmoothing(a)
+        }
+        clarityShelf.stepSmoothing(a)
     }
 
     companion object {

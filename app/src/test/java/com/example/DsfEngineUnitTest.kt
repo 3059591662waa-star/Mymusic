@@ -386,7 +386,7 @@ class DsfEngineUnitTest {
         assertTrue(defaultDsp.antiStutterBufferEnabled)
         assertTrue(defaultDsp.backgroundThreadBoost)
         assertFalse(defaultDsp.usbExclusiveMode)
-        assertTrue(defaultDsp.audioFocusEnabled)
+        assertEquals(com.example.dsf.AudioFocusMode.NONE, defaultDsp.audioFocusMode)
 
         val defaultEq = com.example.dsf.EocoEqSettings()
         assertFalse(defaultEq.enabled)
@@ -523,5 +523,154 @@ class DsfEngineUnitTest {
         assertEquals("lossless", com.example.dsf.PlaybackQualityPreference.LOSSLESS.neteaseLevel)
         assertEquals("exhigh", com.example.dsf.PlaybackQualityPreference.HIGH.neteaseLevel)
         assertEquals("standard", com.example.dsf.PlaybackQualityPreference.STANDARD.neteaseLevel)
+    }
+
+    @Test
+    fun purePeakLimiterIsTransparentBelowCeilingAndSanitizesOverload() {
+        val processor = com.example.dsf.PcmPostProcessor(48_000)
+
+        // 1. Strictly 1:1 unity transparency for all samples within ceiling (no waveshaping/compression)
+        val cleanInput = FloatArray(190) { idx -> (idx - 95) * 0.0099f } // max |x| = 0.9405 < 0.950
+        val cleanCopy = cleanInput.copyOf()
+        processor.applyGainAndLimiter(cleanCopy, cleanCopy.size, preampGainDb = 0.0f, softLimiterEnabled = true)
+        processor.applyFinalSafetyCeiling(cleanCopy, cleanCopy.size, softLimiterEnabled = true, channels = 2)
+        for (i in cleanInput.indices) {
+            assertEquals("Pure peak limiter must be 1:1 transparent below ceiling at $i", cleanInput[i], cleanCopy[i], 1e-6f)
+        }
+
+        // 2. Verify extreme overload + NaN/Infinity sanitization stays cleanly bounded within <= 0.999f
+        val overload = floatArrayOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 4.5f, -4.5f, 1.4f, -1.4f)
+        processor.applyGainAndLimiter(overload, overload.size, preampGainDb = 6.0f, softLimiterEnabled = false)
+        processor.applyFinalSafetyCeiling(overload, overload.size, softLimiterEnabled = false, channels = 1)
+        for (sample in overload) {
+            assertFalse(sample.isNaN() || sample.isInfinite())
+            assertTrue("Sample exceeded safe DAC headroom: $sample", sample in -0.999f..0.999f)
+        }
+
+        // 3. Verify EocoEQ + PurePeakLimiter stay finite and bounded under heavy boost
+        val eq = com.example.dsf.EocoEqProcessor(48_000)
+        val eqBuffer = FloatArray(512) { idx ->
+            val phase = idx / 2
+            0.95f * sin(2.0 * PI * 60.0 * phase / 48_000.0).toFloat()
+        }
+        eqBuffer[0] = Float.NaN
+        eqBuffer[1] = Float.NEGATIVE_INFINITY
+        val hotSettings = com.example.dsf.EocoEqSettings(
+            enabled = true,
+            preset = com.example.dsf.EocoEqPreset.DEEP_BASS,
+            bandGainsDb = List(10) { 10.0f },
+            preampDb = 6.0f,
+            bassBoost = 1.0f,
+            clarityBoost = 1.0f,
+            spatialWidening = 0.5f,
+        )
+        eq.process(eqBuffer, eqBuffer.size, 2, hotSettings)
+        processor.applyFinalSafetyCeiling(eqBuffer, eqBuffer.size, softLimiterEnabled = true, channels = 2)
+        for (sample in eqBuffer) {
+            assertFalse(sample.isNaN() || sample.isInfinite())
+            assertTrue("Post-EQ sample exceeded safe headroom: $sample", sample in -0.999f..0.999f)
+        }
+
+        // 4. Verify 16-bit quantization clamps cleanly without integer wraparound
+        val pcm16 = ShortArray(4)
+        val hotFloat = floatArrayOf(2.5f, -2.5f, 0.99f, -0.99f)
+        processor.quantizeTo16BitTpdf(hotFloat, hotFloat.size, pcm16)
+        assertTrue(pcm16[0] > 30_000)
+        assertTrue(pcm16[1] < -30_000)
+    }
+
+    @Test
+    fun eocoEqTrueBypassSmoothingAndLowQWorkCorrectly() {
+        val sampleRate = 48_000
+        val eq = com.example.dsf.EocoEqProcessor(sampleRate)
+
+        // All-zero enabled EQ must report bypassed and leave PCM bit-identical
+        val flatEnabled = com.example.dsf.EocoEqSettings(
+            enabled = true,
+            preset = com.example.dsf.EocoEqPreset.CUSTOM,
+            bandGainsDb = List(10) { 0f },
+            preampDb = 0f,
+            bassBoost = 0f,
+            clarityBoost = 0f,
+            spatialWidening = 0f,
+        )
+        assertTrue(flatEnabled.isFlatZero())
+        assertTrue(flatEnabled.isEffectivelyBypassed())
+
+        val source = FloatArray(1024) { idx ->
+            0.6f * sin(2.0 * PI * 440.0 * (idx / 2) / sampleRate.toDouble()).toFloat()
+        }
+        val bypassBuf = source.copyOf()
+        eq.process(bypassBuf, bypassBuf.size, 2, flatEnabled)
+        assertTrue("Flat zero EQ must be bit-perfect bypass", source.contentEquals(bypassBuf))
+
+        // Engage heavy boost and sweep parameters live without step-click jumps
+        val activeEq = com.example.dsf.EocoEqSettings(
+            enabled = true,
+            preset = com.example.dsf.EocoEqPreset.CUSTOM,
+            bandGainsDb = listOf(8f, 6f, 0f, 0f, 0f, 0f, 0f, 0f, 4f, 6f),
+            preampDb = 0f,
+            bassBoost = 0.5f,
+            clarityBoost = 0.4f,
+            spatialWidening = 0.25f,
+        )
+        assertFalse(activeEq.isEffectivelyBypassed())
+
+        val block1 = FloatArray(1024) { idx ->
+            val frame = idx / 2
+            0.5f * sin(2.0 * PI * 440.0 * frame / sampleRate.toDouble()).toFloat()
+        }
+        val block2 = FloatArray(1024) { idx ->
+            val frame = 512 + (idx / 2)
+            0.5f * sin(2.0 * PI * 440.0 * frame / sampleRate.toDouble()).toFloat()
+        }
+
+        val liveBuf1 = block1.copyOf()
+        eq.process(liveBuf1, liveBuf1.size, 2, activeEq)
+        val lastLeftBeforeChange = liveBuf1[liveBuf1.size - 2]
+
+        val switchedEq = activeEq.copy(
+            bandGainsDb = listOf(-6f, -4f, 3f, 2f, 0f, 0f, 0f, 0f, -2f, 0f),
+            spatialWidening = 0f,
+        )
+        val liveBuf2 = block2.copyOf()
+        eq.process(liveBuf2, liveBuf2.size, 2, switchedEq)
+        val firstLeftAfterChange = liveBuf2[0]
+        assertTrue(
+            "Smoothed transition should prevent sharp click discontinuity (delta=${kotlin.math.abs(firstLeftAfterChange - lastLeftBeforeChange)})",
+            kotlin.math.abs(firstLeftAfterChange - lastLeftBeforeChange) < 0.25f,
+        )
+
+        // Switching back to flat-zero settles cleanly back into bit-identical true bypass (~250ms fade-out)
+        val settleBuf = FloatArray(24_000) { idx ->
+            0.5f * sin(2.0 * PI * 440.0 * (idx / 2) / sampleRate.toDouble()).toFloat()
+        }
+        eq.process(settleBuf, settleBuf.size, 2, flatEnabled)
+        val postSettled = source.copyOf()
+        eq.process(postSettled, postSettled.size, 2, flatEnabled)
+        assertTrue("EQ should return to bit-perfect true bypass once settled", source.contentEquals(postSettled))
+    }
+
+    @Test
+    fun interleavedLinearResamplerMaintainsContinuity() {
+        val inRate = 44_100
+        val outRate = 48_000
+        val resampler = com.example.dsf.InterleavedLinearResampler(inRate, outRate, channels = 2)
+        val inFrames = 1024
+        val input = FloatArray(inFrames * 2) { idx ->
+            val frame = idx / 2
+            0.5f * sin(2.0 * PI * 1000.0 * frame / inRate.toDouble()).toFloat()
+        }
+        var outBuf = FloatArray(4096)
+        val outCount = resampler.resample(input, input.size) { needed ->
+            if (outBuf.size < needed) outBuf = FloatArray(needed)
+            outBuf
+        }
+        val outFrames = outCount / 2
+        assertTrue("Resampled output frames ($outFrames) should reflect 48k/44.1k ratio", outFrames in 1080..1130)
+        for (i in 0 until outCount) {
+            assertFalse(outBuf[i].isNaN() || outBuf[i].isInfinite())
+            assertTrue(outBuf[i] in -0.55f..0.55f)
+        }
     }
 }

@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.dsf.AudioBufferMode
+import com.example.dsf.AudioFocusMode
 import com.example.dsf.DspSettings
 import com.example.dsf.EOCO_EQ_CENTER_FREQS_HZ
 import com.example.dsf.EocoEqPreset
@@ -65,7 +66,7 @@ class DspPreferencesRepository(private val context: Context) {
         val USB_EXCLUSIVE_MODE = booleanPreferencesKey("usb_exclusive_mode")
         val ANTI_STUTTER_BUFFER = booleanPreferencesKey("anti_stutter_buffer")
         val BACKGROUND_THREAD_BOOST = booleanPreferencesKey("background_thread_boost")
-        val AUDIO_FOCUS_ENABLED = booleanPreferencesKey("audio_focus_enabled")
+        val AUDIO_FOCUS_MODE = stringPreferencesKey("audio_focus_mode")
         val PLAYBACK_QUALITY = stringPreferencesKey("playback_quality_pref")
         val EOCO_EQ_ENABLED = booleanPreferencesKey("eoco_eq_enabled")
         val EOCO_EQ_PRESET = stringPreferencesKey("eoco_eq_preset")
@@ -109,6 +110,10 @@ class DspPreferencesRepository(private val context: Context) {
             AudioBufferMode.entries.find { it.name == name }
         } ?: AudioBufferMode.LOW_LATENCY
 
+        val audioFocusMode = prefs[Keys.AUDIO_FOCUS_MODE]?.let { name ->
+            AudioFocusMode.entries.find { it.name == name }
+        } ?: AudioFocusMode.NONE
+
         DspSettings(
             targetSampleRate = sampleRate,
             lpfCutoff = lpf,
@@ -123,7 +128,7 @@ class DspPreferencesRepository(private val context: Context) {
             usbExclusiveMode = prefs[Keys.USB_EXCLUSIVE_MODE] ?: false,
             antiStutterBufferEnabled = prefs[Keys.ANTI_STUTTER_BUFFER] ?: true,
             backgroundThreadBoost = prefs[Keys.BACKGROUND_THREAD_BOOST] ?: true,
-            audioFocusEnabled = prefs[Keys.AUDIO_FOCUS_ENABLED] ?: true,
+            audioFocusMode = audioFocusMode,
         )
     }
 
@@ -251,8 +256,8 @@ class DspPreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.BACKGROUND_THREAD_BOOST] = enabled }
     }
 
-    suspend fun setAudioFocusEnabled(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.AUDIO_FOCUS_ENABLED] = enabled }
+    suspend fun setAudioFocusMode(mode: AudioFocusMode) {
+        context.dataStore.edit { it[Keys.AUDIO_FOCUS_MODE] = mode.name }
     }
 
     suspend fun setPlaybackQuality(quality: PlaybackQualityPreference) {

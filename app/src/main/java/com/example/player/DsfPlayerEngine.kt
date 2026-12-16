@@ -21,11 +21,14 @@ import com.example.data.DsfTrackEntity
 import com.example.data.DspPreferencesRepository
 import com.example.data.RepeatMode
 import com.example.data.StreamingPlatformRepository
+import com.example.dsf.AudioBufferMode
+import com.example.dsf.AudioFocusMode
 import com.example.dsf.DsdToPcmConverter
 import com.example.dsf.DsfByteSource
 import com.example.dsf.DspSettings
 import com.example.dsf.EocoEqProcessor
 import com.example.dsf.EocoEqSettings
+import com.example.dsf.InterleavedLinearResampler
 import com.example.dsf.OutputBitFormat
 import com.example.dsf.PcmPostProcessor
 import com.example.dsf.PlaybackQualityPreference
@@ -102,9 +105,12 @@ class DsfPlayerEngine(
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var audioFocusRequest: AudioFocusRequest? = null
-    private val isStopRequested = AtomicBoolean(false)
     private val isPausedFlag = AtomicBoolean(false)
     private val pendingSeekMs = AtomicLong(-1L)
+    private val outputLock = Any()
+
+    @Volatile
+    private var activeTaskCancelFlag = AtomicBoolean(false)
 
     @Volatile
     private var activeDspSettings: DspSettings = DspSettings()
@@ -122,6 +128,9 @@ class DsfPlayerEngine(
     private var activeAudioTrack: AudioTrack? = null
 
     @Volatile
+    private var activeTrackStarted = false
+
+    @Volatile
     private var activeMediaPlayer: MediaPlayer? = null
 
     @Volatile
@@ -133,8 +142,10 @@ class DsfPlayerEngine(
     init {
         refreshOutputDeviceInfo()
         scope.launch {
+            var hasInitialEmission = false
             dspPreferencesRepository.dspSettings.collect { settings ->
                 val prev = activeDspSettings
+                activeDspSettings = settings
                 val track = _state.value.currentTrack
                 val pcmStructuralChanged =
                     prev.outputBitFormat != settings.outputBitFormat ||
@@ -145,38 +156,42 @@ class DsfPlayerEngine(
                     prev.targetSampleRate != settings.targetSampleRate ||
                         prev.lpfCutoff != settings.lpfCutoff ||
                         prev.firWindowType != settings.firWindowType ||
-                        prev.sacdGainBoost6Db != settings.sacdGainBoost6Db ||
-                        prev.softLimiterEnabled != settings.softLimiterEnabled
+                        prev.sacdGainBoost6Db != settings.sacdGainBoost6Db
 
-                activeDspSettings = settings
-                if (prev.audioFocusEnabled && !settings.audioFocusEnabled) {
+                if (hasInitialEmission && prev.audioFocusMode != settings.audioFocusMode) {
                     pausedByTransientFocusLoss = false
                     isAudioFocusDucked = false
                     abandonAudioFocus()
                     runCatching { activeAudioTrack?.setVolume(1.0f) }
                     runCatching { activeMediaPlayer?.setVolume(1.0f, 1.0f) }
+                    if (settings.audioFocusMode != AudioFocusMode.NONE && _state.value.isPlaying) {
+                        requestAudioFocus()
+                    }
                 }
                 refreshOutputDeviceInfo()
                 _state.update {
                     it.copy(
-                        lpfCutoffHz = settings.lpfCutoff.hz,
-                        sacdGainBoost6Db = settings.sacdGainBoost6Db,
+                        lpfCutoffHz = if (track?.isDsd == true) settings.lpfCutoff.hz else 0,
+                        sacdGainBoost6Db = if (track?.isDsd == true) settings.sacdGainBoost6Db else false,
                         outputBitFormat = settings.outputBitFormat,
                     )
                 }
-                if (track != null && (pcmStructuralChanged || (track.isDsd && dsdStructuralChanged))) {
+                if (hasInitialEmission && track != null && (pcmStructuralChanged || (track.isDsd && dsdStructuralChanged))) {
                     reloadCurrentTrackAtCurrentPosition()
                 }
+                hasInitialEmission = true
             }
         }
         scope.launch {
+            var hasInitialEmission = false
             dspPreferencesRepository.playbackQuality.collect { quality ->
                 val prev = activePlaybackQuality
                 activePlaybackQuality = quality
                 val track = _state.value.currentTrack
-                if (prev != quality && track != null) {
+                if (hasInitialEmission && prev != quality && track != null && !track.isDsd && isRemoteSource(track)) {
                     reloadCurrentTrackAtCurrentPosition()
                 }
+                hasInitialEmission = true
             }
         }
         scope.launch {
@@ -194,6 +209,24 @@ class DsfPlayerEngine(
                 _state.update { it.copy(shuffleEnabled = enabled) }
             }
         }
+    }
+
+    private fun isRemoteSource(track: DsfTrackEntity): Boolean {
+        return !track.uriString.startsWith("file://") && (
+            track.platformSource != null ||
+                track.uriString.startsWith("http://", ignoreCase = true) ||
+                track.uriString.startsWith("https://", ignoreCase = true) ||
+                track.uriString.startsWith("platform://", ignoreCase = true)
+            )
+    }
+
+    private fun isTaskCancelled(taskId: Long, cancelFlag: AtomicBoolean): Boolean {
+        return taskId != activeTrackTaskId || cancelFlag.get()
+    }
+
+    private fun applyAudioThreadPriority(boost: Boolean) {
+        val target = if (boost) Process.THREAD_PRIORITY_URGENT_AUDIO else Process.THREAD_PRIORITY_AUDIO
+        runCatching { Process.setThreadPriority(target) }
     }
 
     private fun findPreferredUsbDevice(): AudioDeviceInfo? {
@@ -376,16 +409,20 @@ class DsfPlayerEngine(
         acquirePlaybackLocks()
         isPausedFlag.set(false)
         val vol = if (isAudioFocusDucked) 0.25f else 1.0f
-        runCatching {
-            activeAudioTrack?.let {
-                it.setVolume(vol)
-                it.play()
+        synchronized(outputLock) {
+            runCatching {
+                activeAudioTrack?.let {
+                    it.setVolume(vol)
+                    if (activeTrackStarted) {
+                        it.play()
+                    }
+                }
             }
-        }
-        runCatching {
-            activeMediaPlayer?.let { mp ->
-                mp.setVolume(vol, vol)
-                if (!mp.isPlaying) mp.start()
+            runCatching {
+                activeMediaPlayer?.let { mp ->
+                    mp.setVolume(vol, vol)
+                    if (!mp.isPlaying) mp.start()
+                }
             }
         }
         _state.update { it.copy(isPlaying = true, errorMessage = null) }
@@ -478,7 +515,7 @@ class DsfPlayerEngine(
 
     fun stopAndClear() {
         activeTrackTaskId++
-        isStopRequested.set(true)
+        activeTaskCancelFlag.set(true)
         isPausedFlag.set(false)
         pausedByTransientFocusLoss = false
         isAudioFocusDucked = false
@@ -520,7 +557,9 @@ class DsfPlayerEngine(
         }
 
         val taskId = ++activeTrackTaskId
-        isStopRequested.set(true)
+        activeTaskCancelFlag.set(true)
+        val cancelFlag = AtomicBoolean(false)
+        activeTaskCancelFlag = cancelFlag
         isPausedFlag.set(!autoPlay)
         pendingSeekMs.set(-1L)
         releaseActiveOutputs()
@@ -532,6 +571,8 @@ class DsfPlayerEngine(
                 isPlaying = autoPlay,
                 positionMs = startPositionMs,
                 durationMs = track.durationMs,
+                lpfCutoffHz = if (track.isDsd) activeDspSettings.lpfCutoff.hz else 0,
+                sacdGainBoost6Db = if (track.isDsd) activeDspSettings.sacdGainBoost6Db else false,
                 activeStreamQualityLabel = null,
                 actualSourceBitrateBps = track.bitrateBps,
                 actualSourceSampleRateHz = track.samplingFrequencyHz,
@@ -542,29 +583,23 @@ class DsfPlayerEngine(
         DsfPlaybackService.sync(context, _state.value)
 
         audioExecutor.execute {
-            if (taskId != activeTrackTaskId) return@execute
-            if (activeDspSettings.backgroundThreadBoost) {
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
-            }
+            if (isTaskCancelled(taskId, cancelFlag)) return@execute
             if (autoPlay) acquirePlaybackLocks() else releasePlaybackLocks()
-            isStopRequested.set(false)
-            if (track.isDsd) {
-                runDsdPlaybackLoop(taskId, track, startPositionMs, autoPlay)
-            } else {
-                val isRemoteTrack = track.platformSource != null ||
-                    track.uriString.startsWith("http://", ignoreCase = true) ||
-                    track.uriString.startsWith("https://", ignoreCase = true) ||
-                    track.uriString.startsWith("platform://", ignoreCase = true)
-
-                var resolvedUrl: String? = null
-                var headers: Map<String, String> = emptyMap()
-                if (isRemoteTrack && !track.uriString.startsWith("file://")) {
-                    val qualityPref = activePlaybackQuality
-                    val resolved = runCatching {
-                        runBlocking { streamingRepository.resolvePlayableStream(track, qualityPref) }
-                    }
-                    if (resolved.isFailure) {
-                        if (taskId == activeTrackTaskId && !isStopRequested.get()) {
+            try {
+                if (track.isDsd) {
+                    applyAudioThreadPriority(activeDspSettings.backgroundThreadBoost)
+                    runDsdPlaybackLoop(taskId, cancelFlag, track, startPositionMs, autoPlay)
+                } else {
+                    val isRemoteTrack = isRemoteSource(track)
+                    var resolvedUrl: String? = null
+                    var headers: Map<String, String> = emptyMap()
+                    if (isRemoteTrack) {
+                        val qualityPref = activePlaybackQuality
+                        val resolved = runCatching {
+                            runBlocking { streamingRepository.resolvePlayableStream(track, qualityPref) }
+                        }
+                        if (isTaskCancelled(taskId, cancelFlag)) return@execute
+                        if (resolved.isFailure) {
                             releasePlaybackLocks()
                             _state.update {
                                 it.copy(
@@ -574,47 +609,58 @@ class DsfPlayerEngine(
                                 )
                             }
                             DsfPlaybackService.sync(context, _state.value)
+                            return@execute
                         }
-                        return@execute
-                    }
-                    val streamInfo = resolved.getOrNull()
-                    resolvedUrl = streamInfo?.url
-                    headers = streamInfo?.headers ?: emptyMap()
-                    if (streamInfo != null && taskId == activeTrackTaskId) {
-                        _state.update {
-                            it.copy(
-                                activeStreamQualityLabel = streamInfo.qualityLabel.ifBlank { null },
-                                actualSourceBitrateBps = streamInfo.bitrateBps,
-                                actualSourceMime = streamInfo.codecFormat.ifBlank { null },
-                            )
+                        val streamInfo = resolved.getOrNull()
+                        resolvedUrl = streamInfo?.url
+                        headers = streamInfo?.headers ?: emptyMap()
+                        if (streamInfo != null && !isTaskCancelled(taskId, cancelFlag)) {
+                            _state.update {
+                                it.copy(
+                                    activeStreamQualityLabel = streamInfo.qualityLabel.ifBlank { null },
+                                    actualSourceBitrateBps = streamInfo.bitrateBps,
+                                    actualSourceMime = streamInfo.codecFormat.ifBlank { null },
+                                )
+                            }
                         }
                     }
-                }
 
-                val handledByCodec = runStandardCodecPlaybackLoop(
-                    taskId = taskId,
-                    track = track,
-                    startPositionMs = startPositionMs,
-                    autoPlay = autoPlay,
-                    remoteUrl = resolvedUrl,
-                    remoteHeaders = headers,
-                )
-                if (!handledByCodec && taskId == activeTrackTaskId && !isStopRequested.get()) {
-                    runMediaPlayerFallbackLoop(
+                    if (isTaskCancelled(taskId, cancelFlag)) return@execute
+                    applyAudioThreadPriority(activeDspSettings.backgroundThreadBoost)
+
+                    var cachedFallbackFile: File? = null
+                    val handledByCodec = runStandardCodecPlaybackLoop(
                         taskId = taskId,
+                        cancelFlag = cancelFlag,
                         track = track,
                         startPositionMs = startPositionMs,
                         autoPlay = autoPlay,
                         remoteUrl = resolvedUrl,
                         remoteHeaders = headers,
+                        onCachedStreamFile = { cachedFallbackFile = it },
                     )
+                    if (!handledByCodec && !isTaskCancelled(taskId, cancelFlag)) {
+                        runMediaPlayerFallbackLoop(
+                            taskId = taskId,
+                            cancelFlag = cancelFlag,
+                            track = track,
+                            startPositionMs = startPositionMs,
+                            autoPlay = autoPlay,
+                            remoteUrl = resolvedUrl,
+                            remoteHeaders = headers,
+                            preCachedFile = cachedFallbackFile,
+                        )
+                    }
                 }
+            } finally {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
             }
         }
     }
 
     private fun runDsdPlaybackLoop(
         taskId: Long,
+        cancelFlag: AtomicBoolean,
         track: DsfTrackEntity,
         startPositionMs: Long,
         autoPlay: Boolean,
@@ -624,13 +670,8 @@ class DsfPlayerEngine(
 
         try {
             byteSource = libraryRepository.openByteSource(track.uriString)
+            if (isTaskCancelled(taskId, cancelFlag)) return
             val initSettings = activeDspSettings
-            val qualityOverride = activePlaybackQuality
-            val effectiveSettings = if (qualityOverride != PlaybackQualityPreference.AUTO) {
-                initSettings.copy(targetSampleRate = qualityOverride.targetDsdRate)
-            } else {
-                initSettings
-            }
             val outputChannels = if (track.channelCount == 1) 1 else 2
 
             val (converter, createdTrack, actualBitFormat) = createConverterAndAudioTrack(
@@ -638,20 +679,29 @@ class DsfPlayerEngine(
                 sourceChannelCount = track.channelCount,
                 outputChannels = outputChannels,
                 isLsbFirst = track.bitsPerSample == 1,
-                settings = effectiveSettings,
+                settings = initSettings,
             )
+            if (!registerActiveAudioTrack(createdTrack, taskId, cancelFlag)) {
+                runCatching { createdTrack.release() }
+                return
+            }
             audioTrack = createdTrack
-            activeAudioTrack = createdTrack
             if (isAudioFocusDucked) {
                 runCatching { createdTrack.setVolume(0.25f) }
             }
-            val eqProcessor = EocoEqProcessor(converter.outputSampleRateHz)
+            val actualTrackRate = createdTrack.sampleRate.takeIf { it > 0 } ?: converter.outputSampleRateHz
+            val resampler = if (actualTrackRate != converter.outputSampleRateHz) {
+                InterleavedLinearResampler(converter.outputSampleRateHz, actualTrackRate, outputChannels)
+            } else {
+                null
+            }
+            val eqProcessor = EocoEqProcessor(actualTrackRate)
 
             val decimationRatio = track.samplingFrequencyHz / converter.outputSampleRateHz
             _state.update {
                 it.copy(
                     isBuffering = false,
-                    outputPcmSampleRateHz = converter.outputSampleRateHz,
+                    outputPcmSampleRateHz = actualTrackRate,
                     outputBitFormat = actualBitFormat,
                     decimationRatio = decimationRatio,
                     lpfCutoffHz = initSettings.lpfCutoff.hz,
@@ -663,12 +713,8 @@ class DsfPlayerEngine(
             }
             DsfPlaybackService.sync(context, _state.value)
 
-            if (autoPlay && !isPausedFlag.get()) {
-                createdTrack.play()
-            }
-
             val isByteInterleavedDff = track.containerFormat == "DFF" || track.blockSizePerChannel <= 1
-            val blockSize = if (isByteInterleavedDff) 2048 else track.blockSizePerChannel.coerceAtLeast(1)
+            val blockSize = if (isByteInterleavedDff) 8192 else track.blockSizePerChannel.coerceAtLeast(1)
             val bytesPerChunkTotal = blockSize.toLong() * track.channelCount
             val totalBlocks = ((track.dataByteSize + bytesPerChunkTotal - 1L) / bytesPerChunkTotal).coerceAtLeast(1L)
             val samplesPerBlock = blockSize.toLong() * 8L
@@ -680,23 +726,36 @@ class DsfPlayerEngine(
             val channelBlocks = Array(track.channelCount) { ByteArray(blockSize) }
             val maxSamplesPerBlock = (blockSize / converter.bytesPerStep) + 1
             val pcmSourceInterleaved = FloatArray(maxSamplesPerBlock * track.channelCount)
-            val pcmOutputBuffer = FloatArray(maxSamplesPerBlock * outputChannels)
-            val pcm16OutputBuffer = ShortArray(maxSamplesPerBlock * outputChannels)
+            var pcmOutputBuffer = FloatArray(maxSamplesPerBlock * outputChannels)
+            var resampledBuffer = FloatArray(maxSamplesPerBlock * outputChannels)
+            var pcm16OutputBuffer = ShortArray(maxSamplesPerBlock * outputChannels)
+
+            val trackBufferFrames = createdTrack.bufferSizeInFrames.coerceAtLeast(2048)
+            val preRollTargetFrames = minOf(actualTrackRate / 5, (trackBufferFrames * 2) / 3).coerceAtLeast(1024)
+            var trackStarted = false
+            var preRolledFrames = 0
+            val fadeInTotalFrames = (actualTrackRate / 200).coerceIn(64, 512)
+            var fadeInFramePos = 0
+            var lastBoostSetting = initSettings.backgroundThreadBoost
 
             var lastUiUpdateMs = 0L
             var completedNaturally = false
 
-            while (taskId == activeTrackTaskId && !isStopRequested.get()) {
+            while (!isTaskCancelled(taskId, cancelFlag)) {
                 val seekTarget = pendingSeekMs.getAndSet(-1L)
                 if (seekTarget >= 0L) {
                     currentBlock = ((seekTarget * track.samplingFrequencyHz) / (1000L * samplesPerBlock))
                         .coerceIn(0L, totalBlocks - 1L)
                     converter.reset()
+                    resampler?.reset()
                     eqProcessor.reset()
+                    trackStarted = false
+                    activeTrackStarted = false
+                    preRolledFrames = 0
+                    fadeInFramePos = 0
                     runCatching {
                         createdTrack.pause()
                         createdTrack.flush()
-                        if (!isPausedFlag.get()) createdTrack.play()
                     }
                 }
 
@@ -706,6 +765,11 @@ class DsfPlayerEngine(
                 }
 
                 if (currentBlock >= totalBlocks) {
+                    if (!trackStarted && autoPlay && !isPausedFlag.get()) {
+                        runCatching { createdTrack.play() }
+                        trackStarted = true
+                        activeTrackStarted = true
+                    }
                     completedNaturally = true
                     break
                 }
@@ -714,12 +778,22 @@ class DsfPlayerEngine(
                 val remainingDataBytes = (track.dataByteSize - currentBlock * bytesPerChunkTotal).coerceAtLeast(0L)
                 val toRead = rawFrameBuffer.size.toLong().coerceAtMost(remainingDataBytes).toInt()
                 if (toRead < track.channelCount * converter.bytesPerStep) {
+                    if (!trackStarted && autoPlay && !isPausedFlag.get()) {
+                        runCatching { createdTrack.play() }
+                        trackStarted = true
+                        activeTrackStarted = true
+                    }
                     completedNaturally = true
                     break
                 }
 
                 val bytesRead = byteSource.readFully(fileOffset, rawFrameBuffer, 0, toRead)
                 if (bytesRead < track.channelCount * converter.bytesPerStep) {
+                    if (!trackStarted && autoPlay && !isPausedFlag.get()) {
+                        runCatching { createdTrack.play() }
+                        trackStarted = true
+                        activeTrackStarted = true
+                    }
                     completedNaturally = true
                     break
                 }
@@ -751,11 +825,21 @@ class DsfPlayerEngine(
                     .coerceIn(0, actualBytesPerChannel)
 
                 if (validBytes < converter.bytesPerStep) {
+                    if (!trackStarted && autoPlay && !isPausedFlag.get()) {
+                        runCatching { createdTrack.play() }
+                        trackStarted = true
+                        activeTrackStarted = true
+                    }
                     completedNaturally = true
                     break
                 }
 
                 val liveSettings = activeDspSettings
+                if (liveSettings.backgroundThreadBoost != lastBoostSetting) {
+                    lastBoostSetting = liveSettings.backgroundThreadBoost
+                    applyAudioThreadPriority(lastBoostSetting)
+                }
+
                 val decodedFloats = converter.convertInterleavedBlock(
                     channelBlocks = channelBlocks,
                     validBytesPerChannel = validBytes,
@@ -763,7 +847,7 @@ class DsfPlayerEngine(
                     preampGainDb = liveSettings.preampGainDb,
                 )
 
-                val outFloatsCount = if (track.channelCount <= 2) {
+                var outFloatsCount = if (track.channelCount <= 2) {
                     System.arraycopy(pcmSourceInterleaved, 0, pcmOutputBuffer, 0, decodedFloats)
                     decodedFloats
                 } else {
@@ -775,8 +859,22 @@ class DsfPlayerEngine(
                     )
                 }
 
+                var activeBuf = pcmOutputBuffer
+                if (resampler != null && outFloatsCount > 0) {
+                    outFloatsCount = resampler.resample(pcmOutputBuffer, outFloatsCount) { needed ->
+                        if (resampledBuffer.size < needed) {
+                            resampledBuffer = FloatArray(needed)
+                        }
+                        if (pcm16OutputBuffer.size < needed) {
+                            pcm16OutputBuffer = ShortArray(needed)
+                        }
+                        resampledBuffer
+                    }
+                    activeBuf = resampledBuffer
+                }
+
                 converter.applyStereoPostProcessing(
-                    stereoBuffer = pcmOutputBuffer,
+                    stereoBuffer = activeBuf,
                     floatCount = outFloatsCount,
                     outputChannels = outputChannels,
                     stereoMode = liveSettings.stereoMode,
@@ -784,29 +882,72 @@ class DsfPlayerEngine(
                 )
 
                 eqProcessor.process(
-                    buffer = pcmOutputBuffer,
+                    buffer = activeBuf,
                     floatCount = outFloatsCount,
                     channels = outputChannels,
                     settings = activeEocoEqSettings,
                 )
 
+                converter.applyFinalSafetyCeiling(
+                    buffer = activeBuf,
+                    floatCount = outFloatsCount,
+                    channels = outputChannels,
+                    softLimiterEnabled = liveSettings.softLimiterEnabled,
+                )
+
                 if (outFloatsCount > 0) {
-                    if (actualBitFormat == OutputBitFormat.PCM_16_TPDF) {
-                        converter.quantizeTo16BitTpdf(pcmOutputBuffer, outFloatsCount, pcm16OutputBuffer)
-                        createdTrack.write(pcm16OutputBuffer, 0, outFloatsCount, AudioTrack.WRITE_BLOCKING)
+                    if (fadeInFramePos < fadeInTotalFrames) {
+                        var idx = 0
+                        while (idx < outFloatsCount && fadeInFramePos < fadeInTotalFrames) {
+                            val ramp = fadeInFramePos.toFloat() / fadeInTotalFrames
+                            for (c in 0 until outputChannels) {
+                                if (idx + c < outFloatsCount) {
+                                    activeBuf[idx + c] *= ramp
+                                }
+                            }
+                            fadeInFramePos++
+                            idx += outputChannels
+                        }
+                    }
+
+                    val chunkFrames = outFloatsCount / outputChannels.coerceAtLeast(1)
+                    if (!trackStarted && autoPlay && !isPausedFlag.get()) {
+                        if (preRolledFrames + chunkFrames >= (trackBufferFrames * 3) / 4) {
+                            runCatching { createdTrack.play() }
+                            trackStarted = true
+                            activeTrackStarted = true
+                        }
+                    }
+
+                    val writeOk = if (actualBitFormat == OutputBitFormat.PCM_16_TPDF) {
+                        if (pcm16OutputBuffer.size < outFloatsCount) {
+                            pcm16OutputBuffer = ShortArray(outFloatsCount)
+                        }
+                        converter.quantizeTo16BitTpdf(activeBuf, outFloatsCount, pcm16OutputBuffer)
+                        writeBlockingFullyShort(createdTrack, pcm16OutputBuffer, outFloatsCount, taskId, cancelFlag)
                     } else {
-                        createdTrack.write(pcmOutputBuffer, 0, outFloatsCount, AudioTrack.WRITE_BLOCKING)
+                        writeBlockingFullyFloat(createdTrack, activeBuf, outFloatsCount, taskId, cancelFlag)
+                    }
+                    if (!writeOk && isTaskCancelled(taskId, cancelFlag)) {
+                        break
+                    }
+
+                    preRolledFrames += chunkFrames
+                    if (!trackStarted && autoPlay && !isPausedFlag.get() && preRolledFrames >= preRollTargetFrames) {
+                        runCatching { createdTrack.play() }
+                        trackStarted = true
+                        activeTrackStarted = true
                     }
                 }
 
                 currentBlock++
 
                 val now = System.currentTimeMillis()
-                if (now - lastUiUpdateMs >= 40L) {
+                if (now - lastUiUpdateMs >= 65L) {
                     lastUiUpdateMs = now
                     val posMs = ((currentBlock * samplesPerBlock * 1000L) / track.samplingFrequencyHz)
                         .coerceIn(0L, track.durationMs)
-                    val (bars, dbL, dbR) = computeTelemetry(pcmOutputBuffer, outFloatsCount, outputChannels)
+                    val (bars, dbL, dbR) = computeTelemetry(activeBuf, outFloatsCount, outputChannels)
                     _state.update {
                         it.copy(
                             positionMs = posMs,
@@ -818,11 +959,11 @@ class DsfPlayerEngine(
                 }
             }
 
-            if (completedNaturally && taskId == activeTrackTaskId && !isStopRequested.get()) {
+            if (completedNaturally && !isTaskCancelled(taskId, cancelFlag)) {
                 scope.launch { handleTrackCompleted(taskId) }
             }
         } catch (e: Exception) {
-            if (taskId == activeTrackTaskId && !isStopRequested.get()) {
+            if (!isTaskCancelled(taskId, cancelFlag)) {
                 _state.update {
                     it.copy(
                         isPlaying = false,
@@ -837,13 +978,16 @@ class DsfPlayerEngine(
                 releasePlaybackLocks()
             }
             runCatching { byteSource?.close() }
-            if (activeAudioTrack === audioTrack) {
-                activeAudioTrack = null
-            }
-            runCatching {
-                audioTrack?.pause()
-                audioTrack?.flush()
-                audioTrack?.release()
+            synchronized(outputLock) {
+                if (activeAudioTrack === audioTrack) {
+                    activeAudioTrack = null
+                    activeTrackStarted = false
+                }
+                runCatching {
+                    audioTrack?.pause()
+                    audioTrack?.flush()
+                    audioTrack?.release()
+                }
             }
         }
     }
@@ -851,21 +995,20 @@ class DsfPlayerEngine(
     /**
      * Decodes standard PCM & compressed audio (FLAC, MP3, WAV, AAC, M4A, ALAC, OGG, OPUS, AIFF,
      * AMR, WEBM, MKA, etc.) via MediaExtractor + MediaCodec and routes PCM frames through the
-     * shared audiophile post-processor (gain, soft limiter, crossfeed, balance, 16-bit TPDF / 32f).
-     * Returns false if the format needs MediaPlayer fallback (e.g. MIDI).
+     * shared audiophile post-processor (gain, peak limiter, crossfeed, balance, 16-bit TPDF / 32f).
+     * Returns false ONLY if MediaExtractor/MediaCodec cannot open the format before playback begins.
      */
     private fun runStandardCodecPlaybackLoop(
         taskId: Long,
+        cancelFlag: AtomicBoolean,
         track: DsfTrackEntity,
         startPositionMs: Long,
         autoPlay: Boolean,
         remoteUrl: String?,
         remoteHeaders: Map<String, String>,
+        onCachedStreamFile: (File) -> Unit,
     ): Boolean {
         val extractor = MediaExtractor()
-        var codec: MediaCodec? = null
-        var audioTrack: AudioTrack? = null
-
         try {
             val uri = Uri.parse(remoteUrl ?: track.uriString)
             var activeExtractor = extractor
@@ -884,6 +1027,11 @@ class DsfPlayerEngine(
                 true
             }.getOrDefault(false)
 
+            if (isTaskCancelled(taskId, cancelFlag)) {
+                runCatching { activeExtractor.release() }
+                return true
+            }
+
             if (directOk) {
                 for (i in 0 until activeExtractor.trackCount) {
                     val fmt = activeExtractor.getTrackFormat(i)
@@ -900,7 +1048,12 @@ class DsfPlayerEngine(
             // Fallback: download stream into cache via OkHttp if direct MediaExtractor HTTP fails
             if ((audioTrackIndex < 0 || inputFormat == null) && remoteUrl != null) {
                 val cached = downloadRemoteStreamToCache(remoteUrl, remoteHeaders)
+                if (isTaskCancelled(taskId, cancelFlag)) {
+                    runCatching { activeExtractor.release() }
+                    return true
+                }
                 if (cached != null && cached.exists() && cached.length() > 4096L) {
+                    onCachedStreamFile(cached)
                     runCatching { activeExtractor.release() }
                     val cacheExtractor = MediaExtractor()
                     val cacheOk = runCatching {
@@ -931,6 +1084,7 @@ class DsfPlayerEngine(
             }
             return runCodecWithPreparedExtractor(
                 taskId = taskId,
+                cancelFlag = cancelFlag,
                 track = track,
                 startPositionMs = startPositionMs,
                 autoPlay = autoPlay,
@@ -947,6 +1101,7 @@ class DsfPlayerEngine(
 
     private fun runCodecWithPreparedExtractor(
         taskId: Long,
+        cancelFlag: AtomicBoolean,
         track: DsfTrackEntity,
         startPositionMs: Long,
         autoPlay: Boolean,
@@ -957,14 +1112,14 @@ class DsfPlayerEngine(
     ): Boolean {
         var codec: MediaCodec? = null
         var audioTrack: AudioTrack? = null
+        var hasStartedOutput = false
         try {
-
             extractor.selectTrack(audioTrackIndex)
             if (startPositionMs > 0L) {
                 extractor.seekTo(startPositionMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             }
 
-            var sampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            var decoderSampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else {
                 track.samplingFrequencyHz.coerceAtLeast(44_100)
@@ -993,15 +1148,32 @@ class DsfPlayerEngine(
             codec.configure(inputFormat, null, null, 0)
             codec.start()
 
+            if (isTaskCancelled(taskId, cancelFlag)) return true
+
             val initSettings = activeDspSettings
-            var (createdTrack, actualBitFormat) = createPcmAudioTrack(sampleRate, outputChannels, initSettings)
+            var (createdTrack, actualBitFormat, actualTrackRate) = createPcmAudioTrack(
+                sampleRateHz = decoderSampleRate,
+                outputChannels = outputChannels,
+                settings = initSettings,
+            )
+            if (!registerActiveAudioTrack(createdTrack, taskId, cancelFlag)) {
+                runCatching { createdTrack.release() }
+                return true
+            }
+            hasStartedOutput = true
             audioTrack = createdTrack
-            activeAudioTrack = createdTrack
             if (isAudioFocusDucked) {
                 runCatching { createdTrack.setVolume(0.25f) }
             }
-            var processor = PcmPostProcessor(sampleRate)
-            var eqProcessor = EocoEqProcessor(sampleRate)
+
+            var outputSampleRate = actualTrackRate
+            var resampler: InterleavedLinearResampler? = if (outputSampleRate != decoderSampleRate) {
+                InterleavedLinearResampler(decoderSampleRate, outputSampleRate, outputChannels)
+            } else {
+                null
+            }
+            var processor = PcmPostProcessor(outputSampleRate)
+            var eqProcessor = EocoEqProcessor(outputSampleRate)
 
             val extractedBitrate = if (inputFormat.containsKey(MediaFormat.KEY_BIT_RATE)) {
                 inputFormat.getInteger(MediaFormat.KEY_BIT_RATE)
@@ -1013,19 +1185,23 @@ class DsfPlayerEngine(
                 it.copy(
                     isBuffering = false,
                     durationMs = resolvedDurationMs,
-                    outputPcmSampleRateHz = sampleRate,
+                    outputPcmSampleRateHz = outputSampleRate,
                     outputBitFormat = actualBitFormat,
                     decimationRatio = 1,
-                    actualSourceSampleRateHz = sampleRate,
+                    lpfCutoffHz = 0,
+                    sacdGainBoost6Db = false,
+                    actualSourceSampleRateHz = decoderSampleRate,
                     actualSourceBitrateBps = if (extractedBitrate > 0) extractedBitrate else it.actualSourceBitrateBps,
                     actualSourceMime = mime,
                 )
             }
             DsfPlaybackService.sync(context, _state.value)
 
-            if (autoPlay && !isPausedFlag.get()) {
-                createdTrack.play()
-            }
+            var trackBufferFrames = createdTrack.bufferSizeInFrames.coerceAtLeast(2048)
+            var preRollTargetFrames = minOf(outputSampleRate / 5, (trackBufferFrames * 2) / 3).coerceAtLeast(1024)
+            var trackStarted = false
+            var preRolledFrames = 0
+            var lastBoostSetting = initSettings.backgroundThreadBoost
 
             val bufferInfo = MediaCodec.BufferInfo()
             var inputEos = false
@@ -1035,21 +1211,25 @@ class DsfPlayerEngine(
 
             var floatScratch = FloatArray(16384)
             var outStereoBuffer = FloatArray(16384)
+            var resampledBuffer = FloatArray(16384)
             var outShortBuffer = ShortArray(16384)
 
-            while (taskId == activeTrackTaskId && !isStopRequested.get() && !outputEos) {
+            while (!isTaskCancelled(taskId, cancelFlag) && !outputEos) {
                 val seekTarget = pendingSeekMs.getAndSet(-1L)
                 if (seekTarget >= 0L) {
                     extractor.seekTo(seekTarget * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                     codec.flush()
+                    resampler?.reset()
                     processor.reset()
                     eqProcessor.reset()
                     inputEos = false
                     outputEos = false
+                    trackStarted = false
+                    activeTrackStarted = false
+                    preRolledFrames = 0
                     runCatching {
                         audioTrack?.pause()
                         audioTrack?.flush()
-                        if (!isPausedFlag.get()) audioTrack?.play()
                     }
                 }
 
@@ -1058,177 +1238,278 @@ class DsfPlayerEngine(
                     continue
                 }
 
-                if (!inputEos) {
-                    val inIdx = codec.dequeueInputBuffer(5000L)
-                    if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx)
-                        if (inBuf != null) {
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                codec.queueInputBuffer(
-                                    inIdx,
-                                    0,
-                                    0,
-                                    0L,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                                )
-                                inputEos = true
-                            } else {
-                                val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
-                                extractor.advance()
-                            }
+                var fedCount = 0
+                while (!inputEos && fedCount < 4) {
+                    val timeoutUs = if (fedCount == 0 && !trackStarted) 2000L else 0L
+                    val inIdx = codec.dequeueInputBuffer(timeoutUs)
+                    if (inIdx < 0) break
+                    val inBuf = codec.getInputBuffer(inIdx)
+                    if (inBuf != null) {
+                        val sampleSize = extractor.readSampleData(inBuf, 0)
+                        if (sampleSize < 0) {
+                            codec.queueInputBuffer(
+                                inIdx,
+                                0,
+                                0,
+                                0L,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                            )
+                            inputEos = true
+                        } else {
+                            val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
+                            codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
+                            extractor.advance()
                         }
                     }
+                    fedCount++
                 }
 
-                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 5000L)
-                when {
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val newFmt = codec.outputFormat
-                        val newRate = if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        } else {
-                            sampleRate
-                        }
-                        val newCh = if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
-                        } else {
-                            sourceChannels
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
-                            newFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)
-                        ) {
-                            pcmEncoding = newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                        }
-                        val newOutCh = if (newCh == 1) 1 else 2
-                        if (newRate != sampleRate || newOutCh != outputChannels) {
-                            sampleRate = newRate
-                            sourceChannels = newCh
-                            outputChannels = newOutCh
-                            runCatching {
-                                audioTrack?.pause()
-                                audioTrack?.flush()
-                                audioTrack?.release()
+                var drainedAny = false
+                while (!isTaskCancelled(taskId, cancelFlag) && !outputEos) {
+                    val outTimeoutUs = if (!drainedAny) 2500L else 0L
+                    val outIdx = codec.dequeueOutputBuffer(bufferInfo, outTimeoutUs)
+                    drainedAny = true
+                    when {
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val newFmt = codec.outputFormat
+                            val newRate = if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            } else {
+                                decoderSampleRate
                             }
-                            val pair = createPcmAudioTrack(sampleRate, outputChannels, activeDspSettings)
-                            audioTrack = pair.first
-                            actualBitFormat = pair.second
-                            activeAudioTrack = pair.first
-                            if (isAudioFocusDucked) {
-                                runCatching { pair.first.setVolume(0.25f) }
+                            val newCh = if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                            } else {
+                                sourceChannels
                             }
-                            processor = PcmPostProcessor(sampleRate)
-                            eqProcessor = EocoEqProcessor(sampleRate)
-                            if (!isPausedFlag.get()) pair.first.play()
-                            _state.update {
-                                it.copy(
-                                    outputPcmSampleRateHz = sampleRate,
-                                    outputBitFormat = actualBitFormat,
-                                )
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                                newFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)
+                            ) {
+                                pcmEncoding = newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
                             }
-                            DsfPlaybackService.sync(context, _state.value)
-                        } else {
-                            sourceChannels = newCh
-                        }
-                    }
-
-                    outIdx >= 0 -> {
-                        val outBuf = codec.getOutputBuffer(outIdx)
-                        if (outBuf != null && bufferInfo.size > 0) {
-                            outBuf.position(bufferInfo.offset)
-                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            val sampleCount = extractNormalizedPcm(
-                                buf = outBuf,
-                                byteCount = bufferInfo.size,
-                                pcmEncoding = pcmEncoding,
-                                ensureCapacity = { needed ->
-                                    if (floatScratch.size < needed) {
-                                        floatScratch = FloatArray(needed)
-                                        outStereoBuffer = FloatArray(needed)
-                                        outShortBuffer = ShortArray(needed)
+                            val newOutCh = if (newCh == 1) 1 else 2
+                            if (newRate != decoderSampleRate || newOutCh != outputChannels) {
+                                decoderSampleRate = newRate
+                                sourceChannels = newCh
+                                outputChannels = newOutCh
+                                val oldTrack = audioTrack
+                                synchronized(outputLock) {
+                                    if (activeAudioTrack === oldTrack) {
+                                        activeAudioTrack = null
+                                        activeTrackStarted = false
                                     }
-                                    floatScratch
-                                },
-                            )
-
-                            if (sampleCount > 0) {
-                                val liveSettings = activeDspSettings
-                                processor.applyGainAndLimiter(
-                                    buffer = floatScratch,
-                                    floatCount = sampleCount,
-                                    preampGainDb = liveSettings.preampGainDb,
-                                    softLimiterEnabled = liveSettings.softLimiterEnabled,
+                                    runCatching {
+                                        oldTrack?.pause()
+                                        oldTrack?.flush()
+                                        oldTrack?.release()
+                                    }
+                                }
+                                val (rebuiltTrack, rebuiltFmt, rebuiltActualRate) = createPcmAudioTrack(
+                                    sampleRateHz = decoderSampleRate,
+                                    outputChannels = outputChannels,
+                                    settings = activeDspSettings,
                                 )
-
-                                val outFloatsCount = if (sourceChannels <= 2) {
-                                    System.arraycopy(floatScratch, 0, outStereoBuffer, 0, sampleCount)
-                                    sampleCount
+                                if (!registerActiveAudioTrack(rebuiltTrack, taskId, cancelFlag)) {
+                                    runCatching { rebuiltTrack.release() }
+                                    return true
+                                }
+                                audioTrack = rebuiltTrack
+                                actualBitFormat = rebuiltFmt
+                                outputSampleRate = rebuiltActualRate
+                                if (isAudioFocusDucked) {
+                                    runCatching { rebuiltTrack.setVolume(0.25f) }
+                                }
+                                resampler = if (outputSampleRate != decoderSampleRate) {
+                                    InterleavedLinearResampler(decoderSampleRate, outputSampleRate, outputChannels)
                                 } else {
-                                    downmixToStereo(
-                                        src = floatScratch,
-                                        srcChannels = sourceChannels,
-                                        srcFloatCount = sampleCount,
-                                        dst = outStereoBuffer,
+                                    null
+                                }
+                                processor = PcmPostProcessor(outputSampleRate)
+                                eqProcessor = EocoEqProcessor(outputSampleRate)
+                                trackBufferFrames = rebuiltTrack.bufferSizeInFrames.coerceAtLeast(2048)
+                                preRollTargetFrames = minOf(outputSampleRate / 5, (trackBufferFrames * 2) / 3).coerceAtLeast(1024)
+                                trackStarted = false
+                                preRolledFrames = 0
+                                _state.update {
+                                    it.copy(
+                                        outputPcmSampleRateHz = outputSampleRate,
+                                        outputBitFormat = actualBitFormat,
+                                        actualSourceSampleRateHz = decoderSampleRate,
+                                        lpfCutoffHz = 0,
+                                        sacdGainBoost6Db = false,
                                     )
                                 }
+                                DsfPlaybackService.sync(context, _state.value)
+                            } else {
+                                sourceChannels = newCh
+                            }
+                        }
 
-                                processor.applyStereoPostProcessing(
-                                    stereoBuffer = outStereoBuffer,
-                                    floatCount = outFloatsCount,
-                                    outputChannels = outputChannels,
-                                    stereoMode = liveSettings.stereoMode,
-                                    channelBalance = liveSettings.channelBalance,
+                        outIdx >= 0 -> {
+                            val outBuf = codec.getOutputBuffer(outIdx)
+                            if (outBuf != null && bufferInfo.size > 0) {
+                                outBuf.position(bufferInfo.offset)
+                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                val sampleCount = extractNormalizedPcm(
+                                    buf = outBuf,
+                                    byteCount = bufferInfo.size,
+                                    pcmEncoding = pcmEncoding,
+                                    ensureCapacity = { needed ->
+                                        if (floatScratch.size < needed) {
+                                            floatScratch = FloatArray(needed)
+                                            outStereoBuffer = FloatArray(needed)
+                                            resampledBuffer = FloatArray(needed)
+                                            outShortBuffer = ShortArray(needed)
+                                        }
+                                        floatScratch
+                                    },
                                 )
 
-                                eqProcessor.process(
-                                    buffer = outStereoBuffer,
-                                    floatCount = outFloatsCount,
-                                    channels = outputChannels,
-                                    settings = activeEocoEqSettings,
-                                )
-
-                                val targetTrack = audioTrack
-                                if (targetTrack != null && outFloatsCount > 0) {
-                                    if (actualBitFormat == OutputBitFormat.PCM_16_TPDF) {
-                                        processor.quantizeTo16BitTpdf(outStereoBuffer, outFloatsCount, outShortBuffer)
-                                        targetTrack.write(outShortBuffer, 0, outFloatsCount, AudioTrack.WRITE_BLOCKING)
-                                    } else {
-                                        targetTrack.write(outStereoBuffer, 0, outFloatsCount, AudioTrack.WRITE_BLOCKING)
+                                if (sampleCount > 0) {
+                                    val liveSettings = activeDspSettings
+                                    if (liveSettings.backgroundThreadBoost != lastBoostSetting) {
+                                        lastBoostSetting = liveSettings.backgroundThreadBoost
+                                        applyAudioThreadPriority(lastBoostSetting)
                                     }
-                                }
 
-                                val now = System.currentTimeMillis()
-                                if (now - lastUiUpdateMs >= 40L) {
-                                    lastUiUpdateMs = now
-                                    val posMs = (bufferInfo.presentationTimeUs / 1000L).coerceIn(0L, resolvedDurationMs)
-                                    val (bars, dbL, dbR) = computeTelemetry(outStereoBuffer, outFloatsCount, outputChannels)
-                                    _state.update {
-                                        it.copy(
-                                            positionMs = posMs,
-                                            waveformLevels = bars,
-                                            peakDbLeft = dbL,
-                                            peakDbRight = dbR,
+                                    processor.applyGainAndLimiter(
+                                        buffer = floatScratch,
+                                        floatCount = sampleCount,
+                                        preampGainDb = liveSettings.preampGainDb,
+                                        softLimiterEnabled = liveSettings.softLimiterEnabled,
+                                    )
+
+                                    var outFloatsCount = if (sourceChannels <= 2) {
+                                        System.arraycopy(floatScratch, 0, outStereoBuffer, 0, sampleCount)
+                                        sampleCount
+                                    } else {
+                                        downmixToStereo(
+                                            src = floatScratch,
+                                            srcChannels = sourceChannels,
+                                            srcFloatCount = sampleCount,
+                                            dst = outStereoBuffer,
                                         )
+                                    }
+
+                                    var activeBuf = outStereoBuffer
+                                    val activeResampler = resampler
+                                    if (activeResampler != null && outFloatsCount > 0) {
+                                        outFloatsCount = activeResampler.resample(outStereoBuffer, outFloatsCount) { needed ->
+                                            if (resampledBuffer.size < needed) {
+                                                resampledBuffer = FloatArray(needed)
+                                            }
+                                            if (outShortBuffer.size < needed) {
+                                                outShortBuffer = ShortArray(needed)
+                                            }
+                                            resampledBuffer
+                                        }
+                                        activeBuf = resampledBuffer
+                                    }
+
+                                    processor.applyStereoPostProcessing(
+                                        stereoBuffer = activeBuf,
+                                        floatCount = outFloatsCount,
+                                        outputChannels = outputChannels,
+                                        stereoMode = liveSettings.stereoMode,
+                                        channelBalance = liveSettings.channelBalance,
+                                    )
+
+                                    eqProcessor.process(
+                                        buffer = activeBuf,
+                                        floatCount = outFloatsCount,
+                                        channels = outputChannels,
+                                        settings = activeEocoEqSettings,
+                                    )
+
+                                    processor.applyFinalSafetyCeiling(
+                                        buffer = activeBuf,
+                                        floatCount = outFloatsCount,
+                                        softLimiterEnabled = liveSettings.softLimiterEnabled,
+                                        channels = outputChannels,
+                                    )
+
+                                    val targetTrack = audioTrack
+                                    if (targetTrack != null && outFloatsCount > 0) {
+                                        val chunkFrames = outFloatsCount / outputChannels.coerceAtLeast(1)
+                                        if (!trackStarted && autoPlay && !isPausedFlag.get()) {
+                                            if (preRolledFrames + chunkFrames >= (trackBufferFrames * 3) / 4) {
+                                                runCatching { targetTrack.play() }
+                                                trackStarted = true
+                                                activeTrackStarted = true
+                                            }
+                                        }
+
+                                        val writeOk = if (actualBitFormat == OutputBitFormat.PCM_16_TPDF) {
+                                            if (outShortBuffer.size < outFloatsCount) {
+                                                outShortBuffer = ShortArray(outFloatsCount)
+                                            }
+                                            processor.quantizeTo16BitTpdf(activeBuf, outFloatsCount, outShortBuffer)
+                                            writeBlockingFullyShort(targetTrack, outShortBuffer, outFloatsCount, taskId, cancelFlag)
+                                        } else {
+                                            writeBlockingFullyFloat(targetTrack, activeBuf, outFloatsCount, taskId, cancelFlag)
+                                        }
+                                        if (writeOk) {
+                                            preRolledFrames += chunkFrames
+                                            if (!trackStarted && autoPlay && !isPausedFlag.get() && preRolledFrames >= preRollTargetFrames) {
+                                                runCatching { targetTrack.play() }
+                                                trackStarted = true
+                                                activeTrackStarted = true
+                                            }
+                                        }
+                                    }
+
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastUiUpdateMs >= 65L) {
+                                        lastUiUpdateMs = now
+                                        val posMs = (bufferInfo.presentationTimeUs / 1000L).coerceIn(0L, resolvedDurationMs)
+                                        val (bars, dbL, dbR) = computeTelemetry(activeBuf, outFloatsCount, outputChannels)
+                                        _state.update {
+                                            it.copy(
+                                                positionMs = posMs,
+                                                waveformLevels = bars,
+                                                peakDbLeft = dbL,
+                                                peakDbRight = dbR,
+                                            )
+                                        }
                                     }
                                 }
                             }
+                            codec.releaseOutputBuffer(outIdx, false)
+                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                if (!trackStarted && autoPlay && !isPausedFlag.get()) {
+                                    runCatching { audioTrack?.play() }
+                                    trackStarted = true
+                                    activeTrackStarted = true
+                                }
+                                outputEos = true
+                                completedNaturally = true
+                            }
                         }
-                        codec.releaseOutputBuffer(outIdx, false)
-                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            outputEos = true
-                            completedNaturally = true
-                        }
+                        else -> break
                     }
                 }
             }
 
-            if (completedNaturally && taskId == activeTrackTaskId && !isStopRequested.get()) {
+            if (completedNaturally && !isTaskCancelled(taskId, cancelFlag)) {
                 scope.launch { handleTrackCompleted(taskId) }
             }
             return true
-        } catch (_: Throwable) {
-            return false
+        } catch (t: Throwable) {
+            if (!hasStartedOutput) {
+                return false
+            }
+            if (!isTaskCancelled(taskId, cancelFlag)) {
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        errorMessage = t.message ?: "音频解码异常中断",
+                    )
+                }
+                DsfPlaybackService.sync(context, _state.value)
+            }
+            return true
         } finally {
             if (taskId == activeTrackTaskId) {
                 releasePlaybackLocks()
@@ -1238,29 +1519,35 @@ class DsfPlayerEngine(
                 codec?.release()
             }
             runCatching { extractor.release() }
-            if (activeAudioTrack === audioTrack) {
-                activeAudioTrack = null
-            }
-            runCatching {
-                audioTrack?.pause()
-                audioTrack?.flush()
-                audioTrack?.release()
+            synchronized(outputLock) {
+                if (activeAudioTrack === audioTrack) {
+                    activeAudioTrack = null
+                    activeTrackStarted = false
+                }
+                runCatching {
+                    audioTrack?.pause()
+                    audioTrack?.flush()
+                    audioTrack?.release()
+                }
             }
         }
     }
 
     private fun runMediaPlayerFallbackLoop(
         taskId: Long,
+        cancelFlag: AtomicBoolean,
         track: DsfTrackEntity,
         startPositionMs: Long,
         autoPlay: Boolean,
         remoteUrl: String?,
         remoteHeaders: Map<String, String>,
+        preCachedFile: File?,
     ) {
         var mp: MediaPlayer? = null
         val completed = AtomicBoolean(false)
 
         try {
+            if (isTaskCancelled(taskId, cancelFlag)) return
             val player = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -1269,7 +1556,17 @@ class DsfPlayerEngine(
                         .build(),
                 )
                 val uri = Uri.parse(remoteUrl ?: track.uriString)
-                val preparedDirect = runCatching {
+                val preparedPreCached = preCachedFile != null &&
+                    preCachedFile.exists() &&
+                    preCachedFile.length() > 4096L &&
+                    runCatching {
+                        setDataSource(preCachedFile.absolutePath)
+                        setOnCompletionListener { completed.set(true) }
+                        prepare()
+                        true
+                    }.getOrDefault(false)
+
+                val preparedDirect = preparedPreCached || runCatching {
                     if (remoteUrl != null) {
                         setDataSource(context, uri, remoteHeaders)
                     } else if (uri.scheme == "file" && uri.path != null) {
@@ -1285,6 +1582,7 @@ class DsfPlayerEngine(
                 if (!preparedDirect) {
                     if (remoteUrl != null) {
                         val cached = downloadRemoteStreamToCache(remoteUrl, remoteHeaders)
+                        if (isTaskCancelled(taskId, cancelFlag)) return
                         if (cached != null && cached.exists() && cached.length() > 4096L) {
                             reset()
                             setAudioAttributes(
@@ -1307,8 +1605,14 @@ class DsfPlayerEngine(
                     seekTo(startPositionMs.toInt())
                 }
             }
+            if (!registerActiveMediaPlayer(player, taskId, cancelFlag)) {
+                runCatching {
+                    player.stop()
+                    player.release()
+                }
+                return
+            }
             mp = player
-            activeMediaPlayer = player
             if (isAudioFocusDucked) {
                 runCatching { player.setVolume(0.25f, 0.25f) }
             }
@@ -1320,6 +1624,8 @@ class DsfPlayerEngine(
                     durationMs = duration,
                     outputPcmSampleRateHz = track.samplingFrequencyHz.coerceAtLeast(44_100),
                     decimationRatio = 1,
+                    lpfCutoffHz = 0,
+                    sacdGainBoost6Db = false,
                 )
             }
             DsfPlaybackService.sync(context, _state.value)
@@ -1329,7 +1635,7 @@ class DsfPlayerEngine(
             }
 
             var tick = 0L
-            while (taskId == activeTrackTaskId && !isStopRequested.get() && !completed.get()) {
+            while (!isTaskCancelled(taskId, cancelFlag) && !completed.get()) {
                 val seekTarget = pendingSeekMs.getAndSet(-1L)
                 if (seekTarget >= 0L) {
                     runCatching { player.seekTo(seekTarget.toInt()) }
@@ -1361,11 +1667,11 @@ class DsfPlayerEngine(
                 Thread.sleep(60)
             }
 
-            if (completed.get() && taskId == activeTrackTaskId && !isStopRequested.get()) {
+            if (completed.get() && !isTaskCancelled(taskId, cancelFlag)) {
                 scope.launch { handleTrackCompleted(taskId) }
             }
         } catch (e: Exception) {
-            if (taskId == activeTrackTaskId && !isStopRequested.get()) {
+            if (!isTaskCancelled(taskId, cancelFlag)) {
                 _state.update {
                     it.copy(
                         isPlaying = false,
@@ -1379,12 +1685,14 @@ class DsfPlayerEngine(
             if (taskId == activeTrackTaskId) {
                 releasePlaybackLocks()
             }
-            if (activeMediaPlayer === mp) {
-                activeMediaPlayer = null
-            }
-            runCatching {
-                mp?.stop()
-                mp?.release()
+            synchronized(outputLock) {
+                if (activeMediaPlayer === mp) {
+                    activeMediaPlayer = null
+                }
+                runCatching {
+                    mp?.stop()
+                    mp?.release()
+                }
             }
         }
     }
@@ -1450,6 +1758,9 @@ class DsfPlayerEngine(
                 val out = ensureCapacity(floatCount)
                 val fb = dup.asFloatBuffer()
                 fb.get(out, 0, floatCount)
+                for (i in 0 until floatCount) {
+                    if (!out[i].isFinite()) out[i] = 0f
+                }
                 floatCount
             }
             21 -> {
@@ -1539,7 +1850,7 @@ class DsfPlayerEngine(
         sampleRateHz: Int,
         outputChannels: Int,
         settings: DspSettings,
-    ): Pair<AudioTrack, OutputBitFormat> {
+    ): Triple<AudioTrack, OutputBitFormat, Int> {
         val candidateFormats = if (settings.outputBitFormat == OutputBitFormat.FLOAT_32) {
             listOf(OutputBitFormat.FLOAT_32, OutputBitFormat.PCM_16_TPDF)
         } else {
@@ -1558,7 +1869,11 @@ class DsfPlayerEngine(
         val usbDevice = if (settings.usbExclusiveMode) findPreferredUsbDevice() else null
         val usbSupportedRates = usbDevice?.sampleRates?.toSet().orEmpty()
         val baseRates = listOf(sampleRateHz, 48_000, 44_100).distinct()
-        val candidateRates = if (usbSupportedRates.isNotEmpty()) {
+        val candidateRates = if (
+            settings.usbExclusiveMode &&
+            usbSupportedRates.isNotEmpty() &&
+            sampleRateHz !in usbSupportedRates
+        ) {
             (baseRates.filter { it in usbSupportedRates } + baseRates).distinct()
         } else {
             baseRates
@@ -1576,14 +1891,21 @@ class DsfPlayerEngine(
                 try {
                     val minBuf = AudioTrack.getMinBufferSize(rate, channelMask, encoding)
                     if (minBuf <= 0) continue
-                    val mult = maxOf(
-                        settings.bufferMode.multiplier,
-                        if (settings.antiStutterBufferEnabled) 6 else 2,
-                    )
-                    val bufferSize = maxOf(
-                        minBuf * mult,
-                        (rate / 10) * outputChannels * bytesPerSample * (mult / 2),
-                    )
+                    val frameBytes = (outputChannels * bytesPerSample).coerceAtLeast(1)
+                    val mult = if (settings.antiStutterBufferEnabled) {
+                        settings.bufferMode.multiplier + 2
+                    } else {
+                        settings.bufferMode.multiplier
+                    }
+                    val minTargetMs = when {
+                        settings.antiStutterBufferEnabled && settings.bufferMode == AudioBufferMode.HIGH_STABILITY -> 650L
+                        settings.antiStutterBufferEnabled -> 420L
+                        settings.bufferMode == AudioBufferMode.HIGH_STABILITY -> 480L
+                        else -> 280L
+                    }
+                    val targetMinBytes = ((rate.toLong() * minTargetMs) / 1000L).toInt() * frameBytes
+                    val rawSize = maxOf(minBuf * mult, targetMinBytes)
+                    val bufferSize = ((rawSize + frameBytes - 1) / frameBytes) * frameBytes
                     val format = AudioFormat.Builder()
                         .setEncoding(encoding)
                         .setSampleRate(rate)
@@ -1599,7 +1921,8 @@ class DsfPlayerEngine(
                         if (usbDevice != null) {
                             runCatching { track.preferredDevice = usbDevice }
                         }
-                        return track to bitFmt
+                        val actualRate = track.sampleRate.takeIf { it > 0 } ?: rate
+                        return Triple(track, bitFmt, actualRate)
                     } else {
                         track.release()
                     }
@@ -1671,14 +1994,21 @@ class DsfPlayerEngine(
                     )
                     if (minBuf <= 0) continue
 
-                    val mult = maxOf(
-                        settings.bufferMode.multiplier,
-                        if (settings.antiStutterBufferEnabled) 6 else 2,
-                    )
-                    val bufferSize = maxOf(
-                        minBuf * mult,
-                        (converter.outputSampleRateHz / 10) * outputChannels * bytesPerSample * (mult / 2),
-                    )
+                    val frameBytes = (outputChannels * bytesPerSample).coerceAtLeast(1)
+                    val mult = if (settings.antiStutterBufferEnabled) {
+                        settings.bufferMode.multiplier + 2
+                    } else {
+                        settings.bufferMode.multiplier
+                    }
+                    val minTargetMs = when {
+                        settings.antiStutterBufferEnabled && settings.bufferMode == AudioBufferMode.HIGH_STABILITY -> 650L
+                        settings.antiStutterBufferEnabled -> 420L
+                        settings.bufferMode == AudioBufferMode.HIGH_STABILITY -> 480L
+                        else -> 280L
+                    }
+                    val targetMinBytes = ((converter.outputSampleRateHz.toLong() * minTargetMs) / 1000L).toInt() * frameBytes
+                    val rawSize = maxOf(minBuf * mult, targetMinBytes)
+                    val bufferSize = ((rawSize + frameBytes - 1) / frameBytes) * frameBytes
                     val format = AudioFormat.Builder()
                         .setEncoding(encoding)
                         .setSampleRate(converter.outputSampleRateHz)
@@ -1708,6 +2038,50 @@ class DsfPlayerEngine(
         throw IllegalStateException("未找到设备兼容的 PCM 输出采样率", lastError)
     }
 
+    private fun writeBlockingFullyFloat(
+        track: AudioTrack,
+        buffer: FloatArray,
+        totalCount: Int,
+        taskId: Long,
+        cancelFlag: AtomicBoolean,
+    ): Boolean {
+        var offset = 0
+        while (offset < totalCount && !isTaskCancelled(taskId, cancelFlag)) {
+            if (isPausedFlag.get()) return false
+            val written = track.write(buffer, offset, totalCount - offset, AudioTrack.WRITE_BLOCKING)
+            if (written > 0) {
+                offset += written
+            } else if (written == 0) {
+                Thread.sleep(2)
+            } else {
+                return false
+            }
+        }
+        return offset == totalCount
+    }
+
+    private fun writeBlockingFullyShort(
+        track: AudioTrack,
+        buffer: ShortArray,
+        totalCount: Int,
+        taskId: Long,
+        cancelFlag: AtomicBoolean,
+    ): Boolean {
+        var offset = 0
+        while (offset < totalCount && !isTaskCancelled(taskId, cancelFlag)) {
+            if (isPausedFlag.get()) return false
+            val written = track.write(buffer, offset, totalCount - offset, AudioTrack.WRITE_BLOCKING)
+            if (written > 0) {
+                offset += written
+            } else if (written == 0) {
+                Thread.sleep(2)
+            } else {
+                return false
+            }
+        }
+        return offset == totalCount
+    }
+
     private fun downmixToStereo(
         src: FloatArray,
         srcChannels: Int,
@@ -1723,8 +2097,8 @@ class DsfPlayerEngine(
             val fc = if (srcChannels >= 3) src[base + 2] * 0.707f else 0f
             val sl = if (srcChannels >= 5) src[base + srcChannels - 2] * 0.707f else 0f
             val sr = if (srcChannels >= 5) src[base + srcChannels - 1] * 0.707f else 0f
-            dst[outIdx++] = ((fl + fc + sl) * 0.7f).coerceIn(-1.0f, 1.0f)
-            dst[outIdx++] = ((fr + fc + sr) * 0.7f).coerceIn(-1.0f, 1.0f)
+            dst[outIdx++] = (fl + fc + sl) * 0.45f
+            dst[outIdx++] = (fr + fc + sr) * 0.45f
         }
         return outIdx
     }
@@ -1772,9 +2146,34 @@ class DsfPlayerEngine(
         return Triple(bars, dbL, dbR)
     }
 
-    private fun releaseActiveOutputs() {
+    private fun registerActiveAudioTrack(
+        track: AudioTrack,
+        taskId: Long,
+        cancelFlag: AtomicBoolean,
+    ): Boolean = synchronized(outputLock) {
+        if (isTaskCancelled(taskId, cancelFlag)) return false
+        releaseOutputsLocked()
+        activeAudioTrack = track
+        activeTrackStarted = false
+        true
+    }
+
+    private fun registerActiveMediaPlayer(
+        player: MediaPlayer,
+        taskId: Long,
+        cancelFlag: AtomicBoolean,
+    ): Boolean = synchronized(outputLock) {
+        if (isTaskCancelled(taskId, cancelFlag)) return false
+        releaseOutputsLocked()
+        activeMediaPlayer = player
+        activeTrackStarted = false
+        true
+    }
+
+    private fun releaseOutputsLocked() {
         val track = activeAudioTrack
         activeAudioTrack = null
+        activeTrackStarted = false
         if (track != null) {
             runCatching {
                 track.pause()
@@ -1789,6 +2188,12 @@ class DsfPlayerEngine(
                 mp.stop()
                 mp.release()
             }
+        }
+    }
+
+    private fun releaseActiveOutputs() {
+        synchronized(outputLock) {
+            releaseOutputsLocked()
         }
     }
 
@@ -1845,9 +2250,13 @@ class DsfPlayerEngine(
 
     @Suppress("DEPRECATION")
     private fun requestAudioFocus(): Boolean {
-        if (!activeDspSettings.audioFocusEnabled) return true
+        val focusGainType = when (activeDspSettings.audioFocusMode) {
+            AudioFocusMode.NONE -> return true
+            AudioFocusMode.TRANSIENT_MAY_DUCK -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+            AudioFocusMode.GAIN -> AudioManager.AUDIOFOCUS_GAIN
+        }
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            val req = audioFocusRequest ?: AudioFocusRequest.Builder(focusGainType)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -1862,7 +2271,7 @@ class DsfPlayerEngine(
             audioManager.requestAudioFocus(
                 audioFocusListener,
                 AudioManager.STREAM_MUSIC,
-                AudioManager.AUDIOFOCUS_GAIN,
+                focusGainType,
             ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         }
     }
