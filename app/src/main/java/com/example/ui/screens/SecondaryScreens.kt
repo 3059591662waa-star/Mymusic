@@ -733,8 +733,13 @@ fun LyricsSearchContent(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            val lyricModeBadge = when {
+                                cand.hasBilingualTranslation && !cand.syncedLyrics.isNullOrBlank() -> "逐行双语 LRC"
+                                !cand.syncedLyrics.isNullOrBlank() -> "逐行 LRC"
+                                else -> "纯文本"
+                            }
                             Text(
-                                text = "${cand.artistName} · [${cand.sourceName}] ${if (!cand.syncedLyrics.isNullOrBlank()) "逐行 LRC" else "纯文本"}",
+                                text = "${cand.artistName} · [${cand.sourceName}] $lyricModeBadge",
                                 style = MonoBadgeStyle,
                                 color = BlushPink,
                                 maxLines = 1,
@@ -791,7 +796,9 @@ fun ShareTrackContent(
     val activeLyricExcerpt = remember(lyricsState, positionMs) {
         if (lyricsState is LyricsUiState.Loaded && lyricsState.syncedLines.isNotEmpty()) {
             val idx = LrcParser.findActiveLineIndex(lyricsState.syncedLines, positionMs)
-            lyricsState.syncedLines.getOrNull(idx.coerceAtLeast(0))?.text
+            lyricsState.syncedLines.getOrNull(idx.coerceAtLeast(0))?.let { line ->
+                if (!line.translation.isNullOrBlank()) "${line.text}\n${line.translation}" else line.text
+            }
         } else {
             null
         }

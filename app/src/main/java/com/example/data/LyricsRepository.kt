@@ -1,12 +1,16 @@
 package com.example.data
 
+import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -16,6 +20,7 @@ import org.json.JSONObject
 data class LyricLine(
     val timeMs: Long,
     val text: String,
+    val translation: String? = null,
 )
 
 data class OnlineLyricsCandidate(
@@ -28,6 +33,7 @@ data class OnlineLyricsCandidate(
     val syncedLyrics: String?,
     val plainLyrics: String?,
     val sourceName: String = "LRCLIB",
+    val hasBilingualTranslation: Boolean = false,
 )
 
 sealed class LyricsUiState {
@@ -48,11 +54,86 @@ sealed class LyricsUiState {
 }
 
 object LrcParser {
+    const val TRANS_MARKER = "⟪TRANS⟫"
     private val TIMESTAMP_REGEX = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?]""")
+    private val METADATA_LINE_REGEX = Regex(
+        """^(作词|作曲|编曲|制作人|词|曲|混音|母带|和声|吉他|贝斯|鼓|监制|出品|策划|统筹|录音|OP|SP)\s*[:：]|^(Lyrics|Composed|Arranged|Produced|Mixed|Mastered)\s+by\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun containsHan(text: String): Boolean {
+        for (ch in text) {
+            val code = ch.code
+            if ((code in 0x4E00..0x9FFF) || (code in 0x3400..0x4DBF)) return true
+        }
+        return false
+    }
+
+    fun containsJapaneseKana(text: String): Boolean {
+        for (ch in text) {
+            val code = ch.code
+            if ((code in 0x3040..0x30FF) || (code in 0x31F0..0x31FF)) return true
+        }
+        return false
+    }
+
+    fun containsKoreanHangul(text: String): Boolean {
+        for (ch in text) {
+            val code = ch.code
+            if ((code in 0xAC00..0xD7AF) || (code in 0x1100..0x11FF) || (code in 0x3130..0x318F)) return true
+        }
+        return false
+    }
+
+    fun countForeignLetters(text: String): Int {
+        var count = 0
+        for (ch in text) {
+            val code = ch.code
+            val isForeignLetter = (ch in 'A'..'Z') ||
+                (ch in 'a'..'z') ||
+                (code in 0x00C0..0x024F) || // Extended Latin
+                (code in 0x0400..0x04FF) || // Cyrillic
+                (code in 0x3040..0x30FF) || // Japanese Kana
+                (code in 0x31F0..0x31FF) ||
+                (code in 0xAC00..0xD7AF) || // Hangul
+                (code in 0x1100..0x11FF) ||
+                (code in 0x0E00..0x0E7F)    // Thai
+            if (isForeignLetter) count++
+        }
+        return count
+    }
+
+    fun isMetadataOrPlaceholderLine(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed == "//" || trimmed == "~" || trimmed == "-") return true
+        return METADATA_LINE_REGEX.containsMatchIn(trimmed)
+    }
+
+    fun isForeignLineNeedingTranslation(text: String): Boolean {
+        val trimmed = text.trim()
+        if (isMetadataOrPlaceholderLine(trimmed)) return false
+        if (containsJapaneseKana(trimmed)) return true
+        if (containsKoreanHangul(trimmed)) return true
+        return !containsHan(trimmed) && countForeignLetters(trimmed) >= 2
+    }
+
+    fun isValidChineseTranslation(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed == "//" || trimmed == "~" || trimmed == "-") return false
+        return containsHan(trimmed) && !containsJapaneseKana(trimmed) && !containsKoreanHangul(trimmed)
+    }
+
+    fun needsChineseTranslation(lines: List<LyricLine>): Boolean {
+        val untranslatedForeign = lines.count { line ->
+            isForeignLineNeedingTranslation(line.text) && line.translation.isNullOrBlank()
+        }
+        if (untranslatedForeign == 0) return false
+        return untranslatedForeign >= 2 || lines.size <= 3
+    }
 
     fun parse(lrcContent: String?): List<LyricLine> {
         if (lrcContent.isNullOrBlank()) return emptyList()
-        val result = mutableListOf<LyricLine>()
+        val rawEntries = mutableListOf<Pair<Long, String>>()
 
         lrcContent.lineSequence().forEach { rawLine ->
             val line = rawLine.trim()
@@ -63,6 +144,7 @@ object LrcParser {
 
             val lastMatchEnd = matches.last().range.last + 1
             val text = line.substring(lastMatchEnd).trim()
+            if (text.isEmpty()) return@forEach
 
             for (match in matches) {
                 val min = match.groupValues[1].toLongOrNull() ?: continue
@@ -75,12 +157,139 @@ object LrcParser {
                     else -> fracRaw.take(3).toLongOrNull() ?: 0L
                 }
                 val totalMs = min * 60_000L + sec * 1000L + msPart
-                if (text.isNotEmpty()) {
-                    result.add(LyricLine(timeMs = totalMs, text = text))
-                }
+                rawEntries.add(totalMs to text)
             }
         }
-        return result.sortedBy { it.timeMs }
+
+        val sorted = rawEntries.sortedBy { it.first }
+        val merged = mutableListOf<LyricLine>()
+        for ((timeMs, rawText) in sorted) {
+            if (rawText.startsWith(TRANS_MARKER)) {
+                val cleanTrans = rawText.removePrefix(TRANS_MARKER).trim()
+                if (cleanTrans.isNotEmpty() &&
+                    cleanTrans != "//" &&
+                    merged.isNotEmpty() &&
+                    abs(timeMs - merged.last().timeMs) <= 120L &&
+                    merged.last().translation.isNullOrBlank()
+                ) {
+                    merged[merged.lastIndex] = merged.last().copy(translation = cleanTrans)
+                }
+                continue
+            }
+
+            val prev = merged.lastOrNull()
+            if (prev != null &&
+                abs(timeMs - prev.timeMs) <= 80L &&
+                prev.translation.isNullOrBlank() &&
+                isForeignLineNeedingTranslation(prev.text) &&
+                isValidChineseTranslation(rawText)
+            ) {
+                merged[merged.lastIndex] = prev.copy(translation = rawText)
+            } else {
+                merged.add(LyricLine(timeMs = timeMs, text = rawText, translation = null))
+            }
+        }
+        return merged
+    }
+
+    fun mergeOriginalAndTranslation(
+        origLines: List<LyricLine>,
+        transLines: List<LyricLine>,
+        maxToleranceMs: Long = 800L,
+    ): List<LyricLine> {
+        if (origLines.isEmpty() || transLines.isEmpty()) return origLines
+        val cleanTrans = transLines.filter {
+            it.text.isNotBlank() && it.text.trim() != "//"
+        }
+        if (cleanTrans.isEmpty()) return origLines
+
+        val usedTransIndices = BooleanArray(cleanTrans.size)
+        var cursor = 0
+
+        return origLines.map { orig ->
+            if (!orig.translation.isNullOrBlank()) return@map orig
+            if (isMetadataOrPlaceholderLine(orig.text) && !isForeignLineNeedingTranslation(orig.text)) {
+                return@map orig
+            }
+
+            while (cursor < cleanTrans.size && cleanTrans[cursor].timeMs < orig.timeMs - maxToleranceMs) {
+                cursor++
+            }
+
+            var bestIdx = -1
+            var bestDiff = Long.MAX_VALUE
+            var scan = cursor
+            while (scan < cleanTrans.size && cleanTrans[scan].timeMs <= orig.timeMs + maxToleranceMs) {
+                if (!usedTransIndices[scan]) {
+                    val diff = abs(cleanTrans[scan].timeMs - orig.timeMs)
+                    if (diff < bestDiff) {
+                        bestDiff = diff
+                        bestIdx = scan
+                    }
+                }
+                scan++
+            }
+
+            if (bestIdx >= 0) {
+                val candTrans = cleanTrans[bestIdx].text.trim()
+                if (!candTrans.equals(orig.text.trim(), ignoreCase = true) &&
+                    (isForeignLineNeedingTranslation(orig.text) || isValidChineseTranslation(candTrans))
+                ) {
+                    usedTransIndices[bestIdx] = true
+                    orig.copy(translation = candTrans)
+                } else {
+                    orig
+                }
+            } else {
+                orig
+            }
+        }
+    }
+
+    fun serializeBilingualLrc(lines: List<LyricLine>): String {
+        val sb = StringBuilder()
+        for (line in lines) {
+            val totalMs = line.timeMs.coerceAtLeast(0L)
+            val min = totalMs / 60_000L
+            val sec = (totalMs / 1000L) % 60L
+            val ms = totalMs % 1000L
+            val tag = String.format(Locale.US, "[%02d:%02d.%03d]", min, sec, ms)
+            sb.append(tag).append(line.text).append('\n')
+            val trans = line.translation?.trim()
+            if (!trans.isNullOrBlank()) {
+                sb.append(tag).append(TRANS_MARKER).append(trans).append('\n')
+            }
+        }
+        return sb.toString().trimEnd()
+    }
+
+    fun parsePlainBilingual(plainText: String?): List<Pair<String, String?>> {
+        if (plainText.isNullOrBlank()) return emptyList()
+        val out = mutableListOf<Pair<String, String?>>()
+        plainText.lineSequence().forEach { raw ->
+            val line = raw.trim()
+            if (line.isEmpty()) return@forEach
+            if (line.startsWith(TRANS_MARKER)) {
+                val trans = line.removePrefix(TRANS_MARKER).trim()
+                if (trans.isNotEmpty() && out.isNotEmpty() && out.last().second.isNullOrBlank()) {
+                    out[out.lastIndex] = out.last().first to trans
+                }
+            } else {
+                out.add(line to null)
+            }
+        }
+        return out
+    }
+
+    fun serializePlainBilingual(pairs: List<Pair<String, String?>>): String {
+        val sb = StringBuilder()
+        for ((orig, trans) in pairs) {
+            sb.append(orig).append('\n')
+            if (!trans.isNullOrBlank()) {
+                sb.append(TRANS_MARKER).append(trans.trim()).append('\n')
+            }
+        }
+        return sb.toString().trimEnd()
     }
 
     fun findActiveLineIndex(lines: List<LyricLine>, positionMs: Long): Int {
@@ -102,7 +311,7 @@ class LyricsRepository(
 ) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(7, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
     fun observeCachedLyrics(trackUri: String): Flow<DsfLyricsEntity?> =
@@ -114,13 +323,6 @@ class LyricsRepository(
         customArtist: String? = null,
         forceRefresh: Boolean = false,
     ): LyricsUiState = withContext(Dispatchers.IO) {
-        if (!forceRefresh) {
-            val cached = lyricsDao.getLyrics(track.uriString)
-            if (cached != null) {
-                return@withContext cached.toLoadedState()
-            }
-        }
-
         val queryTitle = cleanTitle(customTitle ?: track.title)
         val rawArtist = customArtist ?: track.artist
         val queryArtist = if (
@@ -130,6 +332,18 @@ class LyricsRepository(
             ""
         } else {
             cleanArtist(rawArtist)
+        }
+
+        if (!forceRefresh) {
+            val cached = lyricsDao.getLyrics(track.uriString)
+            if (cached != null) {
+                val enrichedCached = enrichCachedEntityIfNeeded(cached, queryTitle, queryArtist)
+                if (enrichedCached != null) {
+                    lyricsDao.upsertLyrics(enrichedCached)
+                    return@withContext enrichedCached.toLoadedState()
+                }
+                return@withContext cached.toLoadedState()
+            }
         }
 
         if (queryTitle.isBlank()) {
@@ -155,6 +369,18 @@ class LyricsRepository(
                         null
                     }
                 }
+                val qqDirectDef = async {
+                    if (track.platformSource == MusicPlatform.QQ_MUSIC.name &&
+                        !track.platformTrackId.isNullOrBlank() &&
+                        customTitle == null
+                    ) {
+                        runCatching {
+                            fetchQqLyricByMid(track.platformTrackId, queryTitle, queryArtist)
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                }
                 val lrclibExactDef = async {
                     if (queryArtist.isNotBlank()) {
                         runCatching {
@@ -174,27 +400,34 @@ class LyricsRepository(
                         searchLrclibOnline(queryTitle, queryArtist)
                     }.getOrDefault(emptyList())
                 }
+                val neteaseSearchDef = async {
+                    if (track.platformSource == MusicPlatform.NETEASE.name && customTitle == null) {
+                        emptyList()
+                    } else {
+                        runCatching {
+                            searchNeteaseLyricFallback(queryTitle, queryArtist)
+                        }.getOrDefault(emptyList())
+                    }
+                }
 
                 val merged = mutableListOf<OnlineLyricsCandidate>()
                 neteaseDirectDef.await()?.let { if (hasUsableContent(it)) merged.add(it) }
+                qqDirectDef.await()?.let { if (hasUsableContent(it)) merged.add(it) }
+                merged.addAll(neteaseSearchDef.await().filter { hasUsableContent(it) })
                 lrclibExactDef.await()?.let { if (hasUsableContent(it)) merged.add(it) }
                 merged.addAll(lrcMuxDef.await().filter { hasUsableContent(it) })
                 merged.addAll(lrclibSearchDef.await().filter { hasUsableContent(it) })
 
-                // 若主双引擎未命中，自动再尝试简化歌名（去除副标题/括号）及网易云兜底歌词检索
+                // 若主多引擎未命中逐行歌词，尝试去除括号/副标题二次检索
                 if (merged.none { !it.syncedLyrics.isNullOrBlank() }) {
                     val simplifiedTitle = simplifyParentheses(queryTitle)
                     if (simplifiedTitle.isNotBlank() && simplifiedTitle != queryTitle) {
                         val extraMux = runCatching { searchLrcMux(simplifiedTitle, queryArtist, null) }.getOrDefault(emptyList())
                         val extraLrcLib = runCatching { searchLrclibOnline(simplifiedTitle, queryArtist) }.getOrDefault(emptyList())
+                        val extraNetease = runCatching { searchNeteaseLyricFallback(simplifiedTitle, queryArtist) }.getOrDefault(emptyList())
+                        merged.addAll(extraNetease.filter { hasUsableContent(it) })
                         merged.addAll(extraMux.filter { hasUsableContent(it) })
                         merged.addAll(extraLrcLib.filter { hasUsableContent(it) })
-                    }
-                    if (merged.isEmpty()) {
-                        val neteaseFallback = runCatching {
-                            searchNeteaseLyricFallback(queryTitle, queryArtist)
-                        }.getOrDefault(emptyList())
-                        merged.addAll(neteaseFallback.filter { hasUsableContent(it) })
                     }
                 }
                 merged
@@ -207,7 +440,8 @@ class LyricsRepository(
                 targetDurationSec = durationSec,
             )
             if (best != null) {
-                val entity = saveCandidate(track.uriString, best)
+                val enriched = enrichCandidateWithChineseTranslation(best, candidates)
+                val entity = saveCandidate(track.uriString, enriched)
                 return@withContext entity.toLoadedState()
             }
 
@@ -226,10 +460,10 @@ class LyricsRepository(
             val cleanT = cleanTitle(title)
             val cleanA = cleanArtist(artist)
             supervisorScope {
+                val neteaseDef = async { runCatching { searchNeteaseLyricFallback(cleanT, cleanA) }.getOrDefault(emptyList()) }
                 val lrcMuxDef = async { runCatching { searchLrcMux(cleanT, cleanA, null) }.getOrDefault(emptyList()) }
                 val lrclibDef = async { runCatching { searchLrclibOnline(cleanT, cleanA) }.getOrDefault(emptyList()) }
-                val neteaseDef = async { runCatching { searchNeteaseLyricFallback(cleanT, cleanA) }.getOrDefault(emptyList()) }
-                (lrcMuxDef.await() + lrclibDef.await() + neteaseDef.await())
+                (neteaseDef.await() + lrcMuxDef.await() + lrclibDef.await())
                     .filter { hasUsableContent(it) }
                     .distinctBy { "${it.sourceName}:${it.trackName}:${it.artistName}:${it.syncedLyrics?.take(32)}" }
             }
@@ -238,7 +472,8 @@ class LyricsRepository(
 
     suspend fun applyCandidate(trackUri: String, candidate: OnlineLyricsCandidate): LyricsUiState.Loaded =
         withContext(Dispatchers.IO) {
-            saveCandidate(trackUri, candidate).toLoadedState()
+            val enriched = enrichCandidateWithChineseTranslation(candidate, emptyList())
+            saveCandidate(trackUri, enriched).toLoadedState()
         }
 
     private suspend fun saveCandidate(trackUri: String, candidate: OnlineLyricsCandidate): DsfLyricsEntity {
@@ -254,6 +489,315 @@ class LyricsRepository(
         )
         lyricsDao.upsertLyrics(entity)
         return entity
+    }
+
+    // ==================== 自动双语翻译匹配与补全 ====================
+
+    private suspend fun enrichCachedEntityIfNeeded(
+        cached: DsfLyricsEntity,
+        queryTitle: String,
+        queryArtist: String,
+    ): DsfLyricsEntity? {
+        if (cached.isInstrumental) return null
+        val parsedSynced = LrcParser.parse(cached.syncedLyricsLrc)
+        if (parsedSynced.isNotEmpty()) {
+            if (!LrcParser.needsChineseTranslation(parsedSynced)) return null
+            // 先尝试网易云人工双语匹配，再走在线自动翻译补全缺失行
+            val neteaseCandidates = if (queryTitle.isNotBlank()) {
+                runCatching { searchNeteaseLyricFallback(queryTitle, queryArtist) }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val tempCandidate = OnlineLyricsCandidate(
+                id = 0L,
+                trackName = cached.matchedTitle.ifBlank { queryTitle },
+                artistName = cached.matchedArtist.ifBlank { queryArtist },
+                albumName = cached.matchedAlbum,
+                durationSec = 0,
+                instrumental = false,
+                syncedLyrics = cached.syncedLyricsLrc,
+                plainLyrics = cached.plainLyrics,
+                sourceName = cached.sourceLabel,
+                hasBilingualTranslation = false,
+            )
+            val enriched = enrichCandidateWithChineseTranslation(tempCandidate, neteaseCandidates)
+            if (!enriched.hasBilingualTranslation && enriched.syncedLyrics == cached.syncedLyricsLrc) {
+                return null
+            }
+            return cached.copy(
+                syncedLyricsLrc = enriched.syncedLyrics ?: cached.syncedLyricsLrc,
+                plainLyrics = enriched.plainLyrics ?: cached.plainLyrics,
+                sourceLabel = enriched.sourceName,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+        }
+
+        val plainPairs = LrcParser.parsePlainBilingual(cached.plainLyrics)
+        val needsPlain = plainPairs.count { (orig, trans) ->
+            trans.isNullOrBlank() && LrcParser.isForeignLineNeedingTranslation(orig)
+        } > 0
+        if (!needsPlain) return null
+
+        val tempCandidate = OnlineLyricsCandidate(
+            id = 0L,
+            trackName = cached.matchedTitle.ifBlank { queryTitle },
+            artistName = cached.matchedArtist.ifBlank { queryArtist },
+            albumName = cached.matchedAlbum,
+            durationSec = 0,
+            instrumental = false,
+            syncedLyrics = null,
+            plainLyrics = cached.plainLyrics,
+            sourceName = cached.sourceLabel,
+            hasBilingualTranslation = false,
+        )
+        val enriched = enrichCandidateWithChineseTranslation(tempCandidate, emptyList())
+        if (!enriched.hasBilingualTranslation && enriched.plainLyrics == cached.plainLyrics) {
+            return null
+        }
+        return cached.copy(
+            plainLyrics = enriched.plainLyrics ?: cached.plainLyrics,
+            sourceLabel = enriched.sourceName,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+    }
+
+    private suspend fun enrichCandidateWithChineseTranslation(
+        candidate: OnlineLyricsCandidate,
+        otherCandidates: List<OnlineLyricsCandidate>,
+    ): OnlineLyricsCandidate {
+        if (candidate.instrumental) return candidate
+
+        var syncedLines = LrcParser.parse(candidate.syncedLyrics)
+        if (syncedLines.isNotEmpty()) {
+            if (!LrcParser.needsChineseTranslation(syncedLines)) {
+                val hasBilingual = syncedLines.any { !it.translation.isNullOrBlank() }
+                val serialized = if (hasBilingual) LrcParser.serializeBilingualLrc(syncedLines) else candidate.syncedLyrics
+                return candidate.copy(
+                    syncedLyrics = serialized,
+                    hasBilingualTranslation = hasBilingual,
+                )
+            }
+
+            // 1) 若其他候选（如网易云/QQ）自带人类校对中文翻译，优先按时间戳对齐到当前逐行歌词
+            val bilingualDonor = otherCandidates.firstOrNull {
+                it !== candidate && it.hasBilingualTranslation && !it.syncedLyrics.isNullOrBlank()
+            }
+            if (bilingualDonor != null) {
+                val donorLines = LrcParser.parse(bilingualDonor.syncedLyrics)
+                val donorTransAsLines = donorLines.mapNotNull { d ->
+                    d.translation?.takeIf { it.isNotBlank() }?.let { t -> LyricLine(d.timeMs, t) }
+                }
+                if (donorTransAsLines.isNotEmpty()) {
+                    syncedLines = LrcParser.mergeOriginalAndTranslation(
+                        origLines = syncedLines,
+                        transLines = donorTransAsLines,
+                        maxToleranceMs = 1000L,
+                    )
+                }
+            }
+
+            // 2) 对仍缺少中文翻译的外语歌词行自动联网翻译
+            val foreignTexts = syncedLines
+                .filter { it.translation.isNullOrBlank() && LrcParser.isForeignLineNeedingTranslation(it.text) }
+                .map { it.text.trim() }
+                .distinct()
+
+            if (foreignTexts.isNotEmpty()) {
+                val translatedMap = translateLinesToChineseOnline(foreignTexts)
+                if (translatedMap.isNotEmpty()) {
+                    syncedLines = syncedLines.map { line ->
+                        if (line.translation.isNullOrBlank() && LrcParser.isForeignLineNeedingTranslation(line.text)) {
+                            val zh = translatedMap[line.text.trim()]
+                            if (!zh.isNullOrBlank() && !zh.equals(line.text.trim(), ignoreCase = true)) {
+                                line.copy(translation = zh)
+                            } else {
+                                line
+                            }
+                        } else {
+                            line
+                        }
+                    }
+                }
+            }
+
+            val hasBilingual = syncedLines.any { !it.translation.isNullOrBlank() }
+            val nextSource = if (hasBilingual && !candidate.sourceName.contains("双语")) {
+                "${candidate.sourceName} · 双语"
+            } else {
+                candidate.sourceName
+            }
+            return candidate.copy(
+                syncedLyrics = LrcParser.serializeBilingualLrc(syncedLines),
+                sourceName = nextSource,
+                hasBilingualTranslation = hasBilingual,
+            )
+        }
+
+        // 纯文本歌词双语匹配
+        val plainRaw = candidate.plainLyrics
+        if (!plainRaw.isNullOrBlank()) {
+            val pairs = LrcParser.parsePlainBilingual(plainRaw)
+            val foreignPlain = pairs
+                .filter { (orig, trans) -> trans.isNullOrBlank() && LrcParser.isForeignLineNeedingTranslation(orig) }
+                .map { it.first.trim() }
+                .distinct()
+            if (foreignPlain.size >= 2 || (foreignPlain.isNotEmpty() && pairs.size <= 3)) {
+                val translatedMap = translateLinesToChineseOnline(foreignPlain)
+                if (translatedMap.isNotEmpty()) {
+                    val enrichedPairs = pairs.map { (orig, trans) ->
+                        if (trans.isNullOrBlank() && LrcParser.isForeignLineNeedingTranslation(orig)) {
+                            val zh = translatedMap[orig.trim()]
+                            if (!zh.isNullOrBlank() && !zh.equals(orig.trim(), ignoreCase = true)) {
+                                orig to zh
+                            } else {
+                                orig to null
+                            }
+                        } else {
+                            orig to trans
+                        }
+                    }
+                    val hasBilingual = enrichedPairs.any { !it.second.isNullOrBlank() }
+                    val nextSource = if (hasBilingual && !candidate.sourceName.contains("双语")) {
+                        "${candidate.sourceName} · 双语"
+                    } else {
+                        candidate.sourceName
+                    }
+                    return candidate.copy(
+                        plainLyrics = LrcParser.serializePlainBilingual(enrichedPairs),
+                        sourceName = nextSource,
+                        hasBilingualTranslation = hasBilingual,
+                    )
+                }
+            }
+        }
+        return candidate
+    }
+
+    private suspend fun translateLinesToChineseOnline(uniqueLines: List<String>): Map<String, String> {
+        if (uniqueLines.isEmpty()) return emptyMap()
+        val batches = mutableListOf<List<String>>()
+        var current = mutableListOf<String>()
+        var charCount = 0
+        for (line in uniqueLines) {
+            if (current.size >= 18 || (current.isNotEmpty() && charCount + line.length > 1200)) {
+                batches.add(current)
+                current = mutableListOf()
+                charCount = 0
+            }
+            current.add(line)
+            charCount += line.length + 1
+        }
+        if (current.isNotEmpty()) batches.add(current)
+
+        val result = mutableMapOf<String, String>()
+        // 分批并发翻译（每组最多 3 个请求，避免拥堵）
+        for (window in batches.chunked(3)) {
+            val maps = supervisorScope {
+                window.map { batch ->
+                    async { translateBatchWithFallback(batch) }
+                }.awaitAll()
+            }
+            maps.forEach { result.putAll(it) }
+        }
+        return result
+    }
+
+    private fun translateBatchWithFallback(batch: List<String>): Map<String, String> {
+        if (batch.isEmpty()) return emptyMap()
+        val direct = translateBatchViaGoogleGtx(batch)
+        if (direct != null) return direct
+
+        // 若批量行数未能 1:1 对齐，拆分为更小块保证外语与译文严格对应
+        if (batch.size > 4) {
+            val out = mutableMapOf<String, String>()
+            batch.chunked(4).forEach { sub ->
+                val subMap = translateBatchViaGoogleGtx(sub)
+                if (subMap != null) {
+                    out.putAll(subMap)
+                } else {
+                    sub.forEach { single ->
+                        translateSingleLineWithFallback(single)?.let { out[single] = it }
+                    }
+                }
+            }
+            return out
+        }
+
+        val out = mutableMapOf<String, String>()
+        batch.forEach { single ->
+            translateSingleLineWithFallback(single)?.let { out[single] = it }
+        }
+        return out
+    }
+
+    private fun translateBatchViaGoogleGtx(batch: List<String>): Map<String, String>? {
+        val joined = batch.joinToString("\n")
+        val body = FormBody.Builder()
+            .add("client", "gtx")
+            .add("sl", "auto")
+            .add("tl", "zh-CN")
+            .add("dt", "t")
+            .add("q", joined)
+            .build()
+        val req = Request.Builder()
+            .url("https://translate.googleapis.com/translate_a/single")
+            .header("User-Agent", DESKTOP_UA)
+            .post(body)
+            .build()
+        return runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val raw = resp.body?.string()?.trim().orEmpty()
+                if (!raw.startsWith("[")) return@runCatching null
+                val root = JSONArray(raw)
+                val segments = root.optJSONArray(0) ?: return@runCatching null
+                val sb = StringBuilder()
+                for (i in 0 until segments.length()) {
+                    val seg = segments.optJSONArray(i) ?: continue
+                    val piece = seg.optString(0)
+                    if (piece.isNotEmpty() && piece != "null") {
+                        sb.append(piece)
+                    }
+                }
+                val translatedLines = sb.toString()
+                    .replace("\r\n", "\n")
+                    .trimEnd('\n')
+                    .split('\n')
+                if (translatedLines.size != batch.size) return@runCatching null
+
+                val map = HashMap<String, String>(batch.size)
+                for (i in batch.indices) {
+                    val src = batch[i].trim()
+                    val dst = translatedLines[i].trim()
+                    if (dst.isNotBlank() && !dst.equals(src, ignoreCase = true)) {
+                        map[src] = dst
+                    }
+                }
+                map
+            }
+        }.getOrNull()
+    }
+
+    private fun translateSingleLineWithFallback(line: String): String? {
+        val gtx = translateBatchViaGoogleGtx(listOf(line))?.get(line.trim())
+        if (!gtx.isNullOrBlank()) return gtx
+
+        // 兜底 Lingva 公共翻译接口
+        return runCatching {
+            val encoded = URLEncoder.encode(line, "UTF-8").replace("+", "%20")
+            val req = Request.Builder()
+                .url("https://lingva.ml/api/v1/auto/zh/$encoded")
+                .header("User-Agent", DESKTOP_UA)
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val json = JSONObject(resp.body?.string() ?: return@runCatching null)
+                json.optString("translation").trim().takeIf {
+                    it.isNotBlank() && !it.equals(line.trim(), ignoreCase = true)
+                }
+            }
+        }.getOrNull()
     }
 
     // ==================== LrcMux / LrcApi 双引擎 ====================
@@ -287,7 +831,9 @@ class LyricsRepository(
                         val obj = arr.optJSONObject(i) ?: continue
                         val rawLrc = obj.optString("lyrics").ifBlank { obj.optString("lrc") }
                         if (rawLrc.isBlank()) continue
-                        val hasTimestamps = LrcParser.parse(rawLrc).isNotEmpty()
+                        val parsed = LrcParser.parse(rawLrc)
+                        val hasTimestamps = parsed.isNotEmpty()
+                        val hasBilingual = parsed.any { !it.translation.isNullOrBlank() }
                         out.add(
                             OnlineLyricsCandidate(
                                 id = (obj.optString("id").hashCode().toLong()).coerceAtLeast(1L),
@@ -299,6 +845,7 @@ class LyricsRepository(
                                 syncedLyrics = if (hasTimestamps) rawLrc else null,
                                 plainLyrics = if (hasTimestamps) null else rawLrc,
                                 sourceName = "LrcMux",
+                                hasBilingualTranslation = hasBilingual,
                             ),
                         )
                     }
@@ -325,7 +872,9 @@ class LyricsRepository(
                 if (!resp.isSuccessful) return@use
                 val rawLrc = resp.body?.string()?.trim().orEmpty()
                 if (rawLrc.isNotBlank() && !rawLrc.startsWith("{") && rawLrc.length > 20) {
-                    val hasTimestamps = LrcParser.parse(rawLrc).isNotEmpty()
+                    val parsed = LrcParser.parse(rawLrc)
+                    val hasTimestamps = parsed.isNotEmpty()
+                    val hasBilingual = parsed.any { !it.translation.isNullOrBlank() }
                     out.add(
                         OnlineLyricsCandidate(
                             id = (title + artist).hashCode().toLong(),
@@ -337,6 +886,7 @@ class LyricsRepository(
                             syncedLyrics = if (hasTimestamps) rawLrc else null,
                             plainLyrics = if (hasTimestamps) null else rawLrc,
                             sourceName = "LrcMux",
+                            hasBilingualTranslation = hasBilingual,
                         ),
                     )
                 }
@@ -411,6 +961,8 @@ class LyricsRepository(
     }
 
     private fun parseLrclibCandidateJson(obj: JSONObject): OnlineLyricsCandidate {
+        val synced = obj.optString("syncedLyrics", "").takeIf { it.isNotBlank() && it != "null" }
+        val hasBilingual = LrcParser.parse(synced).any { !it.translation.isNullOrBlank() }
         return OnlineLyricsCandidate(
             id = obj.optLong("id", 0L),
             trackName = obj.optString("trackName", "").ifBlank { obj.optString("name", "") },
@@ -418,13 +970,14 @@ class LyricsRepository(
             albumName = obj.optString("albumName", "").ifBlank { null },
             durationSec = obj.optDouble("duration", 0.0).toInt(),
             instrumental = obj.optBoolean("instrumental", false),
-            syncedLyrics = obj.optString("syncedLyrics", "").takeIf { it.isNotBlank() && it != "null" },
+            syncedLyrics = synced,
             plainLyrics = obj.optString("plainLyrics", "").takeIf { it.isNotBlank() && it != "null" },
             sourceName = "LRCLIB",
+            hasBilingualTranslation = hasBilingual,
         )
     }
 
-    // ==================== 网易云歌词兜底检索 ====================
+    // ==================== 网易云 / QQ 音乐双语歌词引擎 ====================
 
     private fun fetchNeteaseLyricById(
         songId: String,
@@ -442,19 +995,116 @@ class LyricsRepository(
             val json = JSONObject(resp.body?.string() ?: return null)
             val rawLrc = json.optJSONObject("lrc")?.optString("lyric").orEmpty()
             if (rawLrc.isBlank()) return null
-            val hasTimestamps = LrcParser.parse(rawLrc).isNotEmpty()
-            return OnlineLyricsCandidate(
+            val rawTrans = json.optJSONObject("tlyric")?.optString("lyric").orEmpty()
+
+            return buildBilingualCandidate(
                 id = songId.toLongOrNull() ?: 0L,
+                title = title,
+                artist = artist,
+                rawLrc = rawLrc,
+                rawTrans = rawTrans,
+                instrumental = json.optBoolean("nolyric", false),
+                baseSourceName = "网易云歌词",
+            )
+        }
+    }
+
+    private fun fetchQqLyricByMid(
+        songMid: String,
+        title: String,
+        artist: String,
+    ): OnlineLyricsCandidate? {
+        val req = Request.Builder()
+            .url("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=$songMid&format=json&nobase64=1")
+            .header("Referer", "https://y.qq.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val rawBody = resp.body?.string()?.trim().orEmpty()
+            val jsonText = if (rawBody.startsWith("{")) {
+                rawBody
+            } else {
+                val start = rawBody.indexOf('{')
+                val end = rawBody.lastIndexOf('}')
+                if (start >= 0 && end > start) rawBody.substring(start, end + 1) else return null
+            }
+            val json = JSONObject(jsonText)
+            val rawLrc = decodeHtmlEntities(json.optString("lyric").orEmpty())
+            if (rawLrc.isBlank()) return null
+            val rawTrans = decodeHtmlEntities(json.optString("trans").orEmpty())
+            return buildBilingualCandidate(
+                id = songMid.hashCode().toLong().coerceAtLeast(1L),
+                title = title,
+                artist = artist,
+                rawLrc = rawLrc,
+                rawTrans = rawTrans,
+                instrumental = false,
+                baseSourceName = "QQ音乐歌词",
+            )
+        }
+    }
+
+    private fun buildBilingualCandidate(
+        id: Long,
+        title: String,
+        artist: String,
+        rawLrc: String,
+        rawTrans: String,
+        instrumental: Boolean,
+        baseSourceName: String,
+    ): OnlineLyricsCandidate {
+        val origLines = LrcParser.parse(rawLrc)
+        val transLines = LrcParser.parse(rawTrans)
+        if (origLines.isNotEmpty()) {
+            val merged = LrcParser.mergeOriginalAndTranslation(origLines, transLines)
+            val hasBilingual = merged.any { !it.translation.isNullOrBlank() }
+            return OnlineLyricsCandidate(
+                id = id,
                 trackName = title,
                 artistName = artist.ifBlank { "未知艺术家" },
                 albumName = null,
                 durationSec = 0,
-                instrumental = json.optBoolean("nolyric", false),
-                syncedLyrics = if (hasTimestamps) rawLrc else null,
-                plainLyrics = if (hasTimestamps) null else rawLrc,
-                sourceName = "网易云歌词",
+                instrumental = instrumental,
+                syncedLyrics = LrcParser.serializeBilingualLrc(merged),
+                plainLyrics = null,
+                sourceName = if (hasBilingual) "$baseSourceName · 双语" else baseSourceName,
+                hasBilingualTranslation = hasBilingual,
             )
         }
+
+        // 纯文本配对回退
+        val origPlain = rawLrc.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val transPlain = rawTrans.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (origPlain.isNotEmpty() && transPlain.size == origPlain.size) {
+            val pairs = origPlain.indices.map { i -> origPlain[i] to transPlain[i] }
+            return OnlineLyricsCandidate(
+                id = id,
+                trackName = title,
+                artistName = artist.ifBlank { "未知艺术家" },
+                albumName = null,
+                durationSec = 0,
+                instrumental = instrumental,
+                syncedLyrics = null,
+                plainLyrics = LrcParser.serializePlainBilingual(pairs),
+                sourceName = "$baseSourceName · 双语",
+                hasBilingualTranslation = true,
+            )
+        }
+
+        return OnlineLyricsCandidate(
+            id = id,
+            trackName = title,
+            artistName = artist.ifBlank { "未知艺术家" },
+            albumName = null,
+            durationSec = 0,
+            instrumental = instrumental,
+            syncedLyrics = null,
+            plainLyrics = rawLrc,
+            sourceName = baseSourceName,
+            hasBilingualTranslation = false,
+        )
     }
 
     private fun searchNeteaseLyricFallback(
@@ -504,14 +1154,30 @@ class LyricsRepository(
             var score = 0.0
             if (!c.syncedLyrics.isNullOrBlank()) score += 1000.0
             else if (!c.plainLyrics.isNullOrBlank()) score += 450.0
-            if (c.trackName.equals(targetTitle, ignoreCase = true)) score += 160.0
-            else if (c.trackName.contains(targetTitle, ignoreCase = true)) score += 80.0
+
+            var titleMatched = false
+            if (c.trackName.equals(targetTitle, ignoreCase = true)) {
+                score += 180.0
+                titleMatched = true
+            } else if (c.trackName.contains(targetTitle, ignoreCase = true) ||
+                targetTitle.contains(c.trackName, ignoreCase = true)
+            ) {
+                score += 90.0
+                titleMatched = true
+            }
+
             if (targetArtist.isNotBlank()) {
                 val primaryArtist = targetArtist.split("/", "、", ",").firstOrNull()?.trim().orEmpty()
                 if (primaryArtist.isNotBlank() && c.artistName.contains(primaryArtist, ignoreCase = true)) {
-                    score += 120.0
+                    score += 140.0
                 }
             }
+
+            // 歌名匹配时，优先采用自带人工双语翻译的源（网易云/QQ）
+            if (c.hasBilingualTranslation && (titleMatched || targetArtist.isBlank())) {
+                score += 320.0
+            }
+
             if (targetDurationSec > 0 && c.durationSec > 0) {
                 val diff = abs(targetDurationSec - c.durationSec)
                 score -= diff.coerceAtMost(120) * 2.0
@@ -541,6 +1207,22 @@ class LyricsRepository(
 
     fun cleanArtist(raw: String): String {
         return raw.trim()
+    }
+
+    private fun decodeHtmlEntities(input: String): String {
+        if (input.isBlank() || !input.contains('&')) return input
+        return input
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&#10;", "\n")
+            .replace("&#13;", "")
+            .replace("&#32;", " ")
+            .replace("&#58;", ":")
+            .replace("&nbsp;", " ")
     }
 
     private fun DsfLyricsEntity.toLoadedState(): LyricsUiState.Loaded {

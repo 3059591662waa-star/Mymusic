@@ -34,13 +34,16 @@ class DesktopLyricsOverlayManager(
 
     private var rootView: LinearLayout? = null
     private var topBarView: LinearLayout? = null
+    private var lyricBlockView: LinearLayout? = null
     private var headerTextView: TextView? = null
     private var lyricTextView: TextView? = null
+    private var translationTextView: TextView? = null
     private var unlockedBackground: GradientDrawable? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var onCloseRequested: (() -> Unit)? = null
     private var onLockRequested: (() -> Unit)? = null
     private var lastRenderedLine: String = ""
+    private var lastRenderedTranslation: String = ""
     private var lastRenderedHeader: String = ""
     private var currentLocked: Boolean = false
     private var componentCallbacksRegistered: Boolean = false
@@ -84,17 +87,14 @@ class DesktopLyricsOverlayManager(
         }
 
         val headerText = "${track.title} · ${track.artist}"
-        val lyricText = when {
-            isInstrumental -> "纯音乐，请欣赏"
+        val (lyricText, translationText) = when {
+            isInstrumental -> "纯音乐，请欣赏" to ""
             lines.isNotEmpty() -> {
                 val activeIdx = LrcParser.findActiveLineIndex(lines, positionMs)
-                if (activeIdx >= 0) {
-                    lines[activeIdx].text
-                } else {
-                    lines.first().text
-                }
+                val activeLine = if (activeIdx >= 0) lines[activeIdx] else lines.first()
+                activeLine.text to activeLine.translation.orEmpty()
             }
-            else -> "${track.title} - ${track.artist}"
+            else -> "${track.title} - ${track.artist}" to ""
         }
 
         ensureOverlayAttached(locked)
@@ -105,9 +105,19 @@ class DesktopLyricsOverlayManager(
             lastRenderedHeader = headerText
             headerTextView?.text = headerText
         }
-        if (lyricText != lastRenderedLine) {
+        if (lyricText != lastRenderedLine || translationText != lastRenderedTranslation) {
             lastRenderedLine = lyricText
+            lastRenderedTranslation = translationText
             lyricTextView?.text = lyricText
+            translationTextView?.apply {
+                if (translationText.isBlank()) {
+                    text = ""
+                    visibility = View.GONE
+                } else {
+                    text = translationText
+                    visibility = View.VISIBLE
+                }
+            }
         }
     }
 
@@ -156,7 +166,7 @@ class DesktopLyricsOverlayManager(
         lp.width = targetW
         val maxAbsX = ((screenW - targetW) / 2).coerceAtLeast(0)
         lp.x = lp.x.coerceIn(-maxAbsX, maxAbsX)
-        val maxY = (screenH - dp(84f)).coerceAtLeast(0)
+        val maxY = (screenH - dp(128f)).coerceAtLeast(0)
         lp.y = lp.y.coerceIn(0, maxY)
     }
 
@@ -171,7 +181,9 @@ class DesktopLyricsOverlayManager(
         currentLocked = locked
         val container = rootView ?: return
         val topRow = topBarView
+        val blockView = lyricBlockView
         val lyricView = lyricTextView
+        val transView = translationTextView
         val lp = layoutParams ?: return
 
         if (locked) {
@@ -179,10 +191,11 @@ class DesktopLyricsOverlayManager(
             container.background = null
             container.elevation = 0f
             container.setPadding(dp(12f), dp(4f), dp(12f), dp(4f))
-            lyricView?.apply {
-                setPadding(0, 0, 0, 0)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                setShadowLayer(8f, 0f, 2f, Color.parseColor("#E6000000"))
+            blockView?.setPadding(0, 0, 0, 0)
+            // 外语原文与中文译文保持完全一致字号与阴影，作为一个整体呈现
+            listOfNotNull(lyricView, transView).forEach { tv ->
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                tv.setShadowLayer(8f, 0f, 2f, Color.parseColor("#E6000000"))
             }
             lp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -192,10 +205,10 @@ class DesktopLyricsOverlayManager(
             container.background = unlockedBackground
             container.elevation = dp(8f).toFloat()
             container.setPadding(dp(14f), dp(8f), dp(10f), dp(10f))
-            lyricView?.apply {
-                setPadding(0, dp(3f), 0, 0)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                setShadowLayer(4f, 0f, 1.5f, Color.parseColor("#AA000000"))
+            blockView?.setPadding(0, dp(3f), 0, 0)
+            listOfNotNull(lyricView, transView).forEach { tv ->
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                tv.setShadowLayer(4f, 0f, 1.5f, Color.parseColor("#AA000000"))
             }
             lp.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -268,6 +281,12 @@ class DesktopLyricsOverlayManager(
         topRow.addView(lockView)
         topRow.addView(closeView)
 
+        val lyricBlock = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(3f), 0, 0)
+        }
+
         val mainLyricView = TextView(context).apply {
             setTextColor(Color.parseColor("#FFFFB6C1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
@@ -276,11 +295,30 @@ class DesktopLyricsOverlayManager(
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             setShadowLayer(4f, 0f, 1.5f, Color.parseColor("#AA000000"))
-            setPadding(0, dp(3f), 0, 0)
         }
 
+        val transLyricView = TextView(context).apply {
+            setTextColor(Color.parseColor("#FFFFB6C1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER_HORIZONTAL
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setShadowLayer(4f, 0f, 1.5f, Color.parseColor("#AA000000"))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(2f)
+            }
+        }
+
+        lyricBlock.addView(mainLyricView)
+        lyricBlock.addView(transLyricView)
+
         container.addView(topRow)
-        container.addView(mainLyricView)
+        container.addView(lyricBlock)
 
         val typeFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -300,7 +338,7 @@ class DesktopLyricsOverlayManager(
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = 0
-            y = dp(96f).coerceIn(0, (screenH - dp(84f)).coerceAtLeast(0))
+            y = dp(96f).coerceIn(0, (screenH - dp(128f)).coerceAtLeast(0))
         }
 
         var initX = 0
@@ -361,8 +399,10 @@ class DesktopLyricsOverlayManager(
         if (added) {
             rootView = container
             topBarView = topRow
+            lyricBlockView = lyricBlock
             headerTextView = headerView
             lyricTextView = mainLyricView
+            translationTextView = transLyricView
             layoutParams = lp
             currentLocked = false
             if (!componentCallbacksRegistered) {
@@ -385,12 +425,15 @@ class DesktopLyricsOverlayManager(
         val view = rootView ?: return
         rootView = null
         topBarView = null
+        lyricBlockView = null
         headerTextView = null
         lyricTextView = null
+        translationTextView = null
         unlockedBackground = null
         layoutParams = null
         currentLocked = false
         lastRenderedLine = ""
+        lastRenderedTranslation = ""
         lastRenderedHeader = ""
         runCatching { windowManager?.removeViewImmediate(view) }
     }

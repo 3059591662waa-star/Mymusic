@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -856,43 +857,92 @@ private fun CenteredImmersiveLyricsView(
                                     label = "lyric_line_alpha",
                                 )
                                 val isActive = index == activeIndex
-                                Text(
-                                    text = line.text,
-                                    style = MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = if (isActive) 21.sp else 18.sp,
-                                        lineHeight = if (isActive) 30.sp else 26.sp,
-                                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                                    ),
-                                    color = Color.White.copy(alpha = animatedAlpha),
-                                    textAlign = TextAlign.Center,
+                                val lyricFontSize = if (isActive) 20.sp else 17.sp
+                                val lyricLineHeight = if (isActive) 28.sp else 24.sp
+                                val lyricFontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal
+                                val unifiedColor = Color.White.copy(alpha = animatedAlpha)
+
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
                                         .clip(RectangleShape)
                                         .clickable { onSeekTo(line.timeMs) }
-                                        .padding(vertical = 4.dp, horizontal = 8.dp),
-                                )
+                                        .padding(vertical = 6.dp, horizontal = 8.dp)
+                                        .testTag("lyric_item_$index"),
+                                ) {
+                                    Text(
+                                        text = line.text,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontSize = lyricFontSize,
+                                            lineHeight = lyricLineHeight,
+                                            fontWeight = lyricFontWeight,
+                                        ),
+                                        color = unifiedColor,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    if (!line.translation.isNullOrBlank()) {
+                                        Text(
+                                            text = line.translation,
+                                            style = MaterialTheme.typography.titleMedium.copy(
+                                                fontSize = lyricFontSize,
+                                                lineHeight = lyricLineHeight,
+                                                fontWeight = lyricFontWeight,
+                                            ),
+                                            color = unifiedColor,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
 
                     !lyricsState.plainText.isNullOrBlank() -> {
+                        val plainPairs = remember(lyricsState.plainText) {
+                            LrcParser.parsePlainBilingual(lyricsState.plainText)
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState())
                                 .padding(horizontal = 28.dp, vertical = 48.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
-                            Text(
-                                text = lyricsState.plainText,
-                                style = MaterialTheme.typography.bodyLarge.copy(
-                                    fontSize = 17.sp,
-                                    lineHeight = 32.sp,
-                                ),
-                                color = Color.White.copy(alpha = 0.85f),
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth(),
+                            val plainStyle = MaterialTheme.typography.bodyLarge.copy(
+                                fontSize = 17.sp,
+                                lineHeight = 25.sp,
                             )
+                            val plainColor = Color.White.copy(alpha = 0.85f)
+                            plainPairs.forEach { (orig, trans) ->
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Text(
+                                        text = orig,
+                                        style = plainStyle,
+                                        color = plainColor,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    if (!trans.isNullOrBlank()) {
+                                        Text(
+                                            text = trans,
+                                            style = plainStyle,
+                                            color = plainColor,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

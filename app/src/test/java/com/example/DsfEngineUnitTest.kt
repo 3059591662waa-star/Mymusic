@@ -673,4 +673,88 @@ class DsfEngineUnitTest {
             assertTrue(outBuf[i] in -0.55f..0.55f)
         }
     }
+
+    @Test
+    fun lrcParserDetectsForeignLyricsAcrossLanguagesWithoutFalsePositives() {
+        assertTrue(LrcParser.isForeignLineNeedingTranslation("Hello darkness, my old friend"))
+        assertTrue(LrcParser.isForeignLineNeedingTranslation("君が好きだと叫びたい")) // Japanese Kanji + Kana
+        assertTrue(LrcParser.isForeignLineNeedingTranslation("사랑을 했다 우리가 만나")) // Korean Hangul
+        assertTrue(LrcParser.isForeignLineNeedingTranslation("C'est la vie"))
+        assertFalse(LrcParser.isForeignLineNeedingTranslation("夜空中最亮的星"))
+        assertFalse(LrcParser.isForeignLineNeedingTranslation("作词 : 张三"))
+        assertFalse(LrcParser.isForeignLineNeedingTranslation("Lyrics by John Doe"))
+        assertFalse(LrcParser.isForeignLineNeedingTranslation("//"))
+
+        assertTrue(LrcParser.isValidChineseTranslation("你好，旧友"))
+        assertFalse(LrcParser.isValidChineseTranslation("君が好きだと叫びたい")) // Contains Kana -> not Chinese translation
+        assertFalse(LrcParser.isValidChineseTranslation("사랑을 했다"))
+        assertFalse(LrcParser.isValidChineseTranslation("Hello world"))
+    }
+
+    @Test
+    fun lrcParserPairsUnifiedBilingualLinesAndRoundTrips() {
+        val rawMarkerLrc = """
+            [00:10.000]Hello darkness, my old friend
+            [00:10.000]${LrcParser.TRANS_MARKER}你好，我的老朋友
+            [00:15.500]I've come to talk with you again
+            [00:15.500]${LrcParser.TRANS_MARKER}我又来与你倾谈
+        """.trimIndent()
+
+        val parsed = LrcParser.parse(rawMarkerLrc)
+        assertEquals(2, parsed.size)
+        assertEquals("Hello darkness, my old friend", parsed[0].text)
+        assertEquals("你好，我的老朋友", parsed[0].translation)
+        assertEquals("I've come to talk with you again", parsed[1].text)
+        assertEquals("我又来与你倾谈", parsed[1].translation)
+        assertEquals(1, LrcParser.findActiveLineIndex(parsed, 15_500L))
+        assertFalse(LrcParser.needsChineseTranslation(parsed))
+
+        val reserialized = LrcParser.serializeBilingualLrc(parsed)
+        val reparsed = LrcParser.parse(reserialized)
+        assertEquals(parsed, reparsed)
+
+        // Adjacent same-timestamp foreign + Chinese lines without marker also pair as one unit
+        val externalBilingualLrc = """
+            [00:20.00]君が好きだと叫びたい
+            [00:20.00]好想大声说爱你
+            [00:24.50]明日を変えてみよう
+            [00:24.50]试着改变明天吧
+        """.trimIndent()
+        val externalParsed = LrcParser.parse(externalBilingualLrc)
+        assertEquals(2, externalParsed.size)
+        assertEquals("君が好きだと叫びたい", externalParsed[0].text)
+        assertEquals("好想大声说爱你", externalParsed[0].translation)
+        assertEquals("明日を変えてみよう", externalParsed[1].text)
+        assertEquals("试着改变明天吧", externalParsed[1].translation)
+    }
+
+    @Test
+    fun lrcParserMergesOriginalAndTranslationWithOffsetAndPlainRoundTrips() {
+        val orig = LrcParser.parse(
+            """
+            [00:05.00]First line
+            [00:12.00]Second line
+            """.trimIndent(),
+        )
+        val trans = LrcParser.parse(
+            """
+            [00:05.32]第一行
+            [00:11.85]第二行
+            """.trimIndent(),
+        )
+        assertTrue(LrcParser.needsChineseTranslation(orig))
+        val merged = LrcParser.mergeOriginalAndTranslation(orig, trans)
+        assertEquals(2, merged.size)
+        assertEquals("第一行", merged[0].translation)
+        assertEquals("第二行", merged[1].translation)
+        assertFalse(LrcParser.needsChineseTranslation(merged))
+
+        val pairs = listOf(
+            "Line one" to "第一句",
+            "Line two" to null,
+        )
+        val serializedPlain = LrcParser.serializePlainBilingual(pairs)
+        assertEquals(pairs, LrcParser.parsePlainBilingual(serializedPlain))
+    }
 }
+
