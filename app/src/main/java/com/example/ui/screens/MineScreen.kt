@@ -1,8 +1,8 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,27 +11,24 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -44,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,8 +61,6 @@ import com.example.ui.theme.BlushPink
 fun MineScreen(
     accountSessions: Map<MusicPlatform, PlatformAccountSession>,
     favoritePlaylists: List<FavoritePlaylistCard>,
-    playlistSearchQuery: String = "",
-    onPlaylistSearchChange: (String) -> Unit = {},
     isRefreshing: Boolean = false,
     onRefreshPlaylists: () -> Unit = {},
     onOpenSettings: () -> Unit,
@@ -81,24 +77,6 @@ fun MineScreen(
     val firstSyncedAvatarSession = remember(loggedInSessions) {
         loggedInSessions.firstOrNull { !it.avatarUrl.isNullOrBlank() } ?: loggedInSessions.firstOrNull()
     }
-    val filteredPlaylists = remember(favoritePlaylists, playlistSearchQuery) {
-        val q = playlistSearchQuery.trim().lowercase()
-        if (q.isEmpty()) {
-            favoritePlaylists
-        } else {
-            favoritePlaylists.filter { playlist ->
-                playlist.title.lowercase().contains(q) ||
-                    playlist.subtitle.lowercase().contains(q) ||
-                    (playlist.platform?.displayName?.lowercase()?.contains(q) == true) ||
-                    (playlist.platform?.shortName?.lowercase()?.contains(q) == true) ||
-                    playlist.tracks.any { track ->
-                        track.title.lowercase().contains(q) ||
-                            track.artist.lowercase().contains(q) ||
-                            track.album.lowercase().contains(q)
-                    }
-            }
-        }
-    }
 
     PullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -111,15 +89,15 @@ fun MineScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background),
-            contentPadding = PaddingValues(vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(top = 12.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.Top,
         ) {
         // 顶部栏：「我的」 + 右上角紧凑「设置」按钮
         item {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                    .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -150,9 +128,9 @@ fun MineScreen(
                 onClick = onOpenPlatforms,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
+                    .padding(start = 16.dp, end = 16.dp, bottom = 14.dp)
                     .testTag("mine_open_platforms"),
-                shape = RoundedCornerShape(20.dp),
+                shape = RectangleShape,
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = null,
             ) {
@@ -198,7 +176,7 @@ fun MineScreen(
                                 )
                                 if (loggedInSessions.isNotEmpty()) {
                                     Surface(
-                                        shape = RoundedCornerShape(50),
+                                        shape = RectangleShape,
                                         color = BlushPink.copy(alpha = 0.18f),
                                     ) {
                                         Text(
@@ -235,7 +213,7 @@ fun MineScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                    .padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -246,11 +224,7 @@ fun MineScreen(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = if (playlistSearchQuery.isBlank()) {
-                            "${favoritePlaylists.size} 个歌单"
-                        } else {
-                            "匹配 ${filteredPlaylists.size} / ${favoritePlaylists.size} 个歌单"
-                        },
+                        text = "${favoritePlaylists.size} 个歌单",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -274,63 +248,10 @@ fun MineScreen(
             }
         }
 
-        // 我的歌单搜索框（与本地音乐搜索框保持一致样式）
-        item {
-            OutlinedTextField(
-                value = playlistSearchQuery,
-                onValueChange = { next -> onPlaylistSearchChange(next.replace('\n', ' ')) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .testTag("mine_playlist_search_input"),
-                placeholder = { Text("搜索歌单标题、平台或歌曲…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Filled.Search,
-                        contentDescription = null,
-                        tint = BlushPink,
-                    )
-                },
-                trailingIcon = {
-                    if (playlistSearchQuery.isNotEmpty()) {
-                        IconButton(
-                            onClick = { onPlaylistSearchChange("") },
-                            modifier = Modifier.minimumInteractiveComponentSize(),
-                        ) {
-                            Icon(Icons.Filled.Close, contentDescription = "清除歌单搜索")
-                        }
-                    }
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = BlushPink,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                ),
-            )
-        }
-
-        if (filteredPlaylists.isEmpty() && playlistSearchQuery.isNotBlank()) {
-            item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 32.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "未找到匹配的歌单",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        } else {
-            // 收藏的歌单列表（首项为「本地音乐」，其后为「我喜欢的音乐」、自建歌单与平台同步歌单）
-            items(filteredPlaylists, key = { it.id }) { playlist ->
-                val isLocalCard = playlist.id == PureDsfViewModel.LOCAL_MUSIC_CARD_ID
+        // 收藏的歌单列表（首项为「本地音乐」，其后为「我喜欢的音乐」、自建歌单与平台同步歌单）
+        itemsIndexed(favoritePlaylists, key = { _, it -> it.id }) { index, playlist ->
+            val isLocalCard = playlist.id == PureDsfViewModel.LOCAL_MUSIC_CARD_ID
+            Column(modifier = Modifier.animateItem()) {
                 FavoritePlaylistRowCard(
                     playlist = playlist,
                     onClick = {
@@ -347,6 +268,13 @@ fun MineScreen(
                         null
                     },
                 )
+                if (index < favoritePlaylists.lastIndex) {
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                }
             }
         }
     }
@@ -363,39 +291,28 @@ private fun FavoritePlaylistRowCard(
     val isLocalCard = playlist.id == PureDsfViewModel.LOCAL_MUSIC_CARD_ID
     val isLikedCard = playlist.id == PureDsfViewModel.LIKED_MUSIC_CARD_ID
 
-    Surface(
-        onClick = onClick,
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp)
             .testTag("playlist_card_${playlist.id}"),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (isLikedCard || isLocalCard) BlushPink.copy(alpha = 0.32f) else MaterialTheme.colorScheme.outlineVariant,
-        ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .size(56.dp)
+                .clip(RectangleShape)
+                .background(BlushPink.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(56.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(BlushPink.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center,
-            ) {
                 when {
                     !playlist.coverUrl.isNullOrBlank() -> {
                         DsfArtwork(
                             artworkPath = playlist.coverUrl,
                             modifier = Modifier.fillMaxSize(),
-                            cornerRadius = 12.dp,
+                            cornerRadius = 0.dp,
                         )
                     }
                     playlist.platform != null -> {
@@ -492,4 +409,3 @@ private fun FavoritePlaylistRowCard(
             }
         }
     }
-}

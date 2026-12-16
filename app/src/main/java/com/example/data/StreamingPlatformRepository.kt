@@ -47,23 +47,32 @@ class StreamingPlatformRepository(
         if (!forceRefresh && cachedAppleWebDevToken.isNotBlank() && (now - cachedAppleWebDevTokenAtMs) < 6 * 3600_000L) {
             return cachedAppleWebDevToken
         }
-        val html = runCatching {
-            val req = Request.Builder()
-                .url("https://music.apple.com/cn")
-                .header("User-Agent", DESKTOP_UA)
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
-            }
-        }.getOrDefault("")
+        val jwtRegex = Regex("""eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}""")
+        val metaRegex1 = Regex(
+            """<meta[^>]*name=["']desktop-music-app/config/environment["'][^>]*content=["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        val metaRegex2 = Regex(
+            """<meta[^>]*content=["']([^"']+)["'][^>]*name=["']desktop-music-app/config/environment["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        val scriptRegex = Regex("""(?:src|href)=["']([^"']*?/assets/[^"']+\.js)["']""", RegexOption.IGNORE_CASE)
 
-        if (html.isNotBlank()) {
-            // 1) Try <meta name="desktop-music-app/config/environment" content="...">
-            val metaRegex = Regex(
-                """<meta[^>]*name=["']desktop-music-app/config/environment["'][^>]*content=["']([^"']+)["']""",
-                RegexOption.IGNORE_CASE,
-            )
-            val metaRaw = metaRegex.find(html)?.groupValues?.getOrNull(1)
+        for (pageUrl in listOf("https://music.apple.com/cn", "https://music.apple.com/us")) {
+            val html = runCatching {
+                val req = Request.Builder()
+                    .url(pageUrl)
+                    .header("User-Agent", DESKTOP_UA)
+                    .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                }
+            }.getOrDefault("")
+            if (html.isBlank()) continue
+
+            val metaRaw = metaRegex1.find(html)?.groupValues?.getOrNull(1)
+                ?: metaRegex2.find(html)?.groupValues?.getOrNull(1)
             if (!metaRaw.isNullOrBlank()) {
                 val decoded = runCatching { URLDecoder.decode(metaRaw, "UTF-8") }.getOrDefault(metaRaw)
                 val tokenFromMeta = runCatching {
@@ -76,8 +85,6 @@ class StreamingPlatformRepository(
                 }
             }
 
-            // 2) Try inline JWT in HTML
-            val jwtRegex = Regex("""eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}""")
             val inlineJwt = jwtRegex.find(html)?.value.orEmpty()
             if (inlineJwt.isNotBlank()) {
                 cachedAppleWebDevToken = inlineJwt
@@ -85,10 +92,13 @@ class StreamingPlatformRepository(
                 return inlineJwt
             }
 
-            // 3) Fallback: inspect main assets/index*.js bundle from Apple Music web
-            val jsRegex = Regex("""src=["']([^"']*assets/index[^"']*\.js)["']""")
-            val jsRel = jsRegex.find(html)?.groupValues?.getOrNull(1)
-            if (!jsRel.isNullOrBlank()) {
+            val scriptPaths = scriptRegex.findAll(html)
+                .mapNotNull { it.groupValues.getOrNull(1) }
+                .distinct()
+                .sortedByDescending { it.contains("index", ignoreCase = true) }
+                .take(5)
+                .toList()
+            for (jsRel in scriptPaths) {
                 val jsUrl = if (jsRel.startsWith("http")) jsRel else "https://music.apple.com$jsRel"
                 val jsText = runCatching {
                     httpClient.newCall(
@@ -330,17 +340,27 @@ class StreamingPlatformRepository(
             MusicPlatform.SODA -> {
                 val base = session.refreshToken.trimEnd('/')
                 if (base.startsWith("http")) {
-                    val req = Request.Builder()
-                        .url("$base/luna/pc/me")
-                        .header("Cookie", token)
-                        .header("User-Agent", DESKTOP_UA)
-                        .build()
-                    val (httpCode, json) = executeJsonWithStatus(req)
-                    if (httpCode == 401 || httpCode == 403) return false
-                    if (httpCode < 0 || json == null) return true
-                    val code = json.optInt("code", 200)
+                    val endpoints = listOf("$base/luna/pc/me", "$base/api/me", "$base/me")
+                    var code = -1
+                    var json: JSONObject? = null
+                    for (ep in endpoints) {
+                        val res = executeJsonWithStatus(
+                            Request.Builder()
+                                .url(ep)
+                                .header("Cookie", token)
+                                .header("Authorization", "Bearer $token")
+                                .header("User-Agent", DESKTOP_UA)
+                                .build(),
+                        )
+                        code = res.first
+                        json = res.second
+                        if (code in 200..499 && (json != null || code == 401 || code == 403)) break
+                    }
+                    if (code == 401 || code == 403) return false
+                    if (code < 0 || json == null) return true
+                    val respCode = json.optInt("code", 200)
                     val status = json.optString("status").lowercase()
-                    code != 401 && status != "unauthorized" && status != "expired"
+                    respCode != 401 && status != "unauthorized" && status != "expired"
                 } else {
                     extractCookieValue(token, "sessionid") != null || extractCookieValue(token, "uid_tt") != null
                 }
@@ -393,8 +413,12 @@ class StreamingPlatformRepository(
     suspend fun fetchHomeFeed(
         preferredPlatform: MusicPlatform? = null,
         refreshSeed: Int = 0,
+        enabledPlatforms: Set<MusicPlatform> = MusicPlatform.entries.toSet(),
     ): HomeFeedUiState =
         withContext(Dispatchers.IO) {
+            val activeEnabled = enabledPlatforms.ifEmpty { MusicPlatform.entries.toSet() }
+            val effectivePreferred = preferredPlatform?.takeIf { it in activeEnabled }
+
             supervisorScope {
                 val neteasePools = listOf(
                     "3778678", // 热歌榜
@@ -413,44 +437,61 @@ class StreamingPlatformRepository(
                 val catName = catPools[refreshSeed % catPools.size]
                 val catOffset = (refreshSeed / catPools.size) * 2
 
-                val neteaseHotDef = async {
-                    runCatching { fetchNeteasePlaylist(neteasePools[poolIdx], 24) }.getOrDefault(emptyList())
-                }
-                val neteaseSurgeDef = async {
-                    runCatching { fetchNeteasePlaylist(neteasePools[poolIdx2], 20) }.getOrDefault(emptyList())
-                }
-                val neteaseRadarDef = async {
-                    val catChart = runCatching { fetchNeteaseCategoryPlaylist(catName, offset = catOffset) }.getOrNull()
-                    if (catChart != null) {
-                        runCatching { fetchNeteasePlaylist(catChart.playlistId, 20) }.getOrDefault(emptyList())
-                    } else {
-                        runCatching { fetchNeteasePlaylist(neteasePools[poolIdx3], 20) }.getOrDefault(emptyList())
+                val neteaseEnabled = MusicPlatform.NETEASE in activeEnabled
+                val appleEnabled = MusicPlatform.APPLE_MUSIC in activeEnabled
+                val qqEnabled = MusicPlatform.QQ_MUSIC in activeEnabled
+                val kugouEnabled = MusicPlatform.KUGOU in activeEnabled
+                val sodaEnabled = MusicPlatform.SODA in activeEnabled
+
+                val neteaseHotDef = if (neteaseEnabled) {
+                    async { runCatching { fetchNeteasePlaylist(neteasePools[poolIdx], 24) }.getOrDefault(emptyList()) }
+                } else null
+                val neteaseSurgeDef = if (neteaseEnabled) {
+                    async { runCatching { fetchNeteasePlaylist(neteasePools[poolIdx2], 20) }.getOrDefault(emptyList()) }
+                } else null
+                val neteaseRadarDef = if (neteaseEnabled) {
+                    async {
+                        val catChart = runCatching { fetchNeteaseCategoryPlaylist(catName, offset = catOffset) }.getOrNull()
+                        if (catChart != null) {
+                            runCatching { fetchNeteasePlaylist(catChart.playlistId, 20) }.getOrDefault(emptyList())
+                        } else {
+                            runCatching { fetchNeteasePlaylist(neteasePools[poolIdx3], 20) }.getOrDefault(emptyList())
+                        }
                     }
-                }
-                val appleDef = async { runCatching { fetchAppleMusicTopChart(20) }.getOrDefault(emptyList()) }
-                val qqDef = async { runCatching { fetchQqHotChart(20, topId = if (refreshSeed % 2 == 0) 26 else 27) }.getOrDefault(emptyList()) }
-                val kugouDef = async { runCatching { fetchKugouChart(18, page = (refreshSeed % 3) + 1) }.getOrDefault(emptyList()) }
-                val sodaDef = async { runCatching { fetchSodaChart(18, seed = refreshSeed) }.getOrDefault(emptyList()) }
+                } else null
+                val appleDef = if (appleEnabled) {
+                    async { runCatching { fetchAppleMusicTopChart(20) }.getOrDefault(emptyList()) }
+                } else null
+                val qqDef = if (qqEnabled) {
+                    async { runCatching { fetchQqHotChart(20, topId = if (refreshSeed % 2 == 0) 26 else 27) }.getOrDefault(emptyList()) }
+                } else null
+                val kugouDef = if (kugouEnabled) {
+                    async { runCatching { fetchKugouChart(18, page = (refreshSeed % 3) + 1) }.getOrDefault(emptyList()) }
+                } else null
+                val sodaDef = if (sodaEnabled) {
+                    async { runCatching { fetchSodaChart(18, seed = refreshSeed) }.getOrDefault(emptyList()) }
+                } else null
 
                 val rng = Random(refreshSeed * 7919L + System.currentTimeMillis() / 10_000L)
-                val neteaseHot = neteaseHotDef.await().let { if (refreshSeed > 0) it.shuffled(rng) else it }
-                val neteaseSurge = neteaseSurgeDef.await().let { if (refreshSeed > 0) it.shuffled(rng) else it }
-                val neteaseRadar = neteaseRadarDef.await().let { if (refreshSeed > 0) it.shuffled(rng) else it }
-                val appleTracks = appleDef.await().let { if (refreshSeed > 0) it.shuffled(rng) else it }
-                val qqTracks = qqDef.await().let { if (refreshSeed > 0) it.shuffled(rng) else it }
-                val kugouTracks = kugouDef.await().let { if (refreshSeed > 0) it.shuffled(rng) else it }
-                val sodaTracks = sodaDef.await().let { if (refreshSeed > 0) it.shuffled(rng) else it }
+                val neteaseHot = (neteaseHotDef?.await() ?: emptyList()).let { if (refreshSeed > 0) it.shuffled(rng) else it }
+                val neteaseSurge = (neteaseSurgeDef?.await() ?: emptyList()).let { if (refreshSeed > 0) it.shuffled(rng) else it }
+                val neteaseRadar = (neteaseRadarDef?.await() ?: emptyList()).let { if (refreshSeed > 0) it.shuffled(rng) else it }
+                val appleTracks = (appleDef?.await() ?: emptyList()).let { if (refreshSeed > 0) it.shuffled(rng) else it }
+                val qqTracks = (qqDef?.await() ?: emptyList()).let { if (refreshSeed > 0) it.shuffled(rng) else it }
+                val kugouTracks = (kugouDef?.await() ?: emptyList()).let { if (refreshSeed > 0) it.shuffled(rng) else it }
+                val sodaTracks = (sodaDef?.await() ?: emptyList()).let { if (refreshSeed > 0) it.shuffled(rng) else it }
 
-                val dailyTracks = when (preferredPlatform) {
+                val dailyTracks = when (effectivePreferred) {
+                    MusicPlatform.NETEASE -> neteaseHot
                     MusicPlatform.APPLE_MUSIC -> appleTracks
                     MusicPlatform.QQ_MUSIC -> qqTracks
                     MusicPlatform.KUGOU -> kugouTracks
                     MusicPlatform.SODA -> sodaTracks
-                    else -> neteaseHot.ifEmpty { appleTracks }.ifEmpty { qqTracks }
+                    null -> neteaseHot.ifEmpty { appleTracks }.ifEmpty { qqTracks }.ifEmpty { kugouTracks }.ifEmpty { sodaTracks }
                 }
 
                 val radarPlaylists = buildList {
-                    if (neteaseRadar.isNotEmpty() || neteaseHot.isNotEmpty()) {
+                    if (neteaseEnabled && (neteaseRadar.isNotEmpty() || neteaseHot.isNotEmpty())) {
                         val tracks = neteaseRadar.ifEmpty { neteaseHot }
                         add(
                             HomePlaylistCard(
@@ -464,7 +505,7 @@ class StreamingPlatformRepository(
                             ),
                         )
                     }
-                    if (neteaseSurge.isNotEmpty()) {
+                    if (neteaseEnabled && neteaseSurge.isNotEmpty()) {
                         add(
                             HomePlaylistCard(
                                 id = "radar_time_$refreshSeed",
@@ -477,7 +518,7 @@ class StreamingPlatformRepository(
                             ),
                         )
                     }
-                    if (appleTracks.isNotEmpty()) {
+                    if (appleEnabled && appleTracks.isNotEmpty()) {
                         add(
                             HomePlaylistCard(
                                 id = "radar_apple_$refreshSeed",
@@ -490,7 +531,7 @@ class StreamingPlatformRepository(
                             ),
                         )
                     }
-                    if (qqTracks.isNotEmpty()) {
+                    if (qqEnabled && qqTracks.isNotEmpty()) {
                         add(
                             HomePlaylistCard(
                                 id = "radar_qq_$refreshSeed",
@@ -503,7 +544,7 @@ class StreamingPlatformRepository(
                             ),
                         )
                     }
-                    if (kugouTracks.isNotEmpty()) {
+                    if (kugouEnabled && kugouTracks.isNotEmpty()) {
                         add(
                             HomePlaylistCard(
                                 id = "radar_kugou_$refreshSeed",
@@ -516,7 +557,7 @@ class StreamingPlatformRepository(
                             ),
                         )
                     }
-                    if (sodaTracks.isNotEmpty()) {
+                    if (sodaEnabled && sodaTracks.isNotEmpty()) {
                         add(
                             HomePlaylistCard(
                                 id = "radar_soda_$refreshSeed",
@@ -534,9 +575,9 @@ class StreamingPlatformRepository(
                 }
 
                 val recommended = buildList {
-                    if (preferredPlatform != null) {
+                    if (effectivePreferred != null) {
                         addAll(
-                            when (preferredPlatform) {
+                            when (effectivePreferred) {
                                 MusicPlatform.NETEASE -> neteaseHot + neteaseSurge
                                 MusicPlatform.APPLE_MUSIC -> appleTracks
                                 MusicPlatform.QQ_MUSIC -> qqTracks
@@ -546,6 +587,7 @@ class StreamingPlatformRepository(
                         )
                     } else {
                         val pools = listOf(neteaseHot, appleTracks, qqTracks, kugouTracks, sodaTracks)
+                            .filter { it.isNotEmpty() }
                         val maxLen = pools.maxOfOrNull { it.size } ?: 0
                         for (i in 0 until maxLen.coerceAtMost(8)) {
                             for (pool in pools) {
@@ -558,14 +600,14 @@ class StreamingPlatformRepository(
                 HomeFeedUiState(
                     isLoading = false,
                     errorMessage = if (recommended.isEmpty() && radarPlaylists.isEmpty()) {
-                        "网络连接较慢，可切换顶部平台或点击刷新重试。"
+                        "网络连接较慢，可切换音源或点击刷新重试。"
                     } else {
                         null
                     },
                     radarPlaylists = radarPlaylists,
                     recommendedTracks = recommended,
                     dailyTracks = dailyTracks,
-                    activeFeedPlatform = preferredPlatform,
+                    activeFeedPlatform = effectivePreferred,
                     lastUpdatedMs = System.currentTimeMillis(),
                 )
             }
@@ -574,11 +616,14 @@ class StreamingPlatformRepository(
     suspend fun search(
         query: String,
         platform: MusicPlatform? = null,
+        enabledPlatforms: Set<MusicPlatform> = MusicPlatform.entries.toSet(),
     ): List<OnlineTrackItem> = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return@withContext emptyList()
+        val activeEnabled = enabledPlatforms.ifEmpty { MusicPlatform.entries.toSet() }
 
         if (platform != null) {
+            if (platform !in activeEnabled) return@withContext emptyList()
             return@withContext when (platform) {
                 MusicPlatform.NETEASE -> runCatching { searchNetease(trimmed) }.getOrDefault(emptyList())
                 MusicPlatform.APPLE_MUSIC -> runCatching { searchAppleMusic(trimmed) }.getOrDefault(emptyList())
@@ -589,13 +634,17 @@ class StreamingPlatformRepository(
         }
 
         supervisorScope {
-            val tasks = listOf(
-                async { runCatching { searchNetease(trimmed) }.getOrDefault(emptyList()) },
-                async { runCatching { searchAppleMusic(trimmed) }.getOrDefault(emptyList()) },
-                async { runCatching { searchQqMusic(trimmed) }.getOrDefault(emptyList()) },
-                async { runCatching { searchKugou(trimmed) }.getOrDefault(emptyList()) },
-                async { runCatching { searchSoda(trimmed) }.getOrDefault(emptyList()) },
-            )
+            val tasks = activeEnabled.map { enabledPlatform ->
+                async {
+                    when (enabledPlatform) {
+                        MusicPlatform.NETEASE -> runCatching { searchNetease(trimmed) }.getOrDefault(emptyList())
+                        MusicPlatform.APPLE_MUSIC -> runCatching { searchAppleMusic(trimmed) }.getOrDefault(emptyList())
+                        MusicPlatform.QQ_MUSIC -> runCatching { searchQqMusic(trimmed) }.getOrDefault(emptyList())
+                        MusicPlatform.KUGOU -> runCatching { searchKugou(trimmed) }.getOrDefault(emptyList())
+                        MusicPlatform.SODA -> runCatching { searchSoda(trimmed) }.getOrDefault(emptyList())
+                    }
+                }
+            }
             val pools = tasks.awaitAll()
             val merged = mutableListOf<OnlineTrackItem>()
             val maxLen = pools.maxOfOrNull { it.size } ?: 0
@@ -629,7 +678,7 @@ class StreamingPlatformRepository(
 
             if (platform == MusicPlatform.SODA && trackId.isNotBlank() && session?.isLoggedIn == true && session.refreshToken.startsWith("http")) {
                 val base = session.refreshToken.trimEnd('/')
-                val sodaResolved = resolveQishuiApiStreamInfo(base, trackId, session.authCookieOrToken, qualityPreference)
+                val sodaResolved = resolveLibresodaStreamInfo(base, trackId, session.authCookieOrToken, qualityPreference)
                 if (sodaResolved != null && isUrlPlayableAudio(sodaResolved.url, baseHeaders)) {
                     return@withContext sodaResolved.copy(headers = baseHeaders)
                 }
@@ -806,25 +855,59 @@ class StreamingPlatformRepository(
 
     // ==================== 搜索页国际热榜与语种方格 (网易云实时抓取) ====================
 
-    suspend fun fetchSearchDiscoverBoards(): SearchDiscoverState = withContext(Dispatchers.IO) {
+    suspend fun fetchSearchDiscoverBoards(
+        enabledPlatforms: Set<MusicPlatform> = MusicPlatform.entries.toSet(),
+    ): SearchDiscoverState = withContext(Dispatchers.IO) {
+        val activeEnabled = enabledPlatforms.ifEmpty { MusicPlatform.entries.toSet() }
+        val neteaseEnabled = MusicPlatform.NETEASE in activeEnabled
+        val qqEnabled = MusicPlatform.QQ_MUSIC in activeEnabled
+        val kugouEnabled = MusicPlatform.KUGOU in activeEnabled
+        val appleEnabled = MusicPlatform.APPLE_MUSIC in activeEnabled
+        val sodaEnabled = MusicPlatform.SODA in activeEnabled
+
         supervisorScope {
-            val toplistDef = async { runCatching { fetchNeteaseOfficialToplist() }.getOrDefault(emptyList()) }
-            val topHitDef = async { runCatching { searchNeteasePlaylist("TopHit", "TopHit") }.getOrDefault(emptyList()) }
+            val toplistDef = if (neteaseEnabled) {
+                async { runCatching { fetchNeteaseOfficialToplist() }.getOrDefault(emptyList()) }
+            } else null
+            val topHitDef = if (neteaseEnabled) {
+                async { runCatching { searchNeteasePlaylist("TopHit", "TopHit") }.getOrDefault(emptyList()) }
+            } else null
             val languageCats = listOf("日语", "英语", "流行", "华语", "粤语", "韩语", "电子", "ACG", "民谣", "说唱")
-            val langDefs = languageCats.map { cat ->
-                cat to async { runCatching { fetchNeteaseCategoryPlaylist(cat) }.getOrNull() }
+            val langDefs = if (neteaseEnabled) {
+                languageCats.map { cat ->
+                    cat to async { runCatching { fetchNeteaseCategoryPlaylist(cat) }.getOrNull() }
+                }
+            } else emptyList()
+
+            // 同步抓取已启用音乐平台的真实榜单（抓取到什么显示什么，空榜单自动过滤）
+            val qqMetasDef = if (qqEnabled) {
+                async { runCatching { fetchQqToplistDirectory().take(10) }.getOrDefault(emptyList()) }
+            } else null
+            val kugouMetasDef = if (kugouEnabled) {
+                async { runCatching { fetchKugouRankDirectory().take(10) }.getOrDefault(emptyList()) }
+            } else null
+            val appleTopDef = if (appleEnabled) {
+                async { runCatching { fetchAppleMusicTopChart(25) }.getOrDefault(emptyList()) }
+            } else null
+            val sodaHotDef = if (sodaEnabled) {
+                async { runCatching { fetchSodaChart(25, seed = 0) }.getOrDefault(emptyList()) }
+            } else null
+
+            val qqMetas = qqMetasDef?.await() ?: emptyList()
+            val kugouMetas = kugouMetasDef?.await() ?: emptyList()
+            val qqChartDefs = qqMetas.map { meta ->
+                meta to async {
+                    runCatching { fetchQqHotChart(25, topId = meta.topId, period = meta.period) }.getOrDefault(emptyList())
+                }
+            }
+            val kugouChartDefs = kugouMetas.map { meta ->
+                meta to async {
+                    runCatching { fetchKugouChart(25, page = 1, rankId = meta.rankId) }.getOrDefault(emptyList())
+                }
             }
 
-            // 同步抓取其他音乐平台的真实榜单（抓取到什么显示什么，空榜单自动过滤）
-            val qqHotDef = async { runCatching { fetchQqHotChart(15, topId = 26) }.getOrDefault(emptyList()) }
-            val qqNewDef = async { runCatching { fetchQqHotChart(15, topId = 27) }.getOrDefault(emptyList()) }
-            val kugouTopDef = async { runCatching { fetchKugouChart(15, rankId = 8888) }.getOrDefault(emptyList()) }
-            val kugouSurgeDef = async { runCatching { fetchKugouChart(15, rankId = 6666) }.getOrDefault(emptyList()) }
-            val appleTopDef = async { runCatching { fetchAppleMusicTopChart(15) }.getOrDefault(emptyList()) }
-            val sodaHotDef = async { runCatching { fetchSodaChart(15, seed = 0) }.getOrDefault(emptyList()) }
-
-            val officialToplists = toplistDef.await()
-            val topHitBoards = topHitDef.await()
+            val officialToplists = toplistDef?.await() ?: emptyList()
+            val topHitBoards = topHitDef?.await() ?: emptyList()
 
             val globalKeywords = listOf(
                 "TopHit", "Billboard", "UK", "Oricon", "日本", "美国", "韩国", "法国", "Beatport", "iTunes", "欧美", "全球",
@@ -832,9 +915,13 @@ class StreamingPlatformRepository(
             val prioritizedGlobal = officialToplists.filter { item ->
                 globalKeywords.any { kw -> item.title.contains(kw, ignoreCase = true) }
             }
-            val mergedGlobal = (topHitBoards + prioritizedGlobal + officialToplists)
-                .distinctBy { it.playlistId }
-                .take(12)
+            val mergedGlobal = if (neteaseEnabled) {
+                (topHitBoards + prioritizedGlobal + officialToplists)
+                    .distinctBy { it.playlistId }
+                    .take(12)
+            } else {
+                emptyList()
+            }
 
             val langBoardsFromToplist = officialToplists.filter { item ->
                 item.title.contains("日语") ||
@@ -860,71 +947,55 @@ class StreamingPlatformRepository(
             }
 
             val fetchedCats = langDefs.mapNotNull { (_, def) -> def.await() }
-            val mergedLang = (fetchedCats + langBoardsFromToplist)
-                .distinctBy { it.playlistId }
-                .take(12)
+            val mergedLang = if (neteaseEnabled) {
+                (fetchedCats + langBoardsFromToplist)
+                    .distinctBy { it.playlistId }
+                    .take(12)
+            } else {
+                emptyList()
+            }
 
-            val qqHot = qqHotDef.await()
-            val qqNew = qqNewDef.await()
-            val kugouTop = kugouTopDef.await()
-            val kugouSurge = kugouSurgeDef.await()
-            val appleTop = appleTopDef.await()
-            val sodaHot = sodaHotDef.await()
+            val qqBoards = qqChartDefs.mapNotNull { (meta, def) ->
+                val tracks = def.await()
+                if (tracks.isEmpty()) {
+                    null
+                } else {
+                    val displayTitle = if (meta.title.startsWith("QQ")) meta.title else "QQ音乐 · ${meta.title}"
+                    PlatformQuickPlaylist(
+                        id = "discover_qq_${meta.topId}",
+                        title = displayTitle,
+                        subtitle = meta.subtitle,
+                        coverUrl = meta.coverUrl ?: tracks.firstNotNullOfOrNull { it.coverUrl },
+                        trackCount = tracks.size,
+                        platform = MusicPlatform.QQ_MUSIC,
+                        tracks = tracks,
+                    )
+                }
+            }
+            val kugouBoards = kugouChartDefs.mapNotNull { (meta, def) ->
+                val tracks = def.await()
+                if (tracks.isEmpty()) {
+                    null
+                } else {
+                    val displayTitle = if (meta.title.startsWith("酷狗")) meta.title else "酷狗音乐 · ${meta.title}"
+                    PlatformQuickPlaylist(
+                        id = "discover_kugou_${meta.rankId}",
+                        title = displayTitle,
+                        subtitle = meta.subtitle,
+                        coverUrl = meta.coverUrl ?: tracks.firstNotNullOfOrNull { it.coverUrl },
+                        trackCount = tracks.size,
+                        platform = MusicPlatform.KUGOU,
+                        tracks = tracks,
+                    )
+                }
+            }
+            val appleTop = appleTopDef?.await() ?: emptyList()
+            val sodaHot = sodaHotDef?.await() ?: emptyList()
 
             val scrapedPlatformCharts = buildList {
-                if (qqHot.isNotEmpty()) {
-                    add(
-                        PlatformQuickPlaylist(
-                            id = "discover_qq_hot_26",
-                            title = "QQ音乐 · 热歌榜",
-                            subtitle = "QQ音乐官方实时热歌排行",
-                            coverUrl = qqHot.firstNotNullOfOrNull { it.coverUrl },
-                            trackCount = qqHot.size,
-                            platform = MusicPlatform.QQ_MUSIC,
-                            tracks = qqHot,
-                        ),
-                    )
-                }
-                if (qqNew.isNotEmpty()) {
-                    add(
-                        PlatformQuickPlaylist(
-                            id = "discover_qq_new_27",
-                            title = "QQ音乐 · 新歌榜",
-                            subtitle = "QQ音乐每日流行新歌风向",
-                            coverUrl = qqNew.firstNotNullOfOrNull { it.coverUrl },
-                            trackCount = qqNew.size,
-                            platform = MusicPlatform.QQ_MUSIC,
-                            tracks = qqNew,
-                        ),
-                    )
-                }
-                if (kugouTop.isNotEmpty()) {
-                    add(
-                        PlatformQuickPlaylist(
-                            id = "discover_kugou_8888",
-                            title = "酷狗音乐 · TOP500",
-                            subtitle = "酷狗全网实测热度榜",
-                            coverUrl = kugouTop.firstNotNullOfOrNull { it.coverUrl },
-                            trackCount = kugouTop.size,
-                            platform = MusicPlatform.KUGOU,
-                            tracks = kugouTop,
-                        ),
-                    )
-                }
-                if (kugouSurge.isNotEmpty()) {
-                    add(
-                        PlatformQuickPlaylist(
-                            id = "discover_kugou_6666",
-                            title = "酷狗音乐 · 飙升榜",
-                            subtitle = "酷狗播放热度飙升单曲",
-                            coverUrl = kugouSurge.firstNotNullOfOrNull { it.coverUrl },
-                            trackCount = kugouSurge.size,
-                            platform = MusicPlatform.KUGOU,
-                            tracks = kugouSurge,
-                        ),
-                    )
-                }
-                if (appleTop.isNotEmpty()) {
+                if (qqEnabled) addAll(qqBoards)
+                if (kugouEnabled) addAll(kugouBoards)
+                if (appleEnabled && appleTop.isNotEmpty()) {
                     add(
                         PlatformQuickPlaylist(
                             id = "discover_apple_top",
@@ -937,7 +1008,7 @@ class StreamingPlatformRepository(
                         ),
                     )
                 }
-                if (sodaHot.isNotEmpty()) {
+                if (sodaEnabled && sodaHot.isNotEmpty()) {
                     add(
                         PlatformQuickPlaylist(
                             id = "discover_soda_hot",
@@ -1002,7 +1073,7 @@ class StreamingPlatformRepository(
         MusicPlatform.KUGOU -> emptyList()
         MusicPlatform.SODA -> {
             if (session.refreshToken.startsWith("http")) {
-                fetchQishuiUserPlaylists(session.refreshToken.trimEnd('/'), session.authCookieOrToken)
+                fetchLibresodaUserPlaylists(session.refreshToken.trimEnd('/'), session.authCookieOrToken)
             } else {
                 emptyList()
             }
@@ -1082,32 +1153,56 @@ class StreamingPlatformRepository(
                     } else {
                         emptyList()
                     }
-                    val hot = runCatching { fetchQqHotChart(25) }.getOrDefault(emptyList())
-                    val hotPlaylist = PlatformQuickPlaylist(
-                        id = "qq_hot_26",
-                        title = "QQ音乐 · 热歌榜",
-                        subtitle = "QQ音乐官方流行热歌榜单",
-                        coverUrl = hot.firstOrNull()?.coverUrl,
-                        trackCount = hot.size,
-                        platform = MusicPlatform.QQ_MUSIC,
-                        tracks = hot,
-                    )
-                    (userLists + listOf(hotPlaylist)).distinctBy { it.id }
+                    val metas = fetchQqToplistDirectory().take(8)
+                    val chartBoards = supervisorScope {
+                        metas.map { meta ->
+                            meta to async {
+                                runCatching { fetchQqHotChart(25, topId = meta.topId, period = meta.period) }.getOrDefault(emptyList())
+                            }
+                        }.mapNotNull { (meta, def) ->
+                            val tracks = def.await()
+                            if (tracks.isEmpty()) {
+                                null
+                            } else {
+                                PlatformQuickPlaylist(
+                                    id = "qq_top_${meta.topId}",
+                                    title = if (meta.title.startsWith("QQ")) meta.title else "QQ音乐 · ${meta.title}",
+                                    subtitle = meta.subtitle,
+                                    coverUrl = meta.coverUrl ?: tracks.firstNotNullOfOrNull { it.coverUrl },
+                                    trackCount = tracks.size,
+                                    platform = MusicPlatform.QQ_MUSIC,
+                                    tracks = tracks,
+                                )
+                            }
+                        }
+                    }
+                    (userLists + chartBoards).distinctBy { it.id }
                 }
 
                 MusicPlatform.KUGOU -> {
-                    val top500 = runCatching { fetchKugouChart(25) }.getOrDefault(emptyList())
-                    listOf(
-                        PlatformQuickPlaylist(
-                            id = "kugou_top500",
-                            title = "酷狗 TOP500",
-                            subtitle = "酷狗音乐全网实时播放榜",
-                            coverUrl = top500.firstOrNull()?.coverUrl,
-                            trackCount = top500.size,
-                            platform = MusicPlatform.KUGOU,
-                            tracks = top500,
-                        ),
-                    )
+                    val metas = fetchKugouRankDirectory().take(8)
+                    supervisorScope {
+                        metas.map { meta ->
+                            meta to async {
+                                runCatching { fetchKugouChart(25, page = 1, rankId = meta.rankId) }.getOrDefault(emptyList())
+                            }
+                        }.mapNotNull { (meta, def) ->
+                            val tracks = def.await()
+                            if (tracks.isEmpty()) {
+                                null
+                            } else {
+                                PlatformQuickPlaylist(
+                                    id = "kugou_rank_${meta.rankId}",
+                                    title = if (meta.title.startsWith("酷狗")) meta.title else "酷狗 · ${meta.title}",
+                                    subtitle = meta.subtitle,
+                                    coverUrl = meta.coverUrl ?: tracks.firstNotNullOfOrNull { it.coverUrl },
+                                    trackCount = tracks.size,
+                                    platform = MusicPlatform.KUGOU,
+                                    tracks = tracks,
+                                )
+                            }
+                        }
+                    }
                 }
 
                 MusicPlatform.SODA -> {
@@ -1138,10 +1233,17 @@ class StreamingPlatformRepository(
                     val devTok = effectiveAppleDeveloperToken(session)
                     fetchApplePlaylistTracks(playlist.id, session.authCookieOrToken, devTok)
                 }
-                MusicPlatform.KUGOU -> fetchKugouChart(30)
+                MusicPlatform.KUGOU -> {
+                    val rankId = playlist.id
+                        .removePrefix("kugou_rank_")
+                        .removePrefix("discover_kugou_")
+                        .toIntOrNull()
+                        ?: 8888
+                    fetchKugouChart(50, rankId = rankId)
+                }
                 MusicPlatform.SODA -> {
                     if (session.isLoggedIn && session.refreshToken.startsWith("http") && playlist.id != "soda_viral") {
-                        fetchQishuiPlaylistTracks(session.refreshToken.trimEnd('/'), playlist.id, session.authCookieOrToken)
+                        fetchLibresodaPlaylistTracks(session.refreshToken.trimEnd('/'), playlist.id, session.authCookieOrToken)
                             .ifEmpty { fetchSodaChart(30) }
                     } else {
                         fetchSodaChart(30)
@@ -1474,7 +1576,7 @@ class StreamingPlatformRepository(
 
     // ==================== Apple Music / iTunes ====================
 
-    private fun fetchAppleMusicTopChart(limit: Int): List<OnlineTrackItem> {
+    private suspend fun fetchAppleMusicTopChart(limit: Int): List<OnlineTrackItem> {
         val rssReq = Request.Builder()
             .url("https://rss.applemarketingtools.com/api/v2/cn/music/most-played/$limit/songs.json")
             .header("User-Agent", DESKTOP_UA)
@@ -1518,15 +1620,125 @@ class StreamingPlatformRepository(
         return out
     }
 
-    private fun searchAppleMusic(query: String): List<OnlineTrackItem> {
-        val encoded = URLEncoder.encode(query, "UTF-8")
-        val req = Request.Builder()
-            .url("https://itunes.apple.com/search?term=$encoded&media=music&entity=song&limit=20&country=cn")
-            .header("User-Agent", DESKTOP_UA)
-            .build()
-        val json = executeJson(req) ?: return emptyList()
-        val arr = json.optJSONArray("results") ?: return emptyList()
-        return parseItunesArray(arr, MusicPlatform.APPLE_MUSIC, "Apple")
+    private suspend fun searchAppleMusic(query: String): List<OnlineTrackItem> {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return emptyList()
+        val encodedPlus = URLEncoder.encode(trimmed, "UTF-8")
+        val encodedPct = encodedPlus.replace("+", "%20")
+
+        // 1) 优先尝试 Apple Music Web Catalog Search API (amp-api.music.apple.com)
+        val session = runCatching { accountStore.getSession(MusicPlatform.APPLE_MUSIC) }.getOrNull()
+        var devTok = effectiveAppleDeveloperToken(session)
+        if (devTok.isNotBlank()) {
+            val catalogResults = searchAppleWebCatalog(
+                encodedQuery = encodedPct,
+                devToken = devTok,
+                userToken = session?.takeIf { it.isLoggedIn }?.authCookieOrToken,
+                onUnauthorized = {
+                    devTok = fetchAppleWebDeveloperToken(forceRefresh = true)
+                    devTok
+                },
+            )
+            if (catalogResults.isNotEmpty()) {
+                return catalogResults
+            }
+        }
+
+        // 2) 多区域 iTunes Search API 兜底（cn 区部分华语/版权曲目缺失时自动扩展 hk / tw / us / 默认区）
+        val itunesUrls = listOf(
+            "https://itunes.apple.com/search?term=$encodedPlus&media=music&entity=song&limit=25&country=cn&lang=zh_cn",
+            "https://itunes.apple.com/search?term=$encodedPlus&media=music&entity=song&limit=25&country=hk&lang=zh_cn",
+            "https://itunes.apple.com/search?term=$encodedPlus&media=music&entity=song&limit=25&country=us",
+            "https://itunes.apple.com/search?term=$encodedPlus&media=music&entity=song&limit=25",
+        )
+        for (url in itunesUrls) {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", DESKTOP_UA)
+                .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                .build()
+            val arr = executeJson(req)?.optJSONArray("results") ?: continue
+            val parsed = parseItunesArray(arr, MusicPlatform.APPLE_MUSIC, "Apple")
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyList()
+    }
+
+    private fun searchAppleWebCatalog(
+        encodedQuery: String,
+        devToken: String,
+        userToken: String?,
+        onUnauthorized: () -> String,
+    ): List<OnlineTrackItem> {
+        var activeToken = devToken
+        for (storefront in listOf("cn", "hk", "us")) {
+            val url = "https://amp-api.music.apple.com/v1/catalog/$storefront/search" +
+                "?term=$encodedQuery&types=songs&limit=25&l=zh-Hans-CN"
+            var attempt = 0
+            while (attempt < 2 && activeToken.isNotBlank()) {
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $activeToken")
+                    .header("Origin", "https://music.apple.com")
+                    .header("Referer", "https://music.apple.com/")
+                    .header("User-Agent", DESKTOP_UA)
+                    .header("Accept", "application/json")
+                if (!userToken.isNullOrBlank()) {
+                    reqBuilder.header("Music-User-Token", userToken)
+                }
+                val (code, json) = executeJsonWithStatus(reqBuilder.build())
+                if ((code == 401 || code == 403) && attempt == 0) {
+                    activeToken = onUnauthorized()
+                    attempt++
+                    continue
+                }
+                val songsArr = json?.optJSONObject("results")
+                    ?.optJSONObject("songs")
+                    ?.optJSONArray("data")
+                if (songsArr != null && songsArr.length() > 0) {
+                    val parsed = parseAppleCatalogSongsArray(songsArr)
+                    if (parsed.isNotEmpty()) return parsed
+                }
+                break
+            }
+        }
+        return emptyList()
+    }
+
+    private fun parseAppleCatalogSongsArray(arr: JSONArray): List<OnlineTrackItem> {
+        val out = mutableListOf<OnlineTrackItem>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val id = item.optString("id").ifBlank { continue }
+            val attr = item.optJSONObject("attributes") ?: continue
+            val title = attr.optString("name").ifBlank { continue }
+            val artist = attr.optString("artistName").ifBlank { "未知艺术家" }
+            val album = attr.optString("albumName").ifBlank { "Apple Music" }
+            val cover = attr.optJSONObject("artwork")?.optString("url")
+                ?.replace("{w}", "600")
+                ?.replace("{h}", "600")
+                ?.ifBlank { null }
+            val previewUrl = attr.optJSONArray("previews")
+                ?.optJSONObject(0)
+                ?.optString("url")
+                .orEmpty()
+            val durationMs = attr.optLong("durationInMillis", 180_000L).coerceAtLeast(30_000L)
+            out.add(
+                OnlineTrackItem(
+                    id = id,
+                    platform = MusicPlatform.APPLE_MUSIC,
+                    title = title,
+                    artist = artist,
+                    album = album,
+                    coverUrl = cover,
+                    durationMs = durationMs,
+                    streamUrl = previewUrl,
+                    platformUri = "platform://apple_music/$id",
+                    tagLabel = "Apple",
+                ),
+            )
+        }
+        return out
     }
 
     private fun fetchAppleUserPlaylists(
@@ -1565,7 +1777,7 @@ class StreamingPlatformRepository(
         return out
     }
 
-    private fun fetchApplePlaylistTracks(
+    private suspend fun fetchApplePlaylistTracks(
         playlistId: String,
         userToken: String,
         developerToken: String,
@@ -1641,13 +1853,35 @@ class StreamingPlatformRepository(
 
     // ==================== QQ 音乐 ====================
 
-    private fun fetchQqHotChart(limit: Int, topId: Int = 26): List<OnlineTrackItem> {
+    private data class QqToplistMeta(
+        val topId: Int,
+        val title: String,
+        val subtitle: String,
+        val period: String = "",
+        val coverUrl: String? = null,
+    )
+
+    private fun fetchQqToplistDirectory(): List<QqToplistMeta> {
+        val defaults = listOf(
+            QqToplistMeta(26, "热歌榜", "QQ音乐官方实时热歌排行"),
+            QqToplistMeta(27, "新歌榜", "QQ音乐每日流行新歌风向"),
+            QqToplistMeta(62, "飙升榜", "QQ音乐全站热度飙升单曲"),
+            QqToplistMeta(4, "流行指数榜", "QQ音乐实时流行趋势"),
+            QqToplistMeta(5, "内地榜", "华语内地精选热度榜"),
+            QqToplistMeta(6, "港台榜", "港台流行金曲热播榜"),
+            QqToplistMeta(3, "欧美榜", "欧美流行音乐热歌榜"),
+            QqToplistMeta(16, "韩国榜", "K-Pop 韩国热门曲目榜"),
+            QqToplistMeta(17, "日本榜", "J-Pop 日本流行单曲榜"),
+            QqToplistMeta(60, "抖音热歌榜", "全网短视频热曲风向"),
+            QqToplistMeta(52, "原创榜", "QQ音乐优质原创作品"),
+            QqToplistMeta(28, "网络歌曲榜", "热门流行与网络热曲"),
+        )
         val bodyJson = """
             {
-              "detail": {
+              "toplist": {
                 "module": "musicToplist.ToplistInfoServer",
-                "method": "GetDetail",
-                "param": { "topId": $topId, "offset": 0, "num": $limit, "period": "" }
+                "method": "GetAll",
+                "param": {}
               },
               "comm": { "ct": 24, "cv": 0 }
             }
@@ -1655,56 +1889,122 @@ class StreamingPlatformRepository(
         val req = Request.Builder()
             .url("https://u.y.qq.com/cgi-bin/musicu.fcg")
             .post(bodyJson.toRequestBody("application/json".toMediaType()))
+            .header("Origin", "https://y.qq.com")
             .header("Referer", "https://y.qq.com/")
             .header("User-Agent", DESKTOP_UA)
             .build()
-        val json = executeJson(req) ?: return emptyList()
-        val list = json.optJSONObject("detail")
-            ?.optJSONObject("data")
-            ?.optJSONObject("data")
-            ?.optJSONArray("song")
-            ?: json.optJSONObject("detail")?.optJSONObject("data")?.optJSONArray("songInfoList")
-            ?: return emptyList()
-
-        val out = mutableListOf<OnlineTrackItem>()
-        for (i in 0 until list.length()) {
-            val obj = list.optJSONObject(i) ?: continue
-            val mid = obj.optString("mid").ifBlank { obj.optString("songMid") }.ifBlank { continue }
-            val title = obj.optString("name").ifBlank { obj.optString("title") }.ifBlank { continue }
-            val singer = obj.optString("singerName").ifBlank { joinArrayNames(obj.optJSONArray("singer")) }
-            val albumObj = obj.optJSONObject("album")
-            val albumMid = obj.optString("albumMid").ifBlank { albumObj?.optString("mid").orEmpty() }
-            val album = albumObj?.optString("name")?.ifBlank { null } ?: "QQ音乐热歌榜"
-            val cover = obj.optString("cover").ifBlank {
-                if (albumMid.isNotBlank()) "https://y.gtimg.cn/music/photo_new/T002R500x500M000$albumMid.jpg" else ""
+        val json = executeJson(req)
+        val groups = json?.optJSONObject("toplist")?.optJSONObject("data")?.optJSONArray("group")
+        val liveList = mutableListOf<QqToplistMeta>()
+        if (groups != null) {
+            for (g in 0 until groups.length()) {
+                val toplistArr = groups.optJSONObject(g)?.optJSONArray("toplist") ?: continue
+                for (i in 0 until toplistArr.length()) {
+                    val obj = toplistArr.optJSONObject(i) ?: continue
+                    val topId = obj.optInt("topId", 0)
+                    if (topId <= 0) continue
+                    val title = obj.optString("title").ifBlank { continue }
+                    val subtitle = obj.optString("updateTips")
+                        .ifBlank { obj.optString("intro") }
+                        .ifBlank { "QQ音乐官方榜单" }
+                    val period = obj.optString("period")
+                    val cover = obj.optString("frontPicUrl")
+                        .ifBlank { obj.optString("headPicUrl") }
+                        .replace("http://", "https://")
+                        .ifBlank { null }
+                    liveList.add(
+                        QqToplistMeta(
+                            topId = topId,
+                            title = title,
+                            subtitle = subtitle,
+                            period = period,
+                            coverUrl = cover,
+                        ),
+                    )
+                }
             }
-            val durationMs = obj.optLong("interval", 180L) * 1000L
-            out.add(
-                OnlineTrackItem(
-                    id = mid,
-                    platform = MusicPlatform.QQ_MUSIC,
-                    title = title,
-                    artist = singer,
-                    album = album,
-                    coverUrl = cover.ifBlank { null },
-                    durationMs = durationMs.coerceAtLeast(30_000L),
-                    streamUrl = "",
-                    platformUri = "platform://qq_music/$mid",
-                    tagLabel = "QQ音乐",
-                ),
-            )
         }
-        return out
+        val liveById = liveList.associateBy { it.topId }
+        val mergedDefaults = defaults.map { def ->
+            val live = liveById[def.topId]
+            if (live != null) {
+                def.copy(
+                    title = live.title.ifBlank { def.title },
+                    subtitle = live.subtitle.ifBlank { def.subtitle },
+                    period = live.period,
+                    coverUrl = live.coverUrl ?: def.coverUrl,
+                )
+            } else {
+                def
+            }
+        }
+        val extraLive = liveList.filter { it.topId !in defaults.map { d -> d.topId } && it.topId != 201 }
+        return (mergedDefaults + extraLive).distinctBy { it.topId }
     }
 
-    private fun searchQqMusic(query: String): List<OnlineTrackItem> {
+    private fun fetchQqHotChart(limit: Int, topId: Int = 26, period: String = ""): List<OnlineTrackItem> {
+        val bodyJson = JSONObject().apply {
+            put(
+                "detail",
+                JSONObject().apply {
+                    put("module", "musicToplist.ToplistInfoServer")
+                    put("method", "GetDetail")
+                    put(
+                        "param",
+                        JSONObject().apply {
+                            put("topId", topId)
+                            put("offset", 0)
+                            put("num", limit)
+                            put("period", period)
+                        },
+                    )
+                },
+            )
+            put("comm", JSONObject().apply { put("ct", 24); put("cv", 0) })
+        }.toString()
+        val req = Request.Builder()
+            .url("https://u.y.qq.com/cgi-bin/musicu.fcg")
+            .post(bodyJson.toRequestBody("application/json".toMediaType()))
+            .header("Origin", "https://y.qq.com")
+            .header("Referer", "https://y.qq.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+        val json = executeJson(req)
+        val detailData = json?.optJSONObject("detail")?.optJSONObject("data")
+        val list = detailData?.optJSONObject("data")?.optJSONArray("song")
+            ?: detailData?.optJSONArray("songInfoList")
+        if (list != null && list.length() > 0) {
+            val parsed = parseQqSongArray(list, limit, defaultAlbum = "QQ音乐榜单")
+            if (parsed.isNotEmpty()) return parsed
+        }
+
+        // Fallback: c.y.qq.com v8 toplist endpoint
+        val fallbackReq = Request.Builder()
+            .url("https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg?tpl=3&page=detail&type=top&topid=$topId&song_begin=0&song_num=$limit&format=json&inCharset=utf8&outCharset=utf-8")
+            .header("Referer", "https://y.qq.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+        val fallbackJson = executeJson(fallbackReq) ?: return emptyList()
+        val songList = fallbackJson.optJSONArray("songlist") ?: return emptyList()
+        return parseQqSongArray(songList, limit, defaultAlbum = "QQ音乐榜单")
+    }
+
+    private suspend fun searchQqMusic(query: String): List<OnlineTrackItem> {
+        val qqSession = runCatching { accountStore.getSession(MusicPlatform.QQ_MUSIC) }.getOrNull()
+        val cookie = qqSession?.takeIf { it.isLoggedIn }?.authCookieOrToken.orEmpty()
+        val uin = extractCookieValue(cookie, "uin")
+            ?.removePrefix("o")
+            ?.trimStart('0')
+            ?.ifBlank { null }
+            ?: "0"
+
         val bodyJson = JSONObject().apply {
             put(
                 "comm",
                 JSONObject().apply {
                     put("ct", 19)
                     put("cv", 1859)
-                    put("uin", "0")
+                    put("uin", uin)
                 },
             )
             put(
@@ -1716,7 +2016,7 @@ class StreamingPlatformRepository(
                         "param",
                         JSONObject().apply {
                             put("grp", 1)
-                            put("num_per_page", 20)
+                            put("num_per_page", 30)
                             put("page_num", 1)
                             put("query", query)
                             put("search_type", 0)
@@ -1726,35 +2026,76 @@ class StreamingPlatformRepository(
             )
         }.toString()
 
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url("https://u.y.qq.com/cgi-bin/musicu.fcg")
             .post(bodyJson.toRequestBody("application/json".toMediaType()))
+            .header("Origin", "https://y.qq.com")
             .header("Referer", "https://y.qq.com/")
             .header("User-Agent", DESKTOP_UA)
-            .build()
-        val json = executeJson(req) ?: return emptyList()
-        val list = json.optJSONObject("req")
-            ?.optJSONObject("data")
-            ?.optJSONObject("body")
-            ?.optJSONObject("song")
-            ?.optJSONArray("list")
-            ?: return emptyList()
+        if (cookie.isNotBlank()) reqBuilder.header("Cookie", cookie)
 
+        val json = executeJson(reqBuilder.build())
+        val reqBody = json?.optJSONObject("req")?.optJSONObject("data")?.optJSONObject("body")
+        val desktopList = reqBody?.optJSONObject("song")?.optJSONArray("list")
+            ?: reqBody?.optJSONArray("item_song")
+        if (desktopList != null && desktopList.length() > 0) {
+            val parsed = parseQqSongArray(desktopList, 30, defaultAlbum = "QQ音乐")
+            if (parsed.isNotEmpty()) return parsed
+        }
+
+        // Fallback #1 & #2: soso client_search_cp (c.y.qq.com / shc.y.qq.com)
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val fallbackUrls = listOf(
+            "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?ct=24&qqmusic_ver=1298&new_json=1&remoteplace=txt.yqq.song&t=0&aggr=1&cr=1&catZhida=1&lossless=0&flag_qc=0&p=1&n=30&w=$encoded&format=json&inCharset=utf8&outCharset=utf-8",
+            "https://shc.y.qq.com/soso/fcgi-bin/client_search_cp?ct=24&qqmusic_ver=1298&remoteplace=txt.yqq.song&p=1&n=30&w=$encoded&format=json&inCharset=utf8&outCharset=utf-8",
+        )
+        for (url in fallbackUrls) {
+            val fbBuilder = Request.Builder()
+                .url(url)
+                .header("Referer", "https://y.qq.com/")
+                .header("User-Agent", DESKTOP_UA)
+            if (cookie.isNotBlank()) fbBuilder.header("Cookie", cookie)
+            val fbJson = executeJson(fbBuilder.build()) ?: continue
+            val fbList = fbJson.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list") ?: continue
+            val parsed = parseQqSongArray(fbList, 30, defaultAlbum = "QQ音乐")
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyList()
+    }
+
+    private fun parseQqSongArray(
+        arr: JSONArray,
+        limit: Int,
+        defaultAlbum: String = "QQ音乐",
+    ): List<OnlineTrackItem> {
         val out = mutableListOf<OnlineTrackItem>()
-        for (i in 0 until list.length()) {
-            val obj = list.optJSONObject(i) ?: continue
-            val mid = obj.optString("mid").ifBlank { continue }
-            val title = obj.optString("name").ifBlank { continue }
-            val artist = joinArrayNames(obj.optJSONArray("singer"))
+        for (i in 0 until arr.length().coerceAtMost(limit)) {
+            val rawObj = arr.optJSONObject(i) ?: continue
+            val obj = rawObj.optJSONObject("data") ?: rawObj
+            val mid = obj.optString("mid")
+                .ifBlank { obj.optString("songmid") }
+                .ifBlank { obj.optString("songMid") }
+                .ifBlank { continue }
+            val title = obj.optString("name")
+                .ifBlank { obj.optString("title") }
+                .ifBlank { obj.optString("songname") }
+                .ifBlank { continue }
+            val artist = obj.optString("singerName").ifBlank { joinArrayNames(obj.optJSONArray("singer")) }
             val albumObj = obj.optJSONObject("album")
-            val albumMid = albumObj?.optString("mid").orEmpty()
-            val album = albumObj?.optString("name").orEmpty().ifBlank { "QQ音乐" }
-            val cover = if (albumMid.isNotBlank()) {
-                "https://y.gtimg.cn/music/photo_new/T002R500x500M000$albumMid.jpg"
-            } else {
-                null
+            val albumMid = obj.optString("albumMid")
+                .ifBlank { obj.optString("albummid") }
+                .ifBlank { albumObj?.optString("mid").orEmpty() }
+            val album = albumObj?.optString("name").orEmpty()
+                .ifBlank { obj.optString("albumname") }
+                .ifBlank { defaultAlbum }
+            val cover = obj.optString("cover").replace("http://", "https://").ifBlank {
+                if (albumMid.isNotBlank()) {
+                    "https://y.gtimg.cn/music/photo_new/T002R500x500M000$albumMid.jpg"
+                } else {
+                    ""
+                }
             }
-            val durationMs = obj.optLong("interval", 180L) * 1000L
+            val durationMs = (obj.optLong("interval", 180L).coerceAtLeast(30L)) * 1000L
             out.add(
                 OnlineTrackItem(
                     id = mid,
@@ -1762,7 +2103,7 @@ class StreamingPlatformRepository(
                     title = title,
                     artist = artist,
                     album = album,
-                    coverUrl = cover,
+                    coverUrl = cover.ifBlank { null },
                     durationMs = durationMs,
                     streamUrl = "",
                     platformUri = "platform://qq_music/$mid",
@@ -1806,7 +2147,11 @@ class StreamingPlatformRepository(
     }
 
     private fun fetchQqPlaylistTracksById(dissId: String, cookie: String): List<OnlineTrackItem> {
-        if (dissId == "qq_hot_26") return fetchQqHotChart(30)
+        if (dissId == "qq_hot_26") return fetchQqHotChart(40, topId = 26)
+        if (dissId.startsWith("qq_top_") || dissId.startsWith("discover_qq_")) {
+            val topId = dissId.substringAfterLast('_').toIntOrNull() ?: 26
+            return fetchQqHotChart(40, topId = topId)
+        }
         val reqBuilder = Request.Builder()
             .url("https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?type=1&json=1&utf8=1&onlysong=0&disstid=$dissId&format=json")
             .header("Referer", "https://y.qq.com/")
@@ -1908,45 +2253,191 @@ class StreamingPlatformRepository(
 
     // ==================== 酷狗音乐 Kugou ====================
 
-    private fun fetchKugouChart(limit: Int, page: Int = 1, rankId: Int = 8888): List<OnlineTrackItem> {
-        val req = Request.Builder()
-            .url("https://mobilecdnbj.kugou.com/api/v3/rank/song?version=9108&ranktype=1&rankid=$rankId&page=$page&pagesize=$limit&plat=0")
+    private data class KugouRankMeta(
+        val rankId: Int,
+        val title: String,
+        val subtitle: String,
+        val coverUrl: String? = null,
+    )
+
+    private fun fetchKugouRankDirectory(): List<KugouRankMeta> {
+        val defaults = listOf(
+            KugouRankMeta(8888, "酷狗 TOP500", "酷狗全网实测热度榜"),
+            KugouRankMeta(6666, "酷狗飙升榜", "酷狗播放热度飙升单曲"),
+            KugouRankMeta(52144, "抖音热歌榜", "抖音热门BGM精选排行"),
+            KugouRankMeta(31308, "华语新歌榜", "华语最新热歌风向标"),
+            KugouRankMeta(31313, "粤语金曲榜", "精选粤语经典与流行"),
+            KugouRankMeta(31310, "欧美金曲榜", "欧美热播流行金曲"),
+            KugouRankMeta(31311, "韩国新歌榜", "K-Pop 韩语热门榜单"),
+            KugouRankMeta(31312, "日本新歌榜", "J-Pop 与动漫热曲"),
+            KugouRankMeta(33160, "DJ热歌榜", "高能电音与派对热歌"),
+            KugouRankMeta(23784, "网络红歌榜", "全网高人气传唱金曲"),
+        )
+
+        val liveList = mutableListOf<KugouRankMeta>()
+        val mobileReq = Request.Builder()
+            .url("https://m.kugou.com/rank/list&json=true")
+            .header("Referer", "https://m.kugou.com/")
             .header("User-Agent", DESKTOP_UA)
             .build()
-        val json = executeJson(req) ?: return emptyList()
-        val arr = json.optJSONObject("data")?.optJSONArray("info") ?: return emptyList()
-        return parseKugouSongArray(arr, limit)
+        val mobileJson = executeJson(mobileReq)
+        val mobileArr = mobileJson?.optJSONObject("rank")?.optJSONArray("list")
+        if (mobileArr != null && mobileArr.length() > 0) {
+            for (i in 0 until mobileArr.length()) {
+                val obj = mobileArr.optJSONObject(i) ?: continue
+                val rankId = obj.optInt("rankid", 0)
+                if (rankId <= 0) continue
+                val name = obj.optString("rankname").ifBlank { continue }
+                val sub = obj.optString("update_frequency")
+                    .ifBlank { obj.optString("intro") }
+                    .ifBlank { "酷狗官方榜单" }
+                val cover = obj.optString("imgurl")
+                    .ifBlank { obj.optString("banner7url") }
+                    .replace("{size}", "400")
+                    .replace("http://", "https://")
+                    .ifBlank { null }
+                liveList.add(KugouRankMeta(rankId, name, sub, cover))
+            }
+        } else {
+            val v3Req = Request.Builder()
+                .url("https://mobilecdn.kugou.com/api/v3/rank/list?format=json&plat=0&version=9108")
+                .header("Referer", "https://www.kugou.com/")
+                .header("User-Agent", DESKTOP_UA)
+                .build()
+            val v3Arr = executeJson(v3Req)?.optJSONObject("data")?.optJSONArray("info")
+            if (v3Arr != null) {
+                for (i in 0 until v3Arr.length()) {
+                    val obj = v3Arr.optJSONObject(i) ?: continue
+                    val rankId = obj.optInt("rankid", 0)
+                    if (rankId <= 0) continue
+                    val name = obj.optString("rankname").ifBlank { continue }
+                    val sub = obj.optString("update_frequency")
+                        .ifBlank { obj.optString("intro") }
+                        .ifBlank { "酷狗官方榜单" }
+                    val cover = obj.optString("imgurl")
+                        .ifBlank { obj.optString("banner7url") }
+                        .replace("{size}", "400")
+                        .replace("http://", "https://")
+                        .ifBlank { null }
+                    liveList.add(KugouRankMeta(rankId, name, sub, cover))
+                }
+            }
+        }
+
+        val liveById = liveList.associateBy { it.rankId }
+        val mergedDefaults = defaults.map { def ->
+            val live = liveById[def.rankId]
+            if (live != null) {
+                def.copy(
+                    title = live.title.ifBlank { def.title },
+                    subtitle = live.subtitle.ifBlank { def.subtitle },
+                    coverUrl = live.coverUrl ?: def.coverUrl,
+                )
+            } else {
+                def
+            }
+        }
+        val defaultIds = defaults.map { it.rankId }.toSet()
+        val extraLive = liveList.filter { it.rankId !in defaultIds }
+        return (mergedDefaults + extraLive).distinctBy { it.rankId }
+    }
+
+    private fun fetchKugouChart(limit: Int, page: Int = 1, rankId: Int = 8888): List<OnlineTrackItem> {
+        val v3Urls = listOf(
+            "https://mobilecdnbj.kugou.com/api/v3/rank/song?format=json&version=9108&ranktype=1&rankid=$rankId&page=$page&pagesize=$limit&plat=0",
+            "https://mobilecdn.kugou.com/api/v3/rank/song?format=json&version=9108&ranktype=1&rankid=$rankId&page=$page&pagesize=$limit&plat=0",
+        )
+        for (url in v3Urls) {
+            val req = Request.Builder()
+                .url(url)
+                .header("Referer", "https://www.kugou.com/")
+                .header("User-Agent", DESKTOP_UA)
+                .build()
+            val arr = executeJson(req)?.optJSONObject("data")?.optJSONArray("info")
+            if (arr != null && arr.length() > 0) {
+                val parsed = parseKugouSongArray(arr, limit)
+                if (parsed.isNotEmpty()) return parsed
+            }
+        }
+
+        val mReq = Request.Builder()
+            .url("https://m.kugou.com/rank/info/?rankid=$rankId&page=$page&json=true")
+            .header("Referer", "https://m.kugou.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+        val mArr = executeJson(mReq)?.optJSONObject("songs")?.optJSONArray("list") ?: return emptyList()
+        return parseKugouSongArray(mArr, limit)
     }
 
     private fun searchKugou(query: String): List<OnlineTrackItem> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val req = Request.Builder()
-            .url("https://mobileservice.kugou.com/api/v3/search/song?version=9108&plat=0&pagesize=20&showtype=1&keyword=$encoded")
+        val v2Req = Request.Builder()
+            .url("https://songsearch.kugou.com/song_search_v2?keyword=$encoded&page=1&pagesize=30&userid=0&clientver=&platform=WebFilter&filter=2&iscorrection=1&privilege_filter=0")
+            .header("Referer", "https://www.kugou.com/")
             .header("User-Agent", DESKTOP_UA)
             .build()
-        val json = executeJson(req) ?: return emptyList()
-        val arr = json.optJSONObject("data")?.optJSONArray("info") ?: return emptyList()
-        return parseKugouSongArray(arr, 20)
+        val v2Arr = executeJson(v2Req)?.optJSONObject("data")?.optJSONArray("lists")
+        if (v2Arr != null && v2Arr.length() > 0) {
+            val parsed = parseKugouSongArray(v2Arr, 30)
+            if (parsed.isNotEmpty()) return parsed
+        }
+
+        val v3Urls = listOf(
+            "https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=$encoded&page=1&pagesize=30&showtype=1",
+            "https://msearchcdn.kugou.com/api/v3/search/song?format=json&keyword=$encoded&page=1&pagesize=30&showtype=1",
+            "https://mobilecdnbj.kugou.com/api/v3/search/song?format=json&version=9108&plat=0&pagesize=30&showtype=1&keyword=$encoded",
+        )
+        for (url in v3Urls) {
+            val req = Request.Builder()
+                .url(url)
+                .header("Referer", "https://www.kugou.com/")
+                .header("User-Agent", DESKTOP_UA)
+                .build()
+            val arr = executeJson(req)?.optJSONObject("data")?.optJSONArray("info") ?: continue
+            val parsed = parseKugouSongArray(arr, 30)
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyList()
     }
 
     private fun parseKugouSongArray(arr: JSONArray, limit: Int): List<OnlineTrackItem> {
         val out = mutableListOf<OnlineTrackItem>()
+        val emRegex = Regex("</?em[^>]*>", RegexOption.IGNORE_CASE)
         for (i in 0 until arr.length().coerceAtMost(limit)) {
             val obj = arr.optJSONObject(i) ?: continue
-            val hash = obj.optString("hash").ifBlank { continue }
+            val hash = obj.optString("hash")
+                .ifBlank { obj.optString("FileHash") }
+                .ifBlank { continue }
             val filename = obj.optString("filename")
-            val songName = obj.optString("songname").ifBlank {
-                filename.substringAfter(" - ", filename)
-            }.ifBlank { continue }
-            val singer = obj.optString("singername").ifBlank {
-                if (filename.contains(" - ")) filename.substringBefore(" - ") else "未知艺术家"
-            }
-            val album = obj.optString("album_name").ifBlank { "酷狗音乐" }
-            val albumId = obj.optString("album_id")
-            val hash320 = obj.optString("320hash").ifBlank { obj.optString("hash_320") }
-            val hashSq = obj.optString("sqhash").ifBlank { obj.optString("hash_flac") }
-            val durationMs = obj.optLong("duration", 180L) * 1000L
-            val rawCover = obj.optString("album_sizable_cover").ifBlank { obj.optString("cover") }
+                .ifBlank { obj.optString("FileName") }
+                .replace(emRegex, "")
+            val songName = obj.optString("songname")
+                .ifBlank { obj.optString("SongName") }
+                .replace(emRegex, "")
+                .ifBlank { filename.substringAfter(" - ", filename) }
+                .ifBlank { continue }
+            val singer = obj.optString("singername")
+                .ifBlank { obj.optString("SingerName") }
+                .replace(emRegex, "")
+                .ifBlank {
+                    if (filename.contains(" - ")) filename.substringBefore(" - ") else "未知艺术家"
+                }
+            val album = obj.optString("album_name")
+                .ifBlank { obj.optString("AlbumName") }
+                .replace(emRegex, "")
+                .ifBlank { "酷狗音乐" }
+            val albumId = obj.optString("album_id").ifBlank { obj.optString("AlbumID") }
+            val hash320 = obj.optString("320hash")
+                .ifBlank { obj.optString("hash_320") }
+                .ifBlank { obj.optString("HQFileHash") }
+            val hashSq = obj.optString("sqhash")
+                .ifBlank { obj.optString("hash_flac") }
+                .ifBlank { obj.optString("SQFileHash") }
+            val durationSec = obj.optLong("duration", obj.optLong("Duration", 180L))
+            val durationMs = (if (durationSec > 10_000L) durationSec else durationSec * 1000L).coerceAtLeast(30_000L)
+            val rawCover = obj.optString("album_sizable_cover")
+                .ifBlank { obj.optString("cover") }
+                .ifBlank { obj.optString("Image") }
                 .replace("{size}", "400")
                 .replace("http://", "https://")
             out.add(
@@ -2020,48 +2511,60 @@ class StreamingPlatformRepository(
         return null
     }
 
-    // ==================== 汽水音乐 Soda Music (支持 qishui-api Node.js 服务) ====================
+    // ==================== 汽水音乐 Soda Music (支持 libresoda 协议服务) ====================
 
-    data class QishuiQrSession(
+    data class LibresodaQrSession(
         val token: String,
         val qrImageBase64OrUrl: String,
         val rawServerBaseUrl: String,
     )
 
-    suspend fun requestQishuiQrCode(serverBaseUrl: String): Result<QishuiQrSession> = withContext(Dispatchers.IO) {
+    suspend fun requestLibresodaQrCode(serverBaseUrl: String): Result<LibresodaQrSession> = withContext(Dispatchers.IO) {
         runCatching {
             val base = serverBaseUrl.trim().trimEnd('/')
             require(base.startsWith("http://") || base.startsWith("https://")) {
-                "请输入有效的 qishui-api 服务地址，例如 http://192.168.1.10:3000"
+                "请输入有效的 libresoda 服务地址，例如 http://192.168.1.10:3000"
             }
-            val endpoints = listOf("$base/auth/qrcode", "$base/login/qr/create", "$base/qr/create")
+            val endpoints = listOf(
+                "$base/api/auth/qrcode",
+                "$base/auth/qrcode",
+                "$base/api/qr/create",
+                "$base/qr/create",
+                "$base/login/qr/create",
+            )
             var qrJson: JSONObject? = null
             for (ep in endpoints) {
                 qrJson = executeJson(Request.Builder().url(ep).header("User-Agent", DESKTOP_UA).build())
                 if (qrJson != null) break
             }
             val obj = qrJson?.optJSONObject("data") ?: qrJson
-                ?: error("无法连接 qishui-api 服务，请检查地址与 Node.js 服务状态")
+                ?: error("无法连接 libresoda 服务，请检查地址及 libmssdk 签名服务状态")
             val token = obj.optString("token")
                 .ifBlank { obj.optString("qrcode_token") }
                 .ifBlank { obj.optString("key") }
-                .ifBlank { error("qishui-api 未返回有效的扫码凭证") }
+                .ifBlank { obj.optString("session_id") }
+                .ifBlank { error("libresoda 未返回有效的扫码凭证") }
             val qrUrl = obj.optString("qrcode_index_url")
+                .ifBlank { obj.optString("qrcode_url") }
+                .ifBlank { obj.optString("qr_url") }
                 .ifBlank { obj.optString("qrcode") }
                 .ifBlank { obj.optString("qrimg") }
                 .ifBlank { obj.optString("url") }
-                .ifBlank { error("qishui-api 未返回二维码图像数据") }
-            QishuiQrSession(token = token, qrImageBase64OrUrl = qrUrl, rawServerBaseUrl = base)
+                .ifBlank { error("libresoda 未返回二维码图像或链接数据") }
+            LibresodaQrSession(token = token, qrImageBase64OrUrl = qrUrl, rawServerBaseUrl = base)
         }
     }
 
-    suspend fun checkQishuiQrStatus(qrSession: QishuiQrSession): Result<PlatformAccountSession?> =
+    suspend fun checkLibresodaQrStatus(qrSession: LibresodaQrSession): Result<PlatformAccountSession?> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val base = qrSession.rawServerBaseUrl
                 val enc = URLEncoder.encode(qrSession.token, "UTF-8")
                 val endpoints = listOf(
+                    "$base/api/auth/qrcode/check?token=$enc",
                     "$base/auth/qrcode/check?token=$enc",
+                    "$base/api/qr/check?key=$enc",
+                    "$base/qr/check?key=$enc",
                     "$base/login/qr/check?key=$enc",
                     "$base/passport/web/check_qrconnect/?qrcode_token=$enc",
                 )
@@ -2073,21 +2576,38 @@ class StreamingPlatformRepository(
                 val data = resJson?.optJSONObject("data") ?: resJson ?: return@runCatching null
                 val status = data.optString("status").lowercase()
                 val code = resJson?.optInt("code", -1) ?: -1
-                val confirmed = status == "confirmed" || status == "success" || code == 803 || code == 0 && data.optString("cookie").isNotBlank()
+                val rawCredential = data.optString("cookie")
+                    .ifBlank { data.optString("sessionid") }
+                    .ifBlank { data.optString("token") }
+                val confirmed = status == "confirmed" ||
+                    status == "success" ||
+                    status == "logged_in" ||
+                    code == 803 ||
+                    (code == 0 && rawCredential.isNotBlank())
                 if (!confirmed) return@runCatching null
 
-                val cookie = data.optString("cookie")
-                    .ifBlank { data.optString("token") }
-                    .ifBlank { error("扫码已确认，但未从 qishui-api 获取到 Cookie") }
-                val meJson = executeJson(
-                    Request.Builder()
-                        .url("$base/luna/pc/me")
-                        .header("Cookie", cookie)
-                        .build(),
-                )?.optJSONObject("data")
-                val nickname = meJson?.optString("nickname")?.ifBlank { null } ?: "汽水音乐会员"
-                val uid = meJson?.optString("uid")?.ifBlank { null } ?: ""
+                val cookie = rawCredential.ifBlank { error("扫码已确认，但未从 libresoda 获取到登录凭证") }
+                var meJson: JSONObject? = null
+                for (meEp in listOf("$base/luna/pc/me", "$base/api/me", "$base/me")) {
+                    val res = executeJson(
+                        Request.Builder()
+                            .url(meEp)
+                            .header("Cookie", cookie)
+                            .header("Authorization", "Bearer $cookie")
+                            .header("User-Agent", DESKTOP_UA)
+                            .build(),
+                    )
+                    meJson = res?.optJSONObject("data") ?: res
+                    if (meJson != null && (meJson.has("nickname") || meJson.has("uid"))) break
+                }
+                val nickname = meJson?.optString("nickname")?.ifBlank { null }
+                    ?: meJson?.optString("name")?.ifBlank { null }
+                    ?: "汽水音乐会员"
+                val uid = meJson?.optString("uid")?.ifBlank { null }
+                    ?: meJson?.optString("user_id")?.ifBlank { null }
+                    ?: ""
                 val avatar = meJson?.optString("avatar_url")?.ifBlank { null }
+                    ?: meJson?.optString("avatar")?.ifBlank { null }
                 val session = PlatformAccountSession(
                     platform = MusicPlatform.SODA,
                     isLoggedIn = true,
@@ -2095,7 +2615,7 @@ class StreamingPlatformRepository(
                     accountUid = uid,
                     avatarUrl = avatar,
                     authCookieOrToken = cookie,
-                    refreshToken = base, // store qishui-api base URL in refreshToken
+                    refreshToken = base,
                     lastSyncedAtMs = System.currentTimeMillis(),
                 )
                 accountStore.saveSession(session)
@@ -2126,7 +2646,7 @@ class StreamingPlatformRepository(
         }
     }
 
-    private fun resolveQishuiApiStreamInfo(
+    private fun resolveLibresodaStreamInfo(
         baseUrl: String,
         trackId: String,
         cookie: String,
@@ -2135,29 +2655,39 @@ class StreamingPlatformRepository(
         val enc = URLEncoder.encode(trackId, "UTF-8")
         val qParam = "&quality=${qualityPreference.neteaseLevel}&br=${qualityPreference.neteaseBr}"
         val endpoints = listOf(
+            "$baseUrl/api/audio/info?id=$enc$qParam",
             "$baseUrl/audio/info?id=$enc$qParam",
+            "$baseUrl/luna/pc/track_v2?id=$enc$qParam",
             "$baseUrl/track/detail?id=$enc$qParam",
         )
         for (ep in endpoints) {
             val reqBuilder = Request.Builder()
                 .url(ep)
                 .header("User-Agent", DESKTOP_UA)
-            if (cookie.isNotBlank()) reqBuilder.header("Cookie", cookie)
+            if (cookie.isNotBlank()) {
+                reqBuilder.header("Cookie", cookie)
+                reqBuilder.header("Authorization", "Bearer $cookie")
+            }
             val json = executeJson(reqBuilder.build()) ?: continue
             val data = json.optJSONObject("data") ?: json
+            val bitInfo = data.optJSONObject("bit_info")
             val url = data.optString("url")
                 .ifBlank { data.optString("play_url") }
+                .ifBlank { data.optString("main_url") }
                 .ifBlank { data.optJSONObject("audio")?.optString("url").orEmpty() }
+                .ifBlank { bitInfo?.optString("main_url").orEmpty() }
                 .replace("http://", "https://")
             if (url.startsWith("http")) {
-                val codec = data.optString("codec").ifBlank { data.optString("ext", "M4A") }.uppercase()
+                val codec = data.optString("codec")
+                    .ifBlank { data.optString("ext", "M4A") }
+                    .uppercase()
                 val brRaw = data.optInt("bitrate", 256_000)
                 val brBps = if (brRaw in 1..2000) brRaw * 1000 else brRaw
                 val kbps = (brBps / 1000).coerceAtLeast(0)
                 val label = when {
                     codec == "FLAC" -> "汽水音乐 · 无损 FLAC" + if (kbps > 0) " ${kbps}kbps" else ""
                     kbps > 0 -> "汽水音乐 · $codec ${kbps}kbps"
-                    else -> "汽水音乐 · qishui-api ${qualityPreference.shortBadge}"
+                    else -> "汽水音乐 · libresoda ${qualityPreference.shortBadge}"
                 }
                 return ResolvedStreamInfo(
                     url = url,
@@ -2170,17 +2700,22 @@ class StreamingPlatformRepository(
         return null
     }
 
-    private fun fetchQishuiUserPlaylists(
+    private fun fetchLibresodaUserPlaylists(
         baseUrl: String,
         cookie: String,
     ): List<PlatformQuickPlaylist> {
-        val endpoints = listOf("$baseUrl/user/playlists", "$baseUrl/luna/pc/user/playlists")
+        val endpoints = listOf(
+            "$baseUrl/api/user/playlists",
+            "$baseUrl/user/playlists",
+            "$baseUrl/luna/pc/user/playlists",
+        )
         var json: JSONObject? = null
         for (ep in endpoints) {
             json = executeJson(
                 Request.Builder()
                     .url(ep)
                     .header("Cookie", cookie)
+                    .header("Authorization", "Bearer $cookie")
                     .header("User-Agent", DESKTOP_UA)
                     .build(),
             )
@@ -2210,21 +2745,31 @@ class StreamingPlatformRepository(
         return out
     }
 
-    private fun fetchQishuiPlaylistTracks(
+    private fun fetchLibresodaPlaylistTracks(
         baseUrl: String,
         playlistId: String,
         cookie: String,
     ): List<OnlineTrackItem> {
         val enc = URLEncoder.encode(playlistId, "UTF-8")
-        val json = executeJson(
-            Request.Builder()
-                .url("$baseUrl/playlist/detail?id=$enc")
-                .header("Cookie", cookie)
-                .header("User-Agent", DESKTOP_UA)
-                .build(),
-        ) ?: return emptyList()
-        val arr = json.optJSONArray("tracks")
-            ?: json.optJSONObject("data")?.optJSONArray("tracks")
+        val endpoints = listOf(
+            "$baseUrl/api/playlist/detail?id=$enc",
+            "$baseUrl/playlist/detail?id=$enc",
+            "$baseUrl/luna/pc/playlist/detail?id=$enc",
+        )
+        var json: JSONObject? = null
+        for (ep in endpoints) {
+            json = executeJson(
+                Request.Builder()
+                    .url(ep)
+                    .header("Cookie", cookie)
+                    .header("Authorization", "Bearer $cookie")
+                    .header("User-Agent", DESKTOP_UA)
+                    .build(),
+            )
+            if (json != null) break
+        }
+        val arr = json?.optJSONArray("tracks")
+            ?: json?.optJSONObject("data")?.optJSONArray("tracks")
             ?: return emptyList()
         val out = mutableListOf<OnlineTrackItem>()
         for (i in 0 until arr.length()) {
@@ -2273,12 +2818,18 @@ class StreamingPlatformRepository(
         return runCatching {
             httpClient.newCall(request).execute().use { resp ->
                 val code = resp.code
-                val raw = resp.body?.string()?.trim().orEmpty()
+                val raw = resp.body?.string()?.trim().orEmpty().trimStart('\uFEFF')
                 if (!resp.isSuccessful || raw.isEmpty()) return@use code to null
-                val clean = if (raw.startsWith("callback(") && raw.endsWith(")")) {
-                    raw.removePrefix("callback(").removeSuffix(")")
-                } else {
+                val clean = if (raw.startsWith("{")) {
                     raw
+                } else {
+                    val startIdx = raw.indexOf('{')
+                    val endIdx = raw.lastIndexOf('}')
+                    if (startIdx >= 0 && endIdx > startIdx) {
+                        raw.substring(startIdx, endIdx + 1)
+                    } else {
+                        raw
+                    }
                 }
                 val parsed = runCatching { JSONObject(clean) }.getOrNull()
                 code to parsed

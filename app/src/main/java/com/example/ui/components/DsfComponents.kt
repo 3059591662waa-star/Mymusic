@@ -1,6 +1,9 @@
 package com.example.ui.components
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -84,7 +87,7 @@ fun formatFileSize(bytes: Long): String {
 fun DsfArtwork(
     artworkPath: String?,
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 14.dp,
+    cornerRadius: Dp = 0.dp,
     highlightBorder: Boolean = false,
 ) {
     val shape = if (cornerRadius <= 0.dp) RectangleShape else RoundedCornerShape(cornerRadius)
@@ -142,26 +145,26 @@ fun DsdRateBadge(
     modifier: Modifier = Modifier,
     isSignalActive: Boolean = false,
 ) {
-    val containerColor = if (isSignalActive) {
-        BlushPink.copy(alpha = 0.22f)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerHigh
-    }
-    val textColor = if (isSignalActive) {
-        BlushPink
-    } else {
-        MaterialTheme.colorScheme.tertiary
-    }
-    val borderColor = if (isSignalActive) {
-        BlushPink.copy(alpha = 0.65f)
-    } else {
-        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f)
-    }
+    val containerColor by animateColorAsState(
+        targetValue = if (isSignalActive) BlushPink.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+        animationSpec = tween(200),
+        label = "badge_bg",
+    )
+    val textColor by animateColorAsState(
+        targetValue = if (isSignalActive) BlushPink else MaterialTheme.colorScheme.tertiary,
+        animationSpec = tween(200),
+        label = "badge_text",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isSignalActive) BlushPink.copy(alpha = 0.65f) else MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f),
+        animationSpec = tween(200),
+        label = "badge_border",
+    )
 
     Surface(
         modifier = modifier,
         color = containerColor,
-        shape = RoundedCornerShape(6.dp),
+        shape = RectangleShape,
         border = BorderStroke(1.dp, borderColor),
     ) {
         Text(
@@ -181,12 +184,17 @@ fun MiniPlayerBar(
     onSkipNext: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val track = playerState.currentTrack ?: return
-    val progress = if (playerState.durationMs > 0L) {
+    val track = playerState.currentTrack
+    val progress = if (track != null && playerState.durationMs > 0L) {
         (playerState.positionMs.toFloat() / playerState.durationMs.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
     }
+    val animatedProgress by animateFloatAsState(
+        targetValue = progress,
+        animationSpec = tween(220),
+        label = "mini_player_progress",
+    )
 
     Surface(
         modifier = modifier
@@ -200,7 +208,7 @@ fun MiniPlayerBar(
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             LinearProgressIndicator(
-                progress = { progress },
+                progress = { animatedProgress },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(2.dp),
@@ -214,7 +222,7 @@ fun MiniPlayerBar(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 DsfArtwork(
-                    artworkPath = track.artworkPath,
+                    artworkPath = track?.artworkPath,
                     modifier = Modifier.size(46.dp),
                     cornerRadius = 0.dp,
                     highlightBorder = false,
@@ -222,7 +230,7 @@ fun MiniPlayerBar(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = track.title,
+                        text = track?.title ?: "未在播放",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -233,12 +241,14 @@ fun MiniPlayerBar(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        DsdRateBadge(
-                            label = track.dsdRateLabel,
-                            isSignalActive = false,
-                        )
+                        if (track != null) {
+                            DsdRateBadge(
+                                label = track.dsdRateLabel,
+                                isSignalActive = false,
+                            )
+                        }
                         Text(
-                            text = track.artist,
+                            text = track?.artist ?: "点击选择歌曲播放",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -253,15 +263,16 @@ fun MiniPlayerBar(
                         .testTag("mini_player_play_pause"),
                 ) {
                     Icon(
-                        imageVector = if (playerState.isPlaying) AppIcons.Pause else Icons.Filled.PlayArrow,
+                        imageVector = if (track != null && playerState.isPlaying) AppIcons.Pause else Icons.Filled.PlayArrow,
                         contentDescription = stringResource(
-                            if (playerState.isPlaying) R.string.action_pause else R.string.action_play,
+                            if (track != null && playerState.isPlaying) R.string.action_pause else R.string.action_play,
                         ),
                         tint = MaterialTheme.colorScheme.onSurface,
                     )
                 }
                 IconButton(
                     onClick = onSkipNext,
+                    enabled = track != null,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .testTag("mini_player_next"),
@@ -269,7 +280,11 @@ fun MiniPlayerBar(
                     Icon(
                         imageVector = AppIcons.SkipNext,
                         contentDescription = stringResource(R.string.action_next),
-                        tint = MaterialTheme.colorScheme.onSurface,
+                        tint = if (track != null) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                        },
                     )
                 }
             }

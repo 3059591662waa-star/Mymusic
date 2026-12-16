@@ -8,40 +8,33 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -60,29 +54,25 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.example.dsf.AudioBufferMode
+import com.example.data.LightBackgroundPreset
 import com.example.dsf.DspSettings
-import com.example.dsf.FirWindowType
-import com.example.dsf.LpfCutoffSetting
+import com.example.dsf.EocoEqSettings
 import com.example.dsf.OutputBitFormat
-import com.example.dsf.StereoOutputMode
-import com.example.dsf.TargetSampleRateSetting
-import com.example.player.PlayerUiState
 import com.example.ui.LibraryUiState
 import com.example.ui.components.AppIcons
 import com.example.ui.theme.BlushPink
-import com.example.ui.theme.MonoTimeStyle
 import com.example.ui.theme.SignalTeal
+import java.io.File
 import java.util.Locale
-import kotlin.math.abs
-import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     libraryState: LibraryUiState,
     dspSettings: DspSettings,
-    playerState: PlayerUiState,
+    eocoEqSettings: EocoEqSettings = EocoEqSettings(),
+    onOpenEocoEq: () -> Unit = {},
+    onOpenAudioSettings: () -> Unit = {},
     desktopLyricsEnabled: Boolean = false,
     onToggleDesktopLyrics: (Boolean) -> Unit = {},
     desktopLyricsLocked: Boolean = false,
@@ -90,26 +80,19 @@ fun SettingsScreen(
     cacheSizeBytes: Long = 0L,
     onRefreshCacheSize: () -> Unit = {},
     onClearAppCache: () -> Unit = {},
-    onSelectSampleRate: (TargetSampleRateSetting) -> Unit,
-    onSelectLpfCutoff: (LpfCutoffSetting) -> Unit,
-    onSelectFirWindow: (FirWindowType) -> Unit,
-    onSelectOutputBitFormat: (OutputBitFormat) -> Unit,
-    onSelectStereoMode: (StereoOutputMode) -> Unit,
-    onSelectBufferMode: (AudioBufferMode) -> Unit,
-    onToggleSacdGain: (Boolean) -> Unit,
-    onChangePreampGain: (Float) -> Unit,
-    onChangeChannelBalance: (Float) -> Unit,
-    onToggleSoftLimiter: (Boolean) -> Unit,
     onToggleUsbExclusive: (Boolean) -> Unit,
     onToggleAntiStutter: (Boolean) -> Unit,
     onToggleBackgroundBoost: (Boolean) -> Unit,
-    onRefreshOutputDevices: () -> Unit,
-    onResetDspDefaults: () -> Unit,
+    onToggleAudioFocus: (Boolean) -> Unit = {},
     onToggleDarkTheme: (Boolean) -> Unit,
+    lightBackgroundPreset: LightBackgroundPreset = LightBackgroundPreset.PURE_WHITE,
+    lightBackgroundImagePath: String? = null,
+    onSelectLightBackgroundPreset: (LightBackgroundPreset) -> Unit = {},
+    onPickLightBackgroundImage: () -> Unit = {},
+    onClearLightBackgroundImage: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    var showAdvancedAudio by remember { mutableStateOf(false) }
 
     var isIgnoringBatteryOpt by remember {
         mutableStateOf(checkIgnoringBatteryOptimizations(context))
@@ -145,302 +128,143 @@ fun SettingsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // 1. 音频设置卡片（已移除突兀外边框，保持与整体 UI 统一）
+        // 1. 均衡器（跳转二级界面 EocoEQ）
         item {
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                onClick = onOpenEocoEq,
+                shape = RectangleShape,
                 color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_eoco_eq_entry"),
             ) {
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .background(
+                                    if (eocoEqSettings.enabled) {
+                                        BlushPink.copy(alpha = 0.18f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHigh
+                                    },
+                                    RectangleShape,
+                                ),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Icon(AppIcons.Tune, contentDescription = null, tint = BlushPink, modifier = Modifier.size(20.dp))
+                            Icon(
+                                imageVector = AppIcons.Equalizer,
+                                contentDescription = null,
+                                tint = if (eocoEqSettings.enabled) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "均衡器",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = if (eocoEqSettings.enabled) {
+                                    "EocoEQ · ${eocoEqSettings.preset.label}"
+                                } else {
+                                    "EocoEQ · 已旁路"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (eocoEqSettings.enabled) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "进入均衡器",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        // 2. 音频设置（跳转二级界面，和 EocoEQ 一样）
+        item {
+            Surface(
+                onClick = onOpenAudioSettings,
+                shape = RectangleShape,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_audio_entry"),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .background(
+                                    BlushPink.copy(alpha = 0.14f),
+                                    RectangleShape,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.Tune,
+                                contentDescription = null,
+                                tint = BlushPink,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = "音频设置",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                             )
-                        }
-                        TextButton(
-                            onClick = onResetDspDefaults,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.testTag("settings_reset_dsp"),
-                        ) {
-                            Icon(AppIcons.RestartAlt, contentDescription = null, tint = BlushPink, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("恢复默认", color = BlushPink, style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-
-                    // 输出设备状态条
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(AppIcons.Speaker, contentDescription = null, tint = SignalTeal, modifier = Modifier.size(18.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = playerState.outputDeviceSummary,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val outInfo = if (playerState.outputPcmSampleRateHz > 0) {
-                                    String.format(
-                                        Locale.US,
-                                        "实时输出 %.1f kHz · %s",
-                                        playerState.outputPcmSampleRateHz / 1000.0,
-                                        if (playerState.outputBitFormat == OutputBitFormat.FLOAT_32) "32-bit 浮点" else "16-bit TPDF",
-                                    )
-                                } else {
-                                    "待机中 · 支持 DSD / FLAC / WAV / MP3 实时 DSP"
-                                }
-                                Text(
-                                    text = outInfo,
-                                    style = MonoTimeStyle,
-                                    color = BlushPink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            IconButton(
-                                onClick = {
-                                    hasUsbAudioDevice = checkUsbAudioConnected(context)
-                                    onRefreshOutputDevices()
-                                },
-                                modifier = Modifier.minimumInteractiveComponentSize(),
-                            ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = "刷新输出设备", tint = BlushPink, modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    }
-
-                    Text("目标采样率", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        TargetSampleRateSetting.entries.forEach { setting ->
-                            val selected = dspSettings.targetSampleRate == setting
-                            FilterChip(
-                                selected = selected,
-                                onClick = { onSelectSampleRate(setting) },
-                                label = { Text(setting.label, style = MaterialTheme.typography.labelMedium) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                                    selectedLabelColor = BlushPink,
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selected,
-                                    selectedBorderColor = BlushPink,
-                                    borderColor = MaterialTheme.colorScheme.outlineVariant,
-                                ),
+                            val bitSummary = if (dspSettings.outputBitFormat == OutputBitFormat.FLOAT_32) "32-bit 浮点" else "16-bit TPDF"
+                            Text(
+                                text = "${dspSettings.targetSampleRate.label} · $bitSummary",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
-
-                    Text("声场模式", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        StereoOutputMode.entries.forEach { mode ->
-                            val selected = dspSettings.stereoMode == mode
-                            FilterChip(
-                                selected = selected,
-                                onClick = { onSelectStereoMode(mode) },
-                                label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                                    selectedLabelColor = BlushPink,
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selected,
-                                    selectedBorderColor = BlushPink,
-                                    borderColor = MaterialTheme.colorScheme.outlineVariant,
-                                ),
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                    CompactSwitchRow(
-                        title = "32-bit 浮点高精度输出",
-                        subtitle = "关闭则启用 16-bit TPDF 三角概率抖动量化",
-                        checked = dspSettings.outputBitFormat == OutputBitFormat.FLOAT_32,
-                        onCheckedChange = { float32 ->
-                            onSelectOutputBitFormat(if (float32) OutputBitFormat.FLOAT_32 else OutputBitFormat.PCM_16_TPDF)
-                        },
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "进入音频设置",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    CompactSwitchRow(
-                        title = "+6 dB SACD 电平补偿",
-                        subtitle = "对齐 DSD 与 PCM 标准响度差异",
-                        checked = dspSettings.sacdGainBoost6Db,
-                        onCheckedChange = onToggleSacdGain,
-                    )
-                    CompactSwitchRow(
-                        title = "模拟软削波限幅保护",
-                        subtitle = "默认关闭；仅播放高增益 DSD 出现爆音时建议开启",
-                        checked = dspSettings.softLimiterEnabled,
-                        onCheckedChange = onToggleSoftLimiter,
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text("前置数字增益", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                        Text(
-                            text = String.format(Locale.US, "%+.1f dB", dspSettings.preampGainDb),
-                            style = MonoTimeStyle,
-                            color = BlushPink,
-                        )
-                    }
-                    Slider(
-                        value = dspSettings.preampGainDb,
-                        onValueChange = { raw -> onChangePreampGain((raw * 2f).roundToInt() / 2f) },
-                        valueRange = -6.0f..6.0f,
-                        colors = SliderDefaults.colors(
-                            thumbColor = BlushPink,
-                            activeTrackColor = BlushPink,
-                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        ),
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text("左右声道平衡", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                        val pct = (dspSettings.channelBalance * 100f).roundToInt()
-                        val balText = when {
-                            pct < -2 -> "偏左 ${-pct}%"
-                            pct > 2 -> "偏右 ${pct}%"
-                            else -> "居中 (0%)"
-                        }
-                        Text(text = balText, style = MonoTimeStyle, color = BlushPink)
-                    }
-                    Slider(
-                        value = dspSettings.channelBalance,
-                        onValueChange = { raw -> onChangeChannelBalance(if (abs(raw) < 0.06f) 0f else raw) },
-                        valueRange = -1.0f..1.0f,
-                        colors = SliderDefaults.colors(
-                            thumbColor = BlushPink,
-                            activeTrackColor = BlushPink,
-                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        ),
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showAdvancedAudio = !showAdvancedAudio }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "高级 DSD 滤波窗与缓冲策略",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = BlushPink,
-                        )
-                        Icon(
-                            imageVector = if (showAdvancedAudio) AppIcons.ExpandLess else AppIcons.ExpandMore,
-                            contentDescription = null,
-                            tint = BlushPink,
-                        )
-                    }
-
-                    AnimatedVisibility(visible = showAdvancedAudio) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text("超声波 FIR 截止频率", style = MaterialTheme.typography.labelMedium)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                LpfCutoffSetting.entries.forEach { cutoff ->
-                                    val selected = dspSettings.lpfCutoff == cutoff
-                                    FilterChip(
-                                        selected = selected,
-                                        onClick = { onSelectLpfCutoff(cutoff) },
-                                        label = { Text(cutoff.label, style = MaterialTheme.typography.labelSmall) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                                            selectedLabelColor = BlushPink,
-                                        ),
-                                    )
-                                }
-                            }
-
-                            Text("FIR 窗函数", style = MaterialTheme.typography.labelMedium)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                FirWindowType.entries.forEach { win ->
-                                    val selected = dspSettings.firWindowType == win
-                                    FilterChip(
-                                        selected = selected,
-                                        onClick = { onSelectFirWindow(win) },
-                                        label = { Text(win.label, style = MaterialTheme.typography.labelSmall) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                                            selectedLabelColor = BlushPink,
-                                        ),
-                                    )
-                                }
-                            }
-
-                            Text("音频缓冲策略", style = MaterialTheme.typography.labelMedium)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                AudioBufferMode.entries.forEach { mode ->
-                                    val selected = dspSettings.bufferMode == mode
-                                    FilterChip(
-                                        selected = selected,
-                                        onClick = { onSelectBufferMode(mode) },
-                                        label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                                            selectedLabelColor = BlushPink,
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
 
-        // 2. USB DAC 独占 & 后台防卡顿保护卡片
+        // 3. 硬件与后台（包含 AudioManager 焦点管理）
         item {
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                shape = RectangleShape,
                 color = MaterialTheme.colorScheme.surfaceContainer,
             ) {
                 Column(
@@ -455,35 +279,39 @@ fun SettingsScreen(
                     ) {
                         Icon(AppIcons.Usb, contentDescription = null, tint = SignalTeal, modifier = Modifier.size(20.dp))
                         Text(
-                            text = "硬件直通与后台防卡顿保护",
+                            text = "硬件与后台",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                         )
                     }
 
                     CompactSwitchRow(
-                        title = "USB DAC 独占直通模式",
-                        subtitle = if (hasUsbAudioDevice) {
-                            "已检测到 USB DAC/耳机设备，优先独占路由降低重采样"
-                        } else {
-                            "连接 USB DAC 时优先请求独占直通与位深对齐"
-                        },
+                        title = "USB DAC 独占直通",
+                        subtitle = if (hasUsbAudioDevice) "已连接 USB DAC 设备" else "连接 USB DAC 时自动独占路由",
                         checked = dspSettings.usbExclusiveMode,
                         onCheckedChange = onToggleUsbExclusive,
                         testTag = "settings_usb_exclusive_switch",
                     )
 
                     CompactSwitchRow(
-                        title = "后台大缓冲抗抖动保护",
-                        subtitle = "息屏或后台切换时扩大音频环形缓冲，防止卡顿与破音",
+                        title = "系统音频焦点 (AudioFocus)",
+                        subtitle = "切歌/来电自动暂停或降低音量，停止时释放焦点",
+                        checked = dspSettings.audioFocusEnabled,
+                        onCheckedChange = onToggleAudioFocus,
+                        testTag = "settings_audio_focus_switch",
+                    )
+
+                    CompactSwitchRow(
+                        title = "后台抗抖动缓冲",
+                        subtitle = "息屏或后台切换时扩大音频缓冲",
                         checked = dspSettings.antiStutterBufferEnabled,
                         onCheckedChange = onToggleAntiStutter,
                         testTag = "settings_anti_stutter_switch",
                     )
 
                     CompactSwitchRow(
-                        title = "实时解码线程提权与唤醒锁",
-                        subtitle = "提升 AudioTrack 解码线程优先级并保持 CPU 唤醒锁",
+                        title = "解码线程与唤醒锁",
+                        subtitle = "提升音频线程优先级并保持 CPU 唤醒",
                         checked = dspSettings.backgroundThreadBoost,
                         onCheckedChange = onToggleBackgroundBoost,
                         testTag = "settings_background_boost_switch",
@@ -491,7 +319,6 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                    // 忽略电池优化状态与一键跳转系统电池策略页
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -503,16 +330,12 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                             Text(
-                                text = "忽略后台高耗电限制",
+                                text = "忽略电池优化",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                             )
                             Text(
-                                text = if (isIgnoringBatteryOpt) {
-                                    "已开启（系统不会在后台休眠本应用音频服务）"
-                                } else {
-                                    "未开启 · 点击前往系统电池设置设为「无限制 / 不优化」"
-                                },
+                                text = if (isIgnoringBatteryOpt) "已开启" else "未开启 · 点击前往系统设置",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (isIgnoringBatteryOpt) SignalTeal else BlushPink,
                             )
@@ -527,10 +350,10 @@ fun SettingsScreen(
             }
         }
 
-        // 3. 桌面歌词与缓存管理卡片
+        // 4. 桌面歌词
         item {
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                shape = RectangleShape,
                 color = MaterialTheme.colorScheme.surfaceContainer,
             ) {
                 Column(
@@ -545,7 +368,7 @@ fun SettingsScreen(
                     ) {
                         Icon(AppIcons.Lyrics, contentDescription = null, tint = BlushPink, modifier = Modifier.size(20.dp))
                         Text(
-                            text = "歌词与缓存管理",
+                            text = "桌面歌词",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                         )
@@ -570,8 +393,184 @@ fun SettingsScreen(
                         onCheckedChange = onToggleDesktopLyricsLocked,
                         testTag = "settings_desktop_lyrics_lock_switch",
                     )
+                }
+            }
+        }
 
+        // 5. 外观设置
+        item {
+            Surface(
+                shape = RectangleShape,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (libraryState.useDarkTheme) AppIcons.DarkMode else AppIcons.LightMode,
+                            contentDescription = null,
+                            tint = BlushPink,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = "外观设置",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "深色主题",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Switch(
+                            checked = libraryState.useDarkTheme,
+                            onCheckedChange = onToggleDarkTheme,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color(0xFF3E101D),
+                                checkedTrackColor = BlushPink,
+                            ),
+                            modifier = Modifier.testTag("settings_theme_switch"),
+                        )
+                    }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Text(
+                        text = "白色背景（全局）",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        LightBackgroundPreset.entries.forEach { preset ->
+                            val selected = lightBackgroundPreset == preset && lightBackgroundImagePath.isNullOrBlank()
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    if (!lightBackgroundImagePath.isNullOrBlank()) {
+                                        onClearLightBackgroundImage()
+                                    }
+                                    onSelectLightBackgroundPreset(preset)
+                                    if (libraryState.useDarkTheme) {
+                                        onToggleDarkTheme(false)
+                                    }
+                                },
+                                shape = RectangleShape,
+                                leadingIcon = {
+                                    Surface(
+                                        modifier = Modifier.size(14.dp),
+                                        shape = RectangleShape,
+                                        color = Color(preset.bgHex),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) BlushPink else MaterialTheme.colorScheme.outline,
+                                        ),
+                                    ) {}
+                                },
+                                label = { Text(preset.label, style = MaterialTheme.typography.labelMedium) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = BlushPink.copy(alpha = 0.22f),
+                                    selectedLabelColor = BlushPink,
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    selectedBorderColor = BlushPink,
+                                    borderColor = MaterialTheme.colorScheme.outlineVariant,
+                                ),
+                                modifier = Modifier.testTag("settings_light_bg_${preset.name.lowercase()}"),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        val hasBgImage = !lightBackgroundImagePath.isNullOrBlank() && File(lightBackgroundImagePath).exists()
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "自定义背景图",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = if (hasBgImage) "已启用自定义背景" else "从相册选取图片",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (hasBgImage) {
+                                TextButton(
+                                    onClick = onClearLightBackgroundImage,
+                                    shape = RectangleShape,
+                                    modifier = Modifier.testTag("settings_clear_light_bg_image"),
+                                ) {
+                                    Text("移除", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                            TextButton(
+                                onClick = onPickLightBackgroundImage,
+                                shape = RectangleShape,
+                                modifier = Modifier.testTag("settings_pick_light_bg_image"),
+                            ) {
+                                Text(
+                                    text = if (hasBgImage) "更换" else "选择图片",
+                                    color = BlushPink,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. 缓存管理
+        item {
+            Surface(
+                shape = RectangleShape,
+                color = MaterialTheme.colorScheme.surfaceContainer,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(AppIcons.DeleteSweep, contentDescription = null, tint = BlushPink, modifier = Modifier.size(20.dp))
+                        Text(
+                            text = "缓存管理",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
 
                     Row(
                         modifier = Modifier
@@ -582,76 +581,27 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Row(
-                            modifier = Modifier.weight(1f).padding(end = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(
-                                imageVector = AppIcons.DeleteSweep,
-                                contentDescription = null,
-                                tint = BlushPink,
-                                modifier = Modifier.size(20.dp),
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "清除应用缓存",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
                             )
-                            Column {
-                                Text(
-                                    text = "清除应用缓存",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Text(
-                                    text = formatCacheSize(cacheSizeBytes),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                            Text(
+                                text = formatCacheSize(cacheSizeBytes),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                         TextButton(
                             onClick = onClearAppCache,
+                            shape = RectangleShape,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             modifier = Modifier.testTag("settings_clear_cache_button"),
                         ) {
                             Text("清理", color = BlushPink, style = MaterialTheme.typography.labelLarge)
                         }
                     }
-                }
-            }
-        }
-
-        // 4. 主题设置
-        item {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (libraryState.useDarkTheme) AppIcons.DarkMode else AppIcons.LightMode,
-                            contentDescription = null,
-                            tint = BlushPink,
-                        )
-                        Text(
-                            text = "深色主题",
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                    Switch(
-                        checked = libraryState.useDarkTheme,
-                        onCheckedChange = onToggleDarkTheme,
-                        colors = SwitchDefaults.colors(checkedTrackColor = BlushPink),
-                        modifier = Modifier.testTag("settings_theme_switch"),
-                    )
                 }
             }
         }

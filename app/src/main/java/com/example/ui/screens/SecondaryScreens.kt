@@ -22,13 +22,12 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -64,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -80,7 +80,6 @@ import com.example.data.MusicPlatform
 import com.example.data.OnlineLyricsCandidate
 import com.example.data.OnlineTrackItem
 import com.example.data.PlatformQuickPlaylist
-import com.example.data.UserCustomPlaylist
 import com.example.ui.OnlinePlaylistViewState
 import com.example.ui.components.AppIcons
 import com.example.ui.components.DsfArtwork
@@ -107,7 +106,7 @@ fun OnlinePlaylistScreen(
     BackHandler { onBack() }
 
     Scaffold(
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets.statusBars,
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
@@ -151,11 +150,11 @@ fun OnlinePlaylistScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.Top,
         ) {
             item {
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RectangleShape,
                     color = MaterialTheme.colorScheme.surfaceContainer,
                 ) {
                     Row(
@@ -168,7 +167,7 @@ fun OnlinePlaylistScreen(
                         DsfArtwork(
                             artworkPath = playlistState.coverUrl,
                             modifier = Modifier.size(68.dp),
-                            cornerRadius = 14.dp,
+                            cornerRadius = 0.dp,
                         )
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
@@ -205,7 +204,7 @@ fun OnlinePlaylistScreen(
                                     containerColor = BlushPink,
                                     contentColor = Color(0xFF3E101D),
                                 ),
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RectangleShape,
                             ) {
                                 Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(4.dp))
@@ -214,6 +213,7 @@ fun OnlinePlaylistScreen(
                         }
                     }
                 }
+                Spacer(modifier = Modifier.height(10.dp))
             }
 
             if (playlistState.isLoading && playlistState.tracks.isEmpty()) {
@@ -251,93 +251,94 @@ fun OnlinePlaylistScreen(
                     val isDownloaded = key in downloadedKeys
                     val isDownloading = key in downloadingIds
 
-                    Surface(
-                        onClick = { onPlayTrack(track, playlistState.tracks) },
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onPlayTrack(track, playlistState.tracks) }
+                            .padding(horizontal = 4.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                        Text(
+                            text = String.format(Locale.US, "%02d", index + 1),
+                            style = MonoTimeStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.width(24.dp),
+                        )
+                        DsfArtwork(
+                            artworkPath = track.coverUrl,
+                            modifier = Modifier.size(46.dp),
+                            cornerRadius = 0.dp,
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = String.format(Locale.US, "%02d", index + 1),
-                                style = MonoTimeStyle,
+                                text = track.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${track.artist} · ${track.album}",
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.width(24.dp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            DsfArtwork(
-                                artworkPath = track.coverUrl,
-                                modifier = Modifier.size(46.dp),
-                                cornerRadius = 10.dp,
+                        }
+                        IconButton(
+                            onClick = { onToggleBookmark(track) },
+                            modifier = Modifier.minimumInteractiveComponentSize(),
+                        ) {
+                            Icon(
+                                imageVector = if (isBookmarked) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                                contentDescription = "红心收藏",
+                                tint = if (isBookmarked) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
                             )
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = track.title,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                        }
+                        IconButton(
+                            onClick = { onDownloadTrack(track) },
+                            enabled = !isDownloading,
+                            modifier = Modifier.minimumInteractiveComponentSize(),
+                        ) {
+                            when {
+                                isDownloading -> CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = BlushPink,
                                 )
-                                Text(
-                                    text = "${track.artist} · ${track.album}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            IconButton(
-                                onClick = { onToggleBookmark(track) },
-                                modifier = Modifier.minimumInteractiveComponentSize(),
-                            ) {
-                                Icon(
-                                    imageVector = if (isBookmarked) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                                    contentDescription = "红心收藏",
-                                    tint = if (isBookmarked) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                isDownloaded -> Icon(
+                                    imageVector = AppIcons.DownloadDone,
+                                    contentDescription = "已下载",
+                                    tint = SignalTeal,
                                     modifier = Modifier.size(18.dp),
                                 )
-                            }
-                            IconButton(
-                                onClick = { onDownloadTrack(track) },
-                                enabled = !isDownloading,
-                                modifier = Modifier.minimumInteractiveComponentSize(),
-                            ) {
-                                when {
-                                    isDownloading -> CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = BlushPink,
-                                    )
-                                    isDownloaded -> Icon(
-                                        imageVector = AppIcons.DownloadDone,
-                                        contentDescription = "已下载",
-                                        tint = SignalTeal,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    else -> Icon(
-                                        imageVector = AppIcons.Download,
-                                        contentDescription = "下载歌曲",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
-                            IconButton(
-                                onClick = { onAddToQueue(track) },
-                                modifier = Modifier.minimumInteractiveComponentSize(),
-                            ) {
-                                Icon(
-                                    imageVector = AppIcons.PlaylistAdd,
-                                    contentDescription = "加入队列",
+                                else -> Icon(
+                                    imageVector = AppIcons.Download,
+                                    contentDescription = "下载歌曲",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
                         }
+                        IconButton(
+                            onClick = { onAddToQueue(track) },
+                            modifier = Modifier.minimumInteractiveComponentSize(),
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.PlaylistAdd,
+                                contentDescription = "加入队列",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    if (index < playlistState.tracks.lastIndex) {
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                        )
                     }
                 }
             }
@@ -357,7 +358,7 @@ fun PlatformQuickPlaylistsScreen(
     BackHandler { onBack() }
 
     Scaffold(
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = WindowInsets.statusBars,
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
@@ -412,7 +413,7 @@ fun PlatformQuickPlaylistsScreen(
                 items(playlists, key = { "${it.platform.name}_${it.id}" }) { pl ->
                     Surface(
                         onClick = { onSelectPlaylist(pl) },
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RectangleShape,
                         color = MaterialTheme.colorScheme.surfaceContainer,
                     ) {
                         Row(
@@ -425,7 +426,7 @@ fun PlatformQuickPlaylistsScreen(
                             DsfArtwork(
                                 artworkPath = pl.coverUrl,
                                 modifier = Modifier.size(56.dp),
-                                cornerRadius = 12.dp,
+                                cornerRadius = 0.dp,
                             )
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text(
@@ -504,7 +505,7 @@ fun CreatePlaylistScreen(
                         onConfirm(title.trim(), description.trim())
                     },
                     enabled = title.trim().isNotEmpty(),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RectangleShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = BlushPink,
                         contentColor = Color(0xFF3E101D),
@@ -533,7 +534,7 @@ fun CreatePlaylistScreen(
                 label = { Text("歌单名称") },
                 placeholder = { Text("例如：深夜独听 / Hi-Res 精选") },
                 singleLine = true,
-                shape = RoundedCornerShape(14.dp),
+                shape = RectangleShape,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("create_playlist_title_input"),
@@ -545,7 +546,7 @@ fun CreatePlaylistScreen(
                 singleLine = false,
                 minLines = 2,
                 maxLines = 4,
-                shape = RoundedCornerShape(14.dp),
+                shape = RectangleShape,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -607,131 +608,27 @@ fun TrackPickerScreen(
                     .fillMaxSize()
                     .padding(innerPadding),
                 contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.Top,
             ) {
-                items(availableTracks, key = { it.uriString }) { track ->
-                    Surface(
-                        onClick = { onPickTrack(track) },
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            DsfArtwork(
-                                artworkPath = track.artworkPath,
-                                modifier = Modifier.size(44.dp),
-                                cornerRadius = 8.dp,
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = track.title,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = track.artist,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Icon(Icons.Filled.Add, contentDescription = "添加", tint = BlushPink)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun AddTrackToPlaylistScreen(
-    track: DsfTrackEntity?,
-    customPlaylists: List<UserCustomPlaylist>,
-    onSelectPlaylist: (String, DsfTrackEntity) -> Unit,
-    onCreatePlaylist: (String) -> Unit,
-    onBack: () -> Unit,
-) {
-    BackHandler { onBack() }
-    var newPlaylistName by remember { mutableStateOf("") }
-
-    Scaffold(
-        contentWindowInsets = WindowInsets.safeDrawing,
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.minimumInteractiveComponentSize(),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                title = {
-                    Text(
-                        text = "添加到收藏歌单",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                    )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                ),
-            )
-        },
-    ) { innerPadding ->
-        if (track == null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("未选择曲目", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            return@Scaffold
-        }
-
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .imePadding(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            item {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                ) {
+                itemsIndexed(availableTracks, key = { idx, it -> "${it.uriString}_$idx" }) { index, track ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
+                            .clickable { onPickTrack(track) }
+                            .padding(horizontal = 4.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         DsfArtwork(
                             artworkPath = track.artworkPath,
-                            modifier = Modifier.size(48.dp),
-                            cornerRadius = 10.dp,
+                            modifier = Modifier.size(44.dp),
+                            cornerRadius = 0.dp,
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = track.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -743,169 +640,17 @@ fun AddTrackToPlaylistScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        Icon(Icons.Filled.Add, contentDescription = "添加", tint = BlushPink)
                     }
-                }
-            }
-
-            if (customPlaylists.isEmpty()) {
-                item {
-                    Text(
-                        text = "暂无自建歌单",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            } else {
-                items(customPlaylists, key = { it.id }) { pl ->
-                    Surface(
-                        onClick = { onSelectPlaylist(pl.id, track) },
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(pl.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                            Text(
-                                text = "${pl.trackKeys.size} 首",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = BlushPink,
-                            )
-                        }
-                    }
-                }
-            }
-
-            item {
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 4.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = newPlaylistName,
-                        onValueChange = { newPlaylistName = it },
-                        label = { Text("或新建歌单名称") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        onClick = {
-                            val name = newPlaylistName.trim()
-                            if (name.isNotEmpty()) {
-                                onCreatePlaylist(name)
-                                newPlaylistName = ""
-                            }
-                        },
-                        enabled = newPlaylistName.trim().isNotEmpty(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = BlushPink,
-                            contentColor = Color(0xFF3E101D),
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("创建")
+                    if (index < availableTracks.lastIndex) {
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                        )
                     }
                 }
             }
         }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun LyricsSearchScreen(
-    initialTitle: String,
-    initialArtist: String,
-    candidates: List<OnlineLyricsCandidate>,
-    isSearching: Boolean,
-    onSearchCandidates: (String, String) -> Unit,
-    onDirectMatch: (String, String) -> Unit,
-    onSelectCandidate: (OnlineLyricsCandidate) -> Unit,
-    onBack: () -> Unit,
-) {
-    BackHandler { onBack() }
-    var title by remember(initialTitle) { mutableStateOf(initialTitle) }
-    var artist by remember(initialArtist) { mutableStateOf(initialArtist) }
-
-    Scaffold(
-        contentWindowInsets = WindowInsets.safeDrawing,
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.minimumInteractiveComponentSize(),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                title = {
-                    Text(
-                        text = "手动搜索联网歌词",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                    )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                ),
-            )
-        },
-        bottomBar = {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .imePadding(),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-            ) {
-                Button(
-                    onClick = { onDirectMatch(title, artist) },
-                    enabled = title.trim().isNotEmpty(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = BlushPink,
-                        contentColor = Color(0xFF3E101D),
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 12.dp)
-                        .height(50.dp),
-                ) {
-                    Text("自动联网匹配并应用", fontWeight = FontWeight.Bold)
-                }
-            }
-        },
-    ) { innerPadding ->
-        LyricsSearchContent(
-            title = title,
-            onTitleChange = { title = it },
-            artist = artist,
-            onArtistChange = { artist = it },
-            candidates = candidates,
-            isSearching = isSearching,
-            onSearchCandidates = { onSearchCandidates(title, artist) },
-            onSelectCandidate = onSelectCandidate,
-            showInlineApplyButton = false,
-            onDirectMatch = { onDirectMatch(title, artist) },
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-        )
     }
 }
 
@@ -932,7 +677,7 @@ fun LyricsSearchContent(
             onValueChange = onTitleChange,
             label = { Text("歌曲名称") },
             singleLine = true,
-            shape = RoundedCornerShape(14.dp),
+            shape = RectangleShape,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
@@ -940,7 +685,7 @@ fun LyricsSearchContent(
             onValueChange = onArtistChange,
             label = { Text("艺术家 / 歌手 (选填)") },
             singleLine = true,
-            shape = RoundedCornerShape(14.dp),
+            shape = RectangleShape,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedButton(
@@ -948,7 +693,7 @@ fun LyricsSearchContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .minimumInteractiveComponentSize(),
-            shape = RoundedCornerShape(12.dp),
+            shape = RectangleShape,
             border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.7f)),
             colors = ButtonDefaults.outlinedButtonColors(contentColor = BlushPink),
         ) {
@@ -977,7 +722,7 @@ fun LyricsSearchContent(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onSelectCandidate(cand) },
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RectangleShape,
                         color = MaterialTheme.colorScheme.surfaceContainer,
                     ) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1009,7 +754,7 @@ fun LyricsSearchContent(
                     containerColor = BlushPink,
                     contentColor = Color(0xFF3E101D),
                 ),
-                shape = RoundedCornerShape(14.dp),
+                shape = RectangleShape,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp),
@@ -1017,58 +762,6 @@ fun LyricsSearchContent(
                 Text("自动联网匹配并应用", fontWeight = FontWeight.Bold)
             }
         }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun ShareTrackScreen(
-    track: DsfTrackEntity?,
-    qualityLabel: String,
-    lyricsState: LyricsUiState,
-    positionMs: Long,
-    onBack: () -> Unit,
-) {
-    BackHandler { onBack() }
-
-    Scaffold(
-        contentWindowInsets = WindowInsets.safeDrawing,
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.minimumInteractiveComponentSize(),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                title = {
-                    Text(
-                        text = "分享歌曲",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                    )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                ),
-            )
-        },
-    ) { innerPadding ->
-        ShareTrackContent(
-            track = track,
-            qualityLabel = qualityLabel,
-            lyricsState = lyricsState,
-            positionMs = positionMs,
-            onClose = onBack,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-        )
     }
 }
 
@@ -1135,7 +828,7 @@ fun ShareTrackContent(
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
         Surface(
-            shape = RoundedCornerShape(18.dp),
+            shape = RectangleShape,
             color = MaterialTheme.colorScheme.surfaceContainer,
             border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.25f)),
         ) {
@@ -1149,7 +842,7 @@ fun ShareTrackContent(
                 DsfArtwork(
                     artworkPath = track.artworkPath,
                     modifier = Modifier.size(64.dp),
-                    cornerRadius = 12.dp,
+                    cornerRadius = 0.dp,
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
@@ -1178,7 +871,7 @@ fun ShareTrackContent(
         }
 
         Surface(
-            shape = RoundedCornerShape(14.dp),
+            shape = RectangleShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
             Text(
@@ -1285,7 +978,7 @@ private fun ShareTargetItem(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RectangleShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 6.dp, vertical = 6.dp)
             .testTag(testTag),
@@ -1293,7 +986,7 @@ private fun ShareTargetItem(
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(CircleShape)
+                .clip(RectangleShape)
                 .background(tint.copy(alpha = 0.16f)),
             contentAlignment = Alignment.Center,
         ) {

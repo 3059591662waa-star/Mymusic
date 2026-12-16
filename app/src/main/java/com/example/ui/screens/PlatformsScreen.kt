@@ -18,22 +18,31 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -51,6 +60,8 @@ import com.example.ui.theme.BlushPink
 @Composable
 fun PlatformsScreen(
     accountSessions: Map<MusicPlatform, PlatformAccountSession>,
+    enabledPlatforms: Set<MusicPlatform> = MusicPlatform.entries.toSet(),
+    onTogglePlatformEnabled: (MusicPlatform, Boolean) -> Unit = { _, _ -> },
     onLoginPlatform: (MusicPlatform) -> Unit,
     onSyncPlatform: (MusicPlatform) -> Unit,
     onLogoutPlatform: (MusicPlatform) -> Unit,
@@ -64,6 +75,7 @@ fun PlatformsScreen(
     val primarySession = remember(loggedInSessions) {
         loggedInSessions.firstOrNull { !it.avatarUrl.isNullOrBlank() } ?: loggedInSessions.firstOrNull()
     }
+    var showEditSourcesDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier
@@ -74,48 +86,80 @@ fun PlatformsScreen(
     ) {
         item {
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                shape = RectangleShape,
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.28f)),
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    SyncedUserAvatar(
-                        avatarUrl = primarySession?.avatarUrl,
-                        modifier = Modifier.size(48.dp),
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = primarySession?.displayName ?: "未登录",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        SyncedUserAvatar(
+                            avatarUrl = primarySession?.avatarUrl,
+                            modifier = Modifier.size(48.dp),
                         )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = "已连接 ${loggedInSessions.size}/${MusicPlatform.entries.size}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (loggedInSessions.isNotEmpty()) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = primarySession?.displayName ?: "未登录",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "已连接 ${loggedInSessions.size}/${MusicPlatform.entries.size} · 已启用 ${enabledPlatforms.size}/${MusicPlatform.entries.size} 音源",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (loggedInSessions.isNotEmpty()) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                    if (loggedInSessions.isNotEmpty()) {
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         OutlinedButton(
                             onClick = onCheckSessionsValidity,
-                            shape = RoundedCornerShape(50),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            shape = RectangleShape,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                             modifier = Modifier
+                                .weight(1f)
                                 .minimumInteractiveComponentSize()
                                 .testTag("check_platforms_validity_button"),
                         ) {
-                            Text("检测有效性", style = MaterialTheme.typography.labelMedium, color = BlushPink)
+                            Text(
+                                text = "检测有效性",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = BlushPink,
+                                maxLines = 1,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { showEditSourcesDialog = true },
+                            shape = RectangleShape,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .testTag("edit_enabled_platforms_button"),
+                        ) {
+                            Text(
+                                text = "编辑启用音源",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = BlushPink,
+                                maxLines = 1,
+                            )
                         }
                     }
                 }
@@ -124,21 +168,86 @@ fun PlatformsScreen(
 
         items(MusicPlatform.entries, key = { it.name }) { platform ->
             val session = accountSessions[platform] ?: PlatformAccountSession(platform)
-            CompactPlatformRow(
-                platform = platform,
-                session = session,
-                onRowClick = {
-                    if (session.isLoggedIn && !session.isSessionExpired) {
-                        onOpenPlatformPlaylists(platform)
-                    } else {
-                        onLoginPlatform(platform)
-                    }
-                },
-                onLogin = { onLoginPlatform(platform) },
-                onSync = { onSyncPlatform(platform) },
-                onLogout = { onLogoutPlatform(platform) },
-            )
+            val isSourceEnabled = platform in enabledPlatforms
+            Box(modifier = Modifier.animateItem()) {
+                CompactPlatformRow(
+                    platform = platform,
+                    session = session,
+                    isSourceEnabled = isSourceEnabled,
+                    onRowClick = {
+                        if (session.isLoggedIn && !session.isSessionExpired) {
+                            onOpenPlatformPlaylists(platform)
+                        } else {
+                            onLoginPlatform(platform)
+                        }
+                    },
+                    onLogin = { onLoginPlatform(platform) },
+                    onSync = { onSyncPlatform(platform) },
+                    onLogout = { onLogoutPlatform(platform) },
+                )
+            }
         }
+    }
+
+    if (showEditSourcesDialog) {
+        AlertDialog(
+            onDismissRequest = { showEditSourcesDialog = false },
+            shape = RectangleShape,
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = {
+                Text(
+                    text = "编辑启用音源",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    MusicPlatform.entries.forEachIndexed { index, platform ->
+                        val isEnabled = platform in enabledPlatforms
+                        val canTurnOff = enabledPlatforms.size > 1 || !isEnabled
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            PlatformBrandIcon(platform = platform, size = 28.dp)
+                            Text(
+                                text = platform.displayName,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Switch(
+                                checked = isEnabled,
+                                enabled = canTurnOff,
+                                onCheckedChange = { checked ->
+                                    onTogglePlatformEnabled(platform, checked)
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color(0xFF3E101D),
+                                    checkedTrackColor = BlushPink,
+                                ),
+                                modifier = Modifier.testTag("toggle_source_${platform.name.lowercase()}"),
+                            )
+                        }
+                        if (index < MusicPlatform.entries.lastIndex) {
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showEditSourcesDialog = false }) {
+                    Text("完成", color = BlushPink, fontWeight = FontWeight.SemiBold)
+                }
+            },
+        )
     }
 }
 
@@ -170,6 +279,7 @@ internal fun SyncedUserAvatar(
 private fun CompactPlatformRow(
     platform: MusicPlatform,
     session: PlatformAccountSession,
+    isSourceEnabled: Boolean,
     onRowClick: () -> Unit,
     onLogin: () -> Unit,
     onSync: () -> Unit,
@@ -178,17 +288,20 @@ private fun CompactPlatformRow(
     val isExpired = session.isLoggedIn && session.isSessionExpired
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RectangleShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             width = 1.dp,
             color = when {
+                !isSourceEnabled -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
                 isExpired -> Color(0xFFFF4757).copy(alpha = 0.65f)
                 session.isLoggedIn -> platform.accentColor.copy(alpha = 0.45f)
                 else -> MaterialTheme.colorScheme.outlineVariant
             },
         ),
-        modifier = Modifier.clickable(onClick = onRowClick),
+        modifier = Modifier
+            .alpha(if (isSourceEnabled) 1f else 0.58f)
+            .clickable(onClick = onRowClick),
     ) {
         Row(
             modifier = Modifier
@@ -227,7 +340,13 @@ private fun CompactPlatformRow(
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    if (session.isLoggedIn) {
+                    if (!isSourceEnabled) {
+                        Text(
+                            text = "已停用",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (session.isLoggedIn) {
                         Box(
                             modifier = Modifier
                                 .size(7.dp)
@@ -265,7 +384,7 @@ private fun CompactPlatformRow(
                                 containerColor = Color(0xFFFF4757),
                                 contentColor = Color.White,
                             ),
-                            shape = RoundedCornerShape(50),
+                            shape = RectangleShape,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
@@ -307,7 +426,7 @@ private fun CompactPlatformRow(
                         containerColor = BlushPink,
                         contentColor = Color(0xFF3E101D),
                     ),
-                    shape = RoundedCornerShape(50),
+                    shape = RectangleShape,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     modifier = Modifier
                         .minimumInteractiveComponentSize()

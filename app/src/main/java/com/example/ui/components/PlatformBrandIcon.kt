@@ -97,7 +97,7 @@ private fun DrawScope.drawNeteaseLogo() {
 private fun DrawScope.drawAppleMusicLogo() {
     val w = size.width
     val h = size.height
-    val corner = w * 0.26f
+    val corner = 0f
     drawRoundRect(
         brush = Brush.verticalGradient(
             colors = listOf(Color(0xFFFB5C74), Color(0xFFFA233B)),
@@ -146,8 +146,8 @@ private fun DrawScope.drawAppleMusicLogo() {
 private fun DrawScope.drawQqMusicLogo() {
     val w = size.width
     val h = size.height
-    val corner = w * 0.26f
-    // Iconic QQ Music bright warm yellow rounded badge
+    val corner = 0f
+    // Iconic QQ Music bright warm yellow badge
     drawRoundRect(
         brush = Brush.linearGradient(
             colors = listOf(Color(0xFFFFE135), Color(0xFFFFC900)),
@@ -252,7 +252,7 @@ private fun DrawScope.drawKugouLogo() {
 private fun DrawScope.drawSodaMusicLogo() {
     val w = size.width
     val h = size.height
-    val corner = w * 0.26f
+    val corner = 0f
     // Iconic Soda Music (汽水音乐) dark obsidian badge with neon cyan-lime fizzing note
     drawRoundRect(
         brush = Brush.linearGradient(

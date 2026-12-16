@@ -1,9 +1,14 @@
 package com.example.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import com.example.dsf.AudioFormatSupport
 import com.example.dsf.DffParser
@@ -129,10 +134,9 @@ class DsfLibraryRepository(
         resolved: ResolvedStreamInfo,
         httpClient: OkHttpClient,
     ): DsfTrackEntity = withContext(Dispatchers.IO) {
-        val downloadDir = File(context.filesDir, "downloads").apply { mkdirs() }
         val ext = when (resolved.codecFormat.uppercase()) {
             "FLAC" -> "flac"
-            "M4A", "AAC" -> "m4a"
+            "M4A", "AAC", "ALAC" -> "m4a"
             "OGG" -> "ogg"
             "OPUS" -> "opus"
             "WAV" -> "wav"
@@ -142,91 +146,169 @@ class DsfLibraryRepository(
                 .takeIf { it in setOf("mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "dsf", "dff") }
                 ?: "mp3"
         }
+        val mimeType = when (ext) {
+            "flac" -> "audio/flac"
+            "m4a", "aac" -> "audio/mp4"
+            "ogg" -> "audio/ogg"
+            "opus" -> "audio/opus"
+            "wav" -> "audio/wav"
+            "ape" -> "audio/x-ape"
+            "dsf" -> "audio/x-dsf"
+            "dff" -> "audio/x-dff"
+            else -> "audio/mpeg"
+        }
         val safeTitle = "${track.title}_${track.artist}"
             .replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_")
+            .trim('_')
             .take(40)
             .ifBlank { "track" }
         val hashKey = sha1Hex("${track.platformSource.orEmpty()}:${track.platformTrackId ?: track.uriString}")
             .take(10)
-        val destFile = File(downloadDir, "${safeTitle}_${hashKey}.$ext")
+        val displayFileName = "${safeTitle}_${hashKey}.$ext"
 
-        val reqBuilder = Request.Builder().url(resolved.url)
-        resolved.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("下载失败（HTTP ${resp.code}）")
-            }
-            val contentType = resp.header("Content-Type").orEmpty()
-            if (contentType.contains("text/html", ignoreCase = true) ||
-                contentType.contains("application/json", ignoreCase = true)
-            ) {
-                throw IllegalStateException("音源链接无效或受版权限制，无法下载")
-            }
-            val body = resp.body ?: throw IllegalStateException("响应体为空")
-            val tmpFile = File(downloadDir, "${safeTitle}_${hashKey}.tmp")
-            FileOutputStream(tmpFile).use { out ->
-                body.byteStream().use { input ->
-                    input.copyTo(out, bufferSize = 65536)
+        val tempDir = File(context.cacheDir, "download_tmp").apply { mkdirs() }
+        val tmpFile = File(tempDir, "${safeTitle}_${hashKey}.tmp")
+
+        try {
+            val reqBuilder = Request.Builder().url(resolved.url)
+            resolved.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("下载失败（HTTP ${resp.code}）")
+                }
+                val contentType = resp.header("Content-Type").orEmpty()
+                if (contentType.contains("text/html", ignoreCase = true) ||
+                    contentType.contains("application/json", ignoreCase = true)
+                ) {
+                    throw IllegalStateException("音源链接无效或受版权限制，无法下载")
+                }
+                val body = resp.body ?: throw IllegalStateException("响应体为空")
+                FileOutputStream(tmpFile).use { out ->
+                    body.byteStream().use { input ->
+                        input.copyTo(out, bufferSize = 65536)
+                    }
+                }
+                if (tmpFile.length() < 8_192L) {
+                    throw IllegalStateException("下载到的音频数据不完整")
                 }
             }
-            if (tmpFile.length() < 8_192L) {
-                tmpFile.delete()
-                throw IllegalStateException("下载到的音频数据不完整")
-            }
-            if (destFile.exists()) destFile.delete()
-            if (!tmpFile.renameTo(destFile)) {
-                tmpFile.copyTo(destFile, overwrite = true)
-                tmpFile.delete()
-            }
-        }
 
-        // Cache artwork locally if remote
-        var localArtwork = track.artworkPath
-        val art = track.artworkPath
-        if (!art.isNullOrBlank() && (art.startsWith("http://") || art.startsWith("https://"))) {
-            runCatching {
-                httpClient.newCall(Request.Builder().url(art).build()).execute().use { artResp ->
-                    if (artResp.isSuccessful) {
-                        val bytes = artResp.body?.bytes()
-                        if (bytes != null && bytes.size > 256) {
-                            localArtwork = saveArtworkToInternal(
-                                uriString = Uri.fromFile(destFile).toString(),
-                                bytes = bytes,
-                                mimeType = artResp.header("Content-Type"),
-                            )
+            val fileSize = tmpFile.length()
+            val finalUri: Uri = saveAudioFileToSystemDownloads(
+                tmpFile = tmpFile,
+                displayFileName = displayFileName,
+                mimeType = mimeType,
+            )
+
+            // Cache artwork locally if remote
+            var localArtwork = track.artworkPath
+            val art = track.artworkPath
+            if (!art.isNullOrBlank() && (art.startsWith("http://") || art.startsWith("https://"))) {
+                runCatching {
+                    httpClient.newCall(Request.Builder().url(art).build()).execute().use { artResp ->
+                        if (artResp.isSuccessful) {
+                            val bytes = artResp.body?.bytes()
+                            if (bytes != null && bytes.size > 256) {
+                                localArtwork = saveArtworkToInternal(
+                                    uriString = finalUri.toString(),
+                                    bytes = bytes,
+                                    mimeType = artResp.header("Content-Type"),
+                                )
+                            }
                         }
                     }
                 }
             }
+
+            val existing = parseAndBuildEntity(finalUri)
+            val finalEntity = if (existing != null) {
+                existing.copy(
+                    title = track.title.ifBlank { existing.title },
+                    artist = track.artist.ifBlank { existing.artist },
+                    album = track.album.ifBlank { existing.album },
+                    artworkPath = localArtwork ?: existing.artworkPath,
+                    durationMs = existing.durationMs.coerceAtLeast(track.durationMs),
+                    platformSource = track.platformSource,
+                    platformTrackId = track.platformTrackId,
+                    platformExtraId = track.platformExtraId,
+                )
+            } else {
+                track.copy(
+                    uriString = finalUri.toString(),
+                    fileName = displayFileName,
+                    fileSizeBytes = fileSize,
+                    artworkPath = localArtwork,
+                    containerFormat = ext.uppercase(),
+                    dsdRateLabel = resolved.codecFormat.ifBlank { ext.uppercase() },
+                    bitrateBps = resolved.bitrateBps,
+                    addedAtMs = System.currentTimeMillis(),
+                )
+            }
+            trackDao.upsertTracks(listOf(finalEntity))
+            finalEntity
+        } finally {
+            runCatching { tmpFile.delete() }
+        }
+    }
+
+    private fun saveAudioFileToSystemDownloads(
+        tmpFile: File,
+        displayFileName: String,
+        mimeType: String,
+    ): Uri {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayFileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val inserted = runCatching {
+                resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            }.getOrNull()
+            if (inserted != null) {
+                val wrote = runCatching {
+                    resolver.openOutputStream(inserted)?.use { out ->
+                        FileInputStream(tmpFile).use { input ->
+                            input.copyTo(out, bufferSize = 65536)
+                        }
+                    } ?: error("无法写入系统 Download 文件夹")
+                    val ready = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    resolver.update(inserted, ready, null, null)
+                }.isSuccess
+                if (wrote) {
+                    return inserted
+                }
+                runCatching { resolver.delete(inserted, null, null) }
+            }
         }
 
-        val fileUri = Uri.fromFile(destFile)
-        val existing = parseAndBuildEntity(fileUri)
-        val finalEntity = if (existing != null) {
-            existing.copy(
-                title = track.title.ifBlank { existing.title },
-                artist = track.artist.ifBlank { existing.artist },
-                album = track.album.ifBlank { existing.album },
-                artworkPath = localArtwork ?: existing.artworkPath,
-                durationMs = existing.durationMs.coerceAtLeast(track.durationMs),
-                platformSource = track.platformSource,
-                platformTrackId = track.platformTrackId,
-                platformExtraId = track.platformExtraId,
-            )
-        } else {
-            track.copy(
-                uriString = fileUri.toString(),
-                fileName = destFile.name,
-                fileSizeBytes = destFile.length(),
-                artworkPath = localArtwork,
-                containerFormat = ext.uppercase(),
-                dsdRateLabel = resolved.codecFormat.ifBlank { ext.uppercase() },
-                bitrateBps = resolved.bitrateBps,
-                addedAtMs = System.currentTimeMillis(),
+        val publicDownloadDir = runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                ?.apply { if (!exists()) mkdirs() }
+                ?.takeIf { it.exists() && it.canWrite() }
+        }.getOrNull()
+
+        val targetDir = publicDownloadDir
+            ?: context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.apply { mkdirs() }
+            ?: File(context.filesDir, "downloads").apply { mkdirs() }
+
+        val destFile = File(targetDir, displayFileName)
+        if (destFile.exists()) destFile.delete()
+        tmpFile.copyTo(destFile, overwrite = true)
+
+        runCatching {
+            MediaScannerConnection.scanFile(
+                context,
+                arrayOf(destFile.absolutePath),
+                arrayOf(mimeType),
+                null,
             )
         }
-        trackDao.upsertTracks(listOf(finalEntity))
-        finalEntity
+        return Uri.fromFile(destFile)
     }
 
     suspend fun setFavorite(uriString: String, isFavorite: Boolean) {

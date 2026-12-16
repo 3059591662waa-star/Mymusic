@@ -5,15 +5,23 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -21,18 +29,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -51,11 +61,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -75,13 +81,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import coil.compose.AsyncImage
+import java.io.File
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -98,17 +111,17 @@ import com.example.ui.components.AppIcons
 import com.example.ui.components.AudioQualityScreen
 import com.example.ui.components.DsfHeaderInspectorContent
 import com.example.ui.components.DsfHeaderInspectorScreen
-import com.example.ui.components.EqualizerScreen
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.PlatformBrandIcon
 import com.example.ui.components.PlatformLoginScreen
 import com.example.ui.components.dsfHeaderInspectorTitle
-import com.example.ui.screens.AddTrackToPlaylistScreen
+import androidx.compose.ui.graphics.RectangleShape
+import com.example.ui.screens.AudioSettingsScreen
 import com.example.ui.screens.CreatePlaylistScreen
+import com.example.ui.screens.EocoEqScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.LyricsSearchContent
-import com.example.ui.screens.LyricsSearchScreen
 import com.example.ui.screens.MineScreen
 import com.example.ui.screens.NowPlayingScreen
 import com.example.ui.screens.OnlinePlaylistScreen
@@ -119,7 +132,6 @@ import com.example.ui.screens.QueueScreen
 import com.example.ui.screens.SearchScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.ShareTrackContent
-import com.example.ui.screens.ShareTrackScreen
 import com.example.ui.screens.TrackPickerScreen
 import com.example.ui.screens.buildAuthenticQualityDisplay
 import com.example.ui.theme.BlushPink
@@ -133,18 +145,15 @@ const val ROUTE_PLATFORMS = "platforms"
 const val ROUTE_PLATFORM_PLAYLISTS = "platform_playlists"
 const val ROUTE_PLATFORM_LOGIN = "platform_login"
 const val ROUTE_LIBRARY = "library"
-const val ROUTE_QUEUE = "queue"
 const val ROUTE_SETTINGS = "settings"
 const val ROUTE_PLAYLIST_DETAIL = "playlist_detail"
 const val ROUTE_ONLINE_PLAYLIST = "online_playlist"
 const val ROUTE_CREATE_PLAYLIST = "create_playlist"
 const val ROUTE_TRACK_PICKER = "track_picker"
-const val ROUTE_ADD_TO_PLAYLIST = "add_to_playlist"
 const val ROUTE_HEADER_INSPECTOR = "header_inspector"
 const val ROUTE_EQUALIZER = "equalizer"
+const val ROUTE_AUDIO_SETTINGS = "audio_settings"
 const val ROUTE_AUDIO_QUALITY = "audio_quality"
-const val ROUTE_LYRICS_SEARCH = "lyrics_search"
-const val ROUTE_SHARE_TRACK = "share_track"
 const val ROUTE_NOW_PLAYING = "now_playing"
 
 private val TOP_LEVEL_ROUTES = setOf(
@@ -155,10 +164,10 @@ private val TOP_LEVEL_ROUTES = setOf(
 
 private val SECONDARY_MINE_ROUTES = setOf(
     ROUTE_SETTINGS,
+    ROUTE_AUDIO_SETTINGS,
     ROUTE_PLATFORMS,
     ROUTE_PLATFORM_PLAYLISTS,
     ROUTE_LIBRARY,
-    ROUTE_QUEUE,
     ROUTE_PLAYLIST_DETAIL,
     ROUTE_CREATE_PLAYLIST,
     ROUTE_TRACK_PICKER,
@@ -172,12 +181,22 @@ private val FULL_SCREEN_ROUTES = setOf(
     ROUTE_PLAYLIST_DETAIL,
     ROUTE_CREATE_PLAYLIST,
     ROUTE_TRACK_PICKER,
-    ROUTE_ADD_TO_PLAYLIST,
     ROUTE_HEADER_INSPECTOR,
     ROUTE_EQUALIZER,
+    ROUTE_AUDIO_SETTINGS,
     ROUTE_AUDIO_QUALITY,
-    ROUTE_LYRICS_SEARCH,
-    ROUTE_SHARE_TRACK,
+)
+
+private val MINI_PLAYER_VISIBLE_ROUTES = setOf(
+    ROUTE_HOME,
+    ROUTE_SEARCH,
+    ROUTE_MINE,
+    ROUTE_SETTINGS,
+    ROUTE_PLATFORMS,
+    ROUTE_PLATFORM_PLAYLISTS,
+    ROUTE_ONLINE_PLAYLIST,
+    ROUTE_PLAYLIST_DETAIL,
+    ROUTE_LIBRARY,
 )
 
 private data class NavDestinationItem(
@@ -225,7 +244,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
     val libraryState by viewModel.libraryState.collectAsStateWithLifecycle()
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
     val dspSettings by viewModel.dspSettings.collectAsStateWithLifecycle()
-    val equalizerSettings by viewModel.equalizerSettings.collectAsStateWithLifecycle()
+    val eocoEqSettings by viewModel.eocoEqSettings.collectAsStateWithLifecycle()
     val playbackQuality by viewModel.playbackQuality.collectAsStateWithLifecycle()
     val lyricsState by viewModel.lyricsState.collectAsStateWithLifecycle()
     val lyricsCandidates by viewModel.lyricsSearchCandidates.collectAsStateWithLifecycle()
@@ -233,9 +252,9 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
     val homeFeedState by viewModel.homeFeedState.collectAsStateWithLifecycle()
     val onlineSearchState by viewModel.onlineSearchState.collectAsStateWithLifecycle()
     val accountSessions by viewModel.accountSessions.collectAsStateWithLifecycle()
+    val enabledPlatforms by viewModel.enabledPlatforms.collectAsStateWithLifecycle()
     val allPlatformFavorites by viewModel.allPlatformFavorites.collectAsStateWithLifecycle()
     val favoritePlaylists by viewModel.favoritePlaylists.collectAsStateWithLifecycle()
-    val customPlaylists by viewModel.customPlaylists.collectAsStateWithLifecycle()
     val searchDiscoverState by viewModel.searchDiscoverState.collectAsStateWithLifecycle()
     val activeOnlinePlaylist by viewModel.activeOnlinePlaylist.collectAsStateWithLifecycle()
     val selectedQuickPlatform by viewModel.selectedQuickPlatform.collectAsStateWithLifecycle()
@@ -244,18 +263,21 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
     val downloadedKeys by viewModel.downloadedTrackKeys.collectAsStateWithLifecycle()
     val downloadingIds by viewModel.downloadingTrackIds.collectAsStateWithLifecycle()
     val pendingDownloadTrack by viewModel.pendingDownloadTrack.collectAsStateWithLifecycle()
-    val minePlaylistSearchQuery by viewModel.minePlaylistSearchQuery.collectAsStateWithLifecycle()
     val activeLoginPlatform by viewModel.activeLoginPlatform.collectAsStateWithLifecycle()
-    val qishuiLoginState by viewModel.qishuiLoginState.collectAsStateWithLifecycle()
+    val libresodaLoginState by viewModel.libresodaLoginState.collectAsStateWithLifecycle()
     val activePlaylistId by viewModel.activePlaylistId.collectAsStateWithLifecycle()
     val loadingPlaylistId by viewModel.loadingPlaylistId.collectAsStateWithLifecycle()
-    val trackPendingAddToPlaylist by viewModel.trackPendingAddToPlaylist.collectAsStateWithLifecycle()
     val inspectedTrack by viewModel.inspectedTrack.collectAsStateWithLifecycle()
     val desktopLyricsEnabled by viewModel.desktopLyricsEnabled.collectAsStateWithLifecycle()
     val desktopLyricsLocked by viewModel.desktopLyricsLocked.collectAsStateWithLifecycle()
     val cacheSizeBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
     val expiredPlatformsPrompt by viewModel.expiredPlatformsPrompt.collectAsStateWithLifecycle()
     val isRefreshingMine by viewModel.isRefreshingMine.collectAsStateWithLifecycle()
+    val lightBackgroundPreset by viewModel.lightBackgroundPreset.collectAsStateWithLifecycle()
+    val lightBackgroundImagePath by viewModel.lightBackgroundImagePath.collectAsStateWithLifecycle()
+    val hasCustomLightBackdrop = !libraryState.useDarkTheme &&
+        !lightBackgroundImagePath.isNullOrBlank() &&
+        File(lightBackgroundImagePath!!).exists()
 
     val bookmarkedIds = remember(allPlatformFavorites) {
         allPlatformFavorites.map { it.idKey }.toSet()
@@ -305,6 +327,15 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
         },
     )
 
+    val lightBgPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+        onResult = { uri ->
+            if (uri != null) {
+                viewModel.setLightBackgroundImage(uri)
+            }
+        },
+    )
+
     fun ensureNotificationPermission() {
         if (!requestedNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -333,12 +364,25 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
         }
     }
 
-    PureDsfTheme(darkTheme = libraryState.useDarkTheme, dynamicColor = false) {
-        val navController = rememberNavController()
-        val backStackEntry by navController.currentBackStackEntryAsState()
-        val currentDestination = backStackEntry?.destination
-        val currentRoute = currentDestination?.route
-        val isFullScreenRoute = currentRoute in FULL_SCREEN_ROUTES
+    val navController = rememberNavController()
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentDestination = backStackEntry?.destination
+    val currentRoute = currentDestination?.route
+    val isFullScreenRoute = currentRoute in FULL_SCREEN_ROUTES
+    val showMiniPlayer = currentRoute in MINI_PLAYER_VISIBLE_ROUTES
+
+    PureDsfTheme(
+        darkTheme = libraryState.useDarkTheme,
+        lightBackgroundPreset = lightBackgroundPreset,
+        hasLightBackgroundImage = hasCustomLightBackdrop,
+        forceDarkSystemBars = currentRoute == ROUTE_NOW_PLAYING,
+        dynamicColor = false,
+    ) {
+        fun openNowPlaying() {
+            navController.navigate(ROUTE_NOW_PLAYING) {
+                launchSingleTop = true
+            }
+        }
 
         fun navigateTopLevel(route: String) {
             if (route == ROUTE_HOME) {
@@ -362,63 +406,127 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
             }
         }
 
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val useRail = maxWidth >= 600.dp
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    if (libraryState.useDarkTheme) {
+                        MaterialTheme.colorScheme.background
+                    } else {
+                        Color(lightBackgroundPreset.bgHex)
+                    },
+                ),
+        ) {
+            if (hasCustomLightBackdrop) {
+                AsyncImage(
+                    model = File(lightBackgroundImagePath!!),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(lightBackgroundPreset.bgHex).copy(alpha = 0.25f)),
+                )
+            }
 
-            Scaffold(
-                modifier = Modifier.fillMaxSize(),
-                contentWindowInsets = if (isFullScreenRoute) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
-                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-                bottomBar = {
-                    if (!useRail && !isFullScreenRoute) {
-                        Column {
-                            if (playerState.currentTrack != null) {
-                                MiniPlayerBar(
-                                    playerState = playerState,
-                                    onExpand = {
-                                        navController.navigate(ROUTE_NOW_PLAYING) {
-                                            launchSingleTop = true
-                                        }
-                                    },
-                                    onTogglePlayPause = {
-                                        ensureNotificationPermission()
-                                        viewModel.togglePlayPause()
-                                    },
-                                    onSkipNext = viewModel::skipNext,
-                                )
-                            }
-                            NavigationBar(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                windowInsets = WindowInsets.navigationBars,
-                            ) {
-                                NAV_ITEMS.forEach { item ->
-                                    val selected = currentDestination?.hierarchy?.any { it.route == item.route } == true ||
-                                        (item.route == ROUTE_MINE && currentRoute in SECONDARY_MINE_ROUTES)
-                                    NavigationBarItem(
-                                        selected = selected,
-                                        onClick = { navigateTopLevel(item.route) },
-                                        icon = {
-                                            Icon(
-                                                imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                                contentDescription = stringResource(item.labelRes),
-                                            )
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val useRail = maxWidth >= 728.dp
+
+                Scaffold(
+                    modifier = Modifier.fillMaxSize(),
+                    containerColor = MaterialTheme.colorScheme.background,
+                    contentWindowInsets = if (isFullScreenRoute) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
+                    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                    bottomBar = {
+                        if (!useRail && (!isFullScreenRoute || showMiniPlayer)) {
+                            Column {
+                                AnimatedVisibility(
+                                    visible = showMiniPlayer,
+                                    enter = slideInVertically(tween(220)) { it } + fadeIn(tween(200)),
+                                    exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(160)),
+                                ) {
+                                    MiniPlayerBar(
+                                        playerState = effectivePlayerState,
+                                        onExpand = {
+                                            if (effectivePlayerState.currentTrack != null) {
+                                                openNowPlaying()
+                                            } else {
+                                                ensureNotificationPermission()
+                                                if (viewModel.playFirstAvailableOrQueue()) {
+                                                    openNowPlaying()
+                                                }
+                                            }
                                         },
-                                        label = { Text(stringResource(item.labelRes)) },
-                                        modifier = Modifier.testTag(item.testTag),
-                                        colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = BlushPink,
-                                            selectedTextColor = BlushPink,
-                                            indicatorColor = Color.Transparent,
-                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        ),
+                                        onTogglePlayPause = {
+                                            ensureNotificationPermission()
+                                            if (effectivePlayerState.currentTrack != null) {
+                                                viewModel.togglePlayPause()
+                                            } else {
+                                                viewModel.playFirstAvailableOrQueue()
+                                            }
+                                        },
+                                        onSkipNext = viewModel::skipNext,
+                                        modifier = if (isFullScreenRoute) Modifier.navigationBarsPadding() else Modifier,
                                     )
+                                }
+                                AnimatedVisibility(
+                                    visible = !isFullScreenRoute,
+                                    enter = fadeIn(tween(180)),
+                                    exit = fadeOut(tween(140)),
+                                ) {
+                                    NavigationBar(
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                        windowInsets = WindowInsets.navigationBars,
+                                    ) {
+                                        NAV_ITEMS.forEach { item ->
+                                            val selected = currentDestination?.hierarchy?.any { it.route == item.route } == true ||
+                                                (item.route == ROUTE_MINE && currentRoute in SECONDARY_MINE_ROUTES)
+                                            val itemColor by animateColorAsState(
+                                                targetValue = if (selected) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                animationSpec = tween(180),
+                                                label = "bottom_tab_color",
+                                            )
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 64.dp)
+                                                    .minimumInteractiveComponentSize()
+                                                    .semantics { this.selected = selected }
+                                                    .clickable(
+                                                        interactionSource = remember { MutableInteractionSource() },
+                                                        indication = null,
+                                                        role = Role.Tab,
+                                                        onClick = { navigateTopLevel(item.route) },
+                                                    )
+                                                    .padding(vertical = 8.dp)
+                                                    .testTag(item.testTag),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                                                    contentDescription = stringResource(item.labelRes),
+                                                    tint = itemColor,
+                                                    modifier = Modifier.size(22.dp),
+                                                )
+                                                Spacer(modifier = Modifier.height(3.dp))
+                                                Text(
+                                                    text = stringResource(item.labelRes),
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                    color = itemColor,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                },
-            ) { innerPadding ->
+                    },
+                ) { innerPadding ->
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
@@ -432,25 +540,43 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                             NAV_ITEMS.forEach { item ->
                                 val selected = currentDestination?.hierarchy?.any { it.route == item.route } == true ||
                                     (item.route == ROUTE_MINE && currentRoute in SECONDARY_MINE_ROUTES)
-                                NavigationRailItem(
-                                    selected = selected,
-                                    onClick = { navigateTopLevel(item.route) },
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                            contentDescription = stringResource(item.labelRes),
-                                        )
-                                    },
-                                    label = { Text(stringResource(item.labelRes)) },
-                                    modifier = Modifier.testTag(item.testTag),
-                                    colors = NavigationRailItemDefaults.colors(
-                                        selectedIconColor = BlushPink,
-                                        selectedTextColor = BlushPink,
-                                        indicatorColor = Color.Transparent,
-                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    ),
+                                val itemColor by animateColorAsState(
+                                    targetValue = if (selected) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    animationSpec = tween(180),
+                                    label = "rail_tab_color",
                                 )
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 56.dp)
+                                        .minimumInteractiveComponentSize()
+                                        .semantics { this.selected = selected }
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                            role = Role.Tab,
+                                            onClick = { navigateTopLevel(item.route) },
+                                        )
+                                        .padding(vertical = 8.dp)
+                                        .testTag(item.testTag),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                                        contentDescription = stringResource(item.labelRes),
+                                        tint = itemColor,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Text(
+                                        text = stringResource(item.labelRes),
+                                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = itemColor,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
                     }
@@ -469,36 +595,63 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
-                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES -> EnterTransition.None
-                                        to == ROUTE_NOW_PLAYING -> slideInVertically(tween(300)) { it }
-                                        else -> slideInHorizontally(tween(260)) { it }
+                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
+                                            fadeIn(tween(150))
+                                        to == ROUTE_NOW_PLAYING ->
+                                            slideInVertically(
+                                                spring(
+                                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                                    stiffness = Spring.StiffnessMediumLow,
+                                                ),
+                                            ) { it } + fadeIn(tween(220))
+                                        else ->
+                                            slideInHorizontally(
+                                                spring(
+                                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                                    stiffness = Spring.StiffnessMediumLow,
+                                                ),
+                                            ) { it } + fadeIn(tween(200))
                                     }
                                 },
                                 exitTransition = {
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
-                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES -> ExitTransition.None
-                                        to == ROUTE_NOW_PLAYING -> ExitTransition.None
-                                        else -> slideOutHorizontally(tween(220)) { -it / 4 }
+                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
+                                            fadeOut(tween(120))
+                                        to == ROUTE_NOW_PLAYING ->
+                                            fadeOut(tween(180))
+                                        else ->
+                                            slideOutHorizontally(tween(220)) { -it / 5 } + fadeOut(tween(180))
                                     }
                                 },
                                 popEnterTransition = {
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
-                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES -> EnterTransition.None
-                                        from == ROUTE_NOW_PLAYING -> EnterTransition.None
-                                        else -> slideInHorizontally(tween(240)) { -it / 4 }
+                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
+                                            fadeIn(tween(150))
+                                        from == ROUTE_NOW_PLAYING ->
+                                            fadeIn(tween(200))
+                                        else ->
+                                            slideInHorizontally(tween(240)) { -it / 5 } + fadeIn(tween(200))
                                     }
                                 },
                                 popExitTransition = {
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
-                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES -> ExitTransition.None
-                                        from == ROUTE_NOW_PLAYING -> slideOutVertically(tween(260)) { it }
-                                        else -> slideOutHorizontally(tween(260)) { it }
+                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
+                                            fadeOut(tween(120))
+                                        from == ROUTE_NOW_PLAYING ->
+                                            slideOutVertically(
+                                                spring(
+                                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                                    stiffness = Spring.StiffnessMediumLow,
+                                                ),
+                                            ) { it } + fadeOut(tween(200))
+                                        else ->
+                                            slideOutHorizontally(tween(240)) { it } + fadeOut(tween(180))
                                     }
                                 },
                             ) {
@@ -516,16 +669,23 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         onPlayTrack = { track, queue ->
                                             ensureNotificationPermission()
                                             viewModel.playOnlineTrack(track, queue)
+                                            openNowPlaying()
                                         },
                                         onToggleBookmark = viewModel::bookmarkOnlineTrack,
                                         onDownloadTrack = viewModel::downloadOnlineTrack,
                                         onPlayRoaming = {
                                             ensureNotificationPermission()
                                             viewModel.playRoamingMix()
+                                            if (viewModel.playerState.value.currentTrack != null) {
+                                                openNowPlaying()
+                                            }
                                         },
                                         onPlayHeartbeat = {
                                             ensureNotificationPermission()
                                             viewModel.playHeartbeatMix()
+                                            if (viewModel.playerState.value.currentTrack != null) {
+                                                openNowPlaying()
+                                            }
                                         },
                                     )
                                 }
@@ -534,6 +694,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     SearchScreen(
                                         searchState = onlineSearchState,
                                         discoverState = searchDiscoverState,
+                                        enabledPlatforms = enabledPlatforms,
                                         bookmarkedIds = bookmarkedIds,
                                         downloadedKeys = downloadedKeys,
                                         downloadingIds = downloadingIds,
@@ -553,6 +714,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         onPlayOnlineTrack = { item, queue ->
                                             ensureNotificationPermission()
                                             viewModel.playOnlineTrack(item, queue)
+                                            openNowPlaying()
                                         },
                                         onAddOnlineToQueue = viewModel::addOnlineTrackToQueue,
                                         onToggleOnlineBookmark = viewModel::bookmarkOnlineTrack,
@@ -564,8 +726,6 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     MineScreen(
                                         accountSessions = accountSessions,
                                         favoritePlaylists = favoritePlaylists,
-                                        playlistSearchQuery = minePlaylistSearchQuery,
-                                        onPlaylistSearchChange = viewModel::updateMinePlaylistSearchQuery,
                                         isRefreshing = isRefreshingMine,
                                         onRefreshPlaylists = viewModel::refreshMinePlaylists,
                                         onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },
@@ -579,6 +739,9 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         onPlayPlaylist = { tracks, startIdx ->
                                             ensureNotificationPermission()
                                             viewModel.playPlaylistTracks(tracks, startIdx)
+                                            if (tracks.isNotEmpty()) {
+                                                openNowPlaying()
+                                            }
                                         },
                                         onDeletePlaylist = viewModel::deleteCustomPlaylist,
                                     )
@@ -594,6 +757,8 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         Box(modifier = Modifier.weight(1f)) {
                                             PlatformsScreen(
                                                 accountSessions = accountSessions,
+                                                enabledPlatforms = enabledPlatforms,
+                                                onTogglePlatformEnabled = viewModel::setPlatformEnabled,
                                                 onLoginPlatform = { platform ->
                                                     viewModel.selectLoginPlatform(platform)
                                                     navController.navigate(ROUTE_PLATFORM_LOGIN)
@@ -618,10 +783,10 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                 composable(ROUTE_PLATFORM_LOGIN) {
                                     PlatformLoginScreen(
                                         platform = activeLoginPlatform,
-                                        qishuiLoginState = qishuiLoginState,
-                                        onRequestQishuiQr = viewModel::requestQishuiQr,
-                                        onCheckQishuiQr = {
-                                            viewModel.checkQishuiQrAndLogin {
+                                        libresodaLoginState = libresodaLoginState,
+                                        onRequestLibresodaQr = viewModel::requestLibresodaQr,
+                                        onCheckLibresodaQr = {
+                                            viewModel.checkLibresodaQrAndLogin {
                                                 navController.popBackStack()
                                             }
                                         },
@@ -655,6 +820,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         onPlayTrack = { track, queue ->
                                             ensureNotificationPermission()
                                             viewModel.playOnlineTrack(track, queue)
+                                            openNowPlaying()
                                         },
                                         onAddToQueue = viewModel::addOnlineTrackToQueue,
                                         onToggleBookmark = viewModel::bookmarkOnlineTrack,
@@ -678,6 +844,9 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         onPlayPlaylist = { tracks, startIdx ->
                                             ensureNotificationPermission()
                                             viewModel.playPlaylistTracks(tracks, startIdx)
+                                            if (tracks.isNotEmpty()) {
+                                                openNowPlaying()
+                                            }
                                         },
                                         onOpenTrackPicker = { plId ->
                                             viewModel.selectPlaylistForDetail(plId)
@@ -712,25 +881,6 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     )
                                 }
 
-                                composable(ROUTE_ADD_TO_PLAYLIST) {
-                                    AddTrackToPlaylistScreen(
-                                        track = trackPendingAddToPlaylist ?: playerState.currentTrack,
-                                        customPlaylists = customPlaylists,
-                                        onSelectPlaylist = { playlistId, track ->
-                                            viewModel.addTrackToCustomPlaylist(playlistId, track)
-                                            viewModel.clearPendingAddToPlaylist()
-                                            navController.popBackStack()
-                                        },
-                                        onCreatePlaylist = { name ->
-                                            viewModel.createCustomPlaylist(name)
-                                        },
-                                        onBack = {
-                                            viewModel.clearPendingAddToPlaylist()
-                                            navController.popBackStack()
-                                        },
-                                    )
-                                }
-
                                 composable(ROUTE_SETTINGS) {
                                     BackHandler { navController.popBackStack() }
                                     Column(modifier = Modifier.fillMaxSize()) {
@@ -742,7 +892,9 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                             SettingsScreen(
                                                 libraryState = libraryState,
                                                 dspSettings = dspSettings,
-                                                playerState = playerState,
+                                                eocoEqSettings = eocoEqSettings,
+                                                onOpenEocoEq = { navController.navigate(ROUTE_EQUALIZER) },
+                                                onOpenAudioSettings = { navController.navigate(ROUTE_AUDIO_SETTINGS) },
                                                 desktopLyricsEnabled = desktopLyricsEnabled,
                                                 onToggleDesktopLyrics = viewModel::setDesktopLyricsEnabled,
                                                 desktopLyricsLocked = desktopLyricsLocked,
@@ -750,25 +902,43 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                 cacheSizeBytes = cacheSizeBytes,
                                                 onRefreshCacheSize = viewModel::refreshCacheSize,
                                                 onClearAppCache = viewModel::clearAppCache,
-                                                onSelectSampleRate = viewModel::setTargetSampleRate,
-                                                onSelectLpfCutoff = viewModel::setLpfCutoff,
-                                                onSelectFirWindow = viewModel::setFirWindowType,
-                                                onSelectOutputBitFormat = viewModel::setOutputBitFormat,
-                                                onSelectStereoMode = viewModel::setStereoOutputMode,
-                                                onSelectBufferMode = viewModel::setAudioBufferMode,
-                                                onToggleSacdGain = viewModel::setSacdGainBoost,
-                                                onChangePreampGain = viewModel::setPreampGainDb,
-                                                onChangeChannelBalance = viewModel::setChannelBalance,
-                                                onToggleSoftLimiter = viewModel::setSoftLimiter,
                                                 onToggleUsbExclusive = viewModel::setUsbExclusiveMode,
                                                 onToggleAntiStutter = viewModel::setAntiStutterBuffer,
                                                 onToggleBackgroundBoost = viewModel::setBackgroundThreadBoost,
-                                                onRefreshOutputDevices = viewModel::refreshOutputDevices,
-                                                onResetDspDefaults = viewModel::resetDspDefaults,
+                                                onToggleAudioFocus = viewModel::setAudioFocusEnabled,
                                                 onToggleDarkTheme = viewModel::setDarkTheme,
+                                                lightBackgroundPreset = lightBackgroundPreset,
+                                                lightBackgroundImagePath = lightBackgroundImagePath,
+                                                onSelectLightBackgroundPreset = viewModel::setLightBackgroundPreset,
+                                                onPickLightBackgroundImage = {
+                                                    lightBgPickerLauncher.launch(
+                                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                                    )
+                                                },
+                                                onClearLightBackgroundImage = { viewModel.setLightBackgroundImage(null) },
                                             )
                                         }
                                     }
+                                }
+
+                                composable(ROUTE_AUDIO_SETTINGS) {
+                                    AudioSettingsScreen(
+                                        dspSettings = dspSettings,
+                                        playerState = effectivePlayerState,
+                                        onSelectSampleRate = viewModel::setTargetSampleRate,
+                                        onSelectLpfCutoff = viewModel::setLpfCutoff,
+                                        onSelectFirWindow = viewModel::setFirWindowType,
+                                        onSelectOutputBitFormat = viewModel::setOutputBitFormat,
+                                        onSelectStereoMode = viewModel::setStereoOutputMode,
+                                        onSelectBufferMode = viewModel::setAudioBufferMode,
+                                        onToggleSacdGain = viewModel::setSacdGainBoost,
+                                        onChangePreampGain = viewModel::setPreampGainDb,
+                                        onChangeChannelBalance = viewModel::setChannelBalance,
+                                        onToggleSoftLimiter = viewModel::setSoftLimiter,
+                                        onRefreshOutputDevices = viewModel::refreshOutputDevices,
+                                        onResetDspDefaults = viewModel::resetDspDefaults,
+                                        onBack = { navController.popBackStack() },
+                                    )
                                 }
 
                                 composable(ROUTE_LIBRARY) {
@@ -793,10 +963,14 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                 onPlayTrack = { track ->
                                                     ensureNotificationPermission()
                                                     viewModel.playTrackFromList(track, libraryState.filteredTracks)
+                                                    openNowPlaying()
                                                 },
                                                 onPlayAlbum = { album ->
                                                     ensureNotificationPermission()
                                                     viewModel.playAlbum(album)
+                                                    if (album.tracks.isNotEmpty()) {
+                                                        openNowPlaying()
+                                                    }
                                                 },
                                                 onAddToQueue = viewModel::addToQueue,
                                                 onToggleFavorite = viewModel::toggleFavorite,
@@ -805,27 +979,6 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                     navController.navigate(ROUTE_HEADER_INSPECTOR)
                                                 },
                                                 onRemoveTrack = viewModel::removeTrack,
-                                            )
-                                        }
-                                    }
-                                }
-
-                                composable(ROUTE_QUEUE) {
-                                    BackHandler { navController.popBackStack() }
-                                    Column(modifier = Modifier.fillMaxSize()) {
-                                        SubScreenTopBar(
-                                            title = "播放队列",
-                                            onBack = { navController.popBackStack() },
-                                        )
-                                        Box(modifier = Modifier.weight(1f)) {
-                                            QueueScreen(
-                                                playerState = playerState,
-                                                onPlayIndex = { idx ->
-                                                    ensureNotificationPermission()
-                                                    viewModel.playQueueIndex(idx)
-                                                },
-                                                onRemoveIndex = viewModel::removeQueueIndex,
-                                                onClearQueue = viewModel::clearQueue,
                                             )
                                         }
                                     }
@@ -859,7 +1012,6 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                             overlayInspectTrack = track
                                             activeOverlay = NowPlayingOverlayType.INSPECT
                                         },
-                                        onOpenEqualizer = { navController.navigate(ROUTE_EQUALIZER) },
                                         onOpenQualitySelector = { navController.navigate(ROUTE_AUDIO_QUALITY) },
                                         onOpenQueue = { activeOverlay = NowPlayingOverlayType.QUEUE },
                                         onDownloadTrack = viewModel::downloadTrack,
@@ -872,7 +1024,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
                                         val inspectTarget = overlayInspectTrack ?: curTrack
                                         val overlayTitle = when (overlay) {
-                                            NowPlayingOverlayType.QUEUE -> "播放队列"
+                                            NowPlayingOverlayType.QUEUE -> "播放队列 (${effectivePlayerState.queue.size})"
                                             NowPlayingOverlayType.INSPECT -> inspectTarget?.let { dsfHeaderInspectorTitle(it) } ?: "音频参数"
                                             NowPlayingOverlayType.LYRICS_SEARCH -> "手动搜索联网歌词"
                                             NowPlayingOverlayType.SHARE -> "分享歌曲"
@@ -880,6 +1032,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         ModalBottomSheet(
                                             onDismissRequest = { activeOverlay = null },
                                             sheetState = sheetState,
+                                            shape = RectangleShape,
                                             containerColor = MaterialTheme.colorScheme.surfaceContainer,
                                         ) {
                                             Column(
@@ -902,6 +1055,14 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
+                                                    if (overlay == NowPlayingOverlayType.QUEUE && effectivePlayerState.queue.isNotEmpty()) {
+                                                        TextButton(
+                                                            onClick = viewModel::clearQueue,
+                                                            modifier = Modifier.testTag("queue_overlay_clear_button"),
+                                                        ) {
+                                                            Text("清空", color = BlushPink)
+                                                        }
+                                                    }
                                                     IconButton(
                                                         onClick = { activeOverlay = null },
                                                         modifier = Modifier
@@ -924,7 +1085,6 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                                 viewModel.playQueueIndex(idx)
                                                             },
                                                             onRemoveIndex = viewModel::removeQueueIndex,
-                                                            onClearQueue = viewModel::clearQueue,
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
                                                                 .heightIn(min = 240.dp, max = 480.dp),
@@ -1008,15 +1168,18 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                 }
 
                                 composable(ROUTE_EQUALIZER) {
-                                    EqualizerScreen(
-                                        equalizerSettings = equalizerSettings,
+                                    EocoEqScreen(
+                                        eocoEqSettings = eocoEqSettings,
                                         dspSettings = dspSettings,
-                                        onToggleEnabled = viewModel::setEqualizerEnabled,
-                                        onSelectPreset = viewModel::selectEqualizerPreset,
-                                        onChangeBandGain = viewModel::setEqualizerBandGain,
-                                        onChangeSpatialWidening = viewModel::setEqualizerSpatialWidening,
+                                        onToggleEnabled = viewModel::setEocoEqEnabled,
+                                        onSelectPreset = viewModel::selectEocoEqPreset,
+                                        onChangeBandGain = viewModel::setEocoEqBandGain,
+                                        onChangePreamp = viewModel::setEocoEqPreamp,
+                                        onChangeBassBoost = viewModel::setEocoEqBassBoost,
+                                        onChangeClarityBoost = viewModel::setEocoEqClarityBoost,
+                                        onChangeSpatialWidening = viewModel::setEocoEqSpatialWidening,
                                         onSelectStereoMode = viewModel::setStereoOutputMode,
-                                        onResetEqualizer = viewModel::resetEqualizer,
+                                        onResetEocoEq = viewModel::resetEocoEq,
                                         onBack = { navController.popBackStack() },
                                     )
                                 }
@@ -1061,58 +1224,39 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         )
                                     }
                                 }
-
-                                composable(ROUTE_LYRICS_SEARCH) {
-                                    val cur = effectivePlayerState.currentTrack
-                                    LyricsSearchScreen(
-                                        initialTitle = cur?.title.orEmpty(),
-                                        initialArtist = cur?.artist.orEmpty(),
-                                        candidates = lyricsCandidates,
-                                        isSearching = isSearchingCandidates,
-                                        onSearchCandidates = viewModel::searchLyricsCandidates,
-                                        onDirectMatch = { title, artist ->
-                                            viewModel.matchLyricsWithCustomQuery(title, artist)
-                                            navController.popBackStack()
-                                        },
-                                        onSelectCandidate = { cand ->
-                                            viewModel.applyLyricsCandidate(cand)
-                                            navController.popBackStack()
-                                        },
-                                        onBack = { navController.popBackStack() },
-                                    )
-                                }
-
-                                composable(ROUTE_SHARE_TRACK) {
-                                    val cur = effectivePlayerState.currentTrack
-                                    val qualityLabel = if (cur != null) {
-                                        buildAuthenticQualityDisplay(cur, effectivePlayerState)
-                                    } else {
-                                        "Hi-Res Audio"
-                                    }
-                                    ShareTrackScreen(
-                                        track = cur,
-                                        qualityLabel = qualityLabel,
-                                        lyricsState = lyricsState,
-                                        positionMs = effectivePlayerState.positionMs,
-                                        onBack = { navController.popBackStack() },
-                                    )
-                                }
                             }
 
-                            if (useRail && !isFullScreenRoute && playerState.currentTrack != null) {
+                            AnimatedVisibility(
+                                visible = useRail && showMiniPlayer,
+                                enter = slideInVertically(tween(220)) { it } + fadeIn(tween(200)),
+                                exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(160)),
+                            ) {
                                 MiniPlayerBar(
-                                    playerState = playerState,
+                                    playerState = effectivePlayerState,
                                     onExpand = {
-                                        navController.navigate(ROUTE_NOW_PLAYING) {
-                                            launchSingleTop = true
+                                        if (effectivePlayerState.currentTrack != null) {
+                                            openNowPlaying()
+                                        } else {
+                                            ensureNotificationPermission()
+                                            if (viewModel.playFirstAvailableOrQueue()) {
+                                                openNowPlaying()
+                                            }
                                         }
                                     },
                                     onTogglePlayPause = {
                                         ensureNotificationPermission()
-                                        viewModel.togglePlayPause()
+                                        if (effectivePlayerState.currentTrack != null) {
+                                            viewModel.togglePlayPause()
+                                        } else {
+                                            viewModel.playFirstAvailableOrQueue()
+                                        }
                                     },
                                     onSkipNext = viewModel::skipNext,
-                                    modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars),
+                                    modifier = if (isFullScreenRoute) {
+                                        Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                                    } else {
+                                        Modifier
+                                    },
                                 )
                             }
                         }
@@ -1168,6 +1312,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                 )
             }
         }
+        }
     }
 }
 
@@ -1188,6 +1333,7 @@ private fun DownloadQualityPickerSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        shape = RectangleShape,
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
     ) {
         Column(
@@ -1232,7 +1378,7 @@ private fun DownloadQualityPickerSheet(
                 val isRecommended = option.preference == defaultQuality
                 Surface(
                     onClick = { onSelectQuality(option.preference) },
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RectangleShape,
                     color = if (isRecommended) {
                         BlushPink.copy(alpha = 0.14f)
                     } else {
@@ -1268,7 +1414,7 @@ private fun DownloadQualityPickerSheet(
                                     color = if (isRecommended) BlushPink else MaterialTheme.colorScheme.onSurface,
                                 )
                                 Surface(
-                                    shape = RoundedCornerShape(6.dp),
+                                    shape = RectangleShape,
                                     color = if (isRecommended) BlushPink.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainer,
                                 ) {
                                     Text(

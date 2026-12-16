@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,19 +18,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -47,57 +52,23 @@ fun QueueScreen(
     playerState: PlayerUiState,
     onPlayIndex: (Int) -> Unit,
     onRemoveIndex: (Int) -> Unit,
-    onClearQueue: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 100.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = 4.dp,
+            bottom = 24.dp,
+        ),
+        verticalArrangement = Arrangement.Top,
     ) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column {
-                    Text(
-                        text = "当前播放队列",
-                        style = MaterialTheme.typography.headlineSmall,
-                    )
-                    Text(
-                        text = "${playerState.queue.size} 首曲目 • ${playerState.repeatMode.labelZh}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (playerState.queue.isNotEmpty()) {
-                    OutlinedButton(
-                        onClick = onClearQueue,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("clear_queue_button"),
-                        border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.6f)),
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.DeleteSweep,
-                            contentDescription = null,
-                            tint = BlushPink,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.action_clear_queue), color = BlushPink)
-                    }
-                }
-            }
-        }
-
         if (playerState.queue.isEmpty()) {
             item {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RectangleShape,
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
@@ -127,26 +98,24 @@ fun QueueScreen(
                 key = { idx, item -> "${idx}_${item.uriString}" },
             ) { index, track ->
                 val isCurrent = index == playerState.currentIndex
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("queue_item_$index")
-                        .clickable { onPlayIndex(index) },
-                    shape = RoundedCornerShape(16.dp),
-                    color = if (isCurrent) {
-                        BlushPink.copy(alpha = 0.14f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainer
-                    },
-                    border = BorderStroke(
-                        width = if (isCurrent) 1.2.dp else 1.dp,
-                        color = if (isCurrent) BlushPink.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outlineVariant,
-                    ),
-                ) {
+                val rowBgColor by animateColorAsState(
+                    targetValue = if (isCurrent) BlushPink.copy(alpha = 0.08f) else Color.Transparent,
+                    animationSpec = tween(200),
+                    label = "queue_row_bg",
+                )
+                val titleColor by animateColorAsState(
+                    targetValue = if (isCurrent) BlushPink else MaterialTheme.colorScheme.onSurface,
+                    animationSpec = tween(200),
+                    label = "queue_title_color",
+                )
+                Column(modifier = Modifier.animateItem()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .testTag("queue_item_$index")
+                            .background(rowBgColor)
+                            .clickable { onPlayIndex(index) }
+                            .padding(horizontal = 4.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (isCurrent) {
@@ -168,7 +137,7 @@ fun QueueScreen(
                         DsfArtwork(
                             artworkPath = track.artworkPath,
                             modifier = Modifier.size(48.dp),
-                            cornerRadius = 10.dp,
+                            cornerRadius = 0.dp,
                             highlightBorder = isCurrent,
                         )
                         Spacer(modifier = Modifier.width(12.dp))
@@ -177,7 +146,7 @@ fun QueueScreen(
                                 text = track.title,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isCurrent) BlushPink else MaterialTheme.colorScheme.onSurface,
+                                color = titleColor,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -206,6 +175,12 @@ fun QueueScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
+                    }
+                    if (index < playerState.queue.lastIndex) {
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                        )
                     }
                 }
             }

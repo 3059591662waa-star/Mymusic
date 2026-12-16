@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.net.Uri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -10,21 +11,40 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.dsf.AudioBufferMode
 import com.example.dsf.DspSettings
-import com.example.dsf.EqualizerSettings
+import com.example.dsf.EOCO_EQ_CENTER_FREQS_HZ
+import com.example.dsf.EocoEqPreset
+import com.example.dsf.EocoEqSettings
 import com.example.dsf.FirWindowType
 import com.example.dsf.LpfCutoffSetting
 import com.example.dsf.OutputBitFormat
 import com.example.dsf.PlaybackQualityPreference
-import com.example.dsf.SoundEffectPreset
 import com.example.dsf.StereoOutputMode
 import com.example.dsf.TargetSampleRateSetting
+import java.io.File
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 
 enum class RepeatMode(val labelZh: String) {
     OFF("关闭循环"),
     ALL("列表循环"),
     ONE("单曲循环"),
+}
+
+enum class LightBackgroundPreset(
+    val label: String,
+    val bgHex: Long,
+    val surfaceHex: Long,
+    val containerHex: Long,
+    val containerHighHex: Long,
+    val isBlushTint: Boolean = false,
+) {
+    PURE_WHITE("纯白", 0xFFFFFFFF, 0xFFFFFFFF, 0xFFF5F5F7, 0xFFECEEF2),
+    SOFT_GRAY("柔灰", 0xFFF4F6F9, 0xFFF4F6F9, 0xFFE9EDF3, 0xFFDFE4EC),
+    WARM_IVORY("暖白", 0xFFFAF6EE, 0xFFFAF6EE, 0xFFF2ECE0, 0xFFE8E0CF),
+    BLUSH_WHITE("樱粉", 0xFFFFF8FA, 0xFFFFF8FA, 0xFFFFEDF1, 0xFFFFE1E8, isBlushTint = true),
 }
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "puredsf_prefs")
@@ -45,15 +65,23 @@ class DspPreferencesRepository(private val context: Context) {
         val USB_EXCLUSIVE_MODE = booleanPreferencesKey("usb_exclusive_mode")
         val ANTI_STUTTER_BUFFER = booleanPreferencesKey("anti_stutter_buffer")
         val BACKGROUND_THREAD_BOOST = booleanPreferencesKey("background_thread_boost")
+        val AUDIO_FOCUS_ENABLED = booleanPreferencesKey("audio_focus_enabled")
         val PLAYBACK_QUALITY = stringPreferencesKey("playback_quality_pref")
-        val EQ_ENABLED = booleanPreferencesKey("eq_enabled")
-        val EQ_PRESET = stringPreferencesKey("eq_preset")
-        val EQ_BANDS = stringPreferencesKey("eq_bands")
-        val EQ_SPATIAL = floatPreferencesKey("eq_spatial")
+        val EOCO_EQ_ENABLED = booleanPreferencesKey("eoco_eq_enabled")
+        val EOCO_EQ_PRESET = stringPreferencesKey("eoco_eq_preset")
+        val EOCO_EQ_BANDS = stringPreferencesKey("eoco_eq_bands")
+        val EOCO_EQ_PREAMP = floatPreferencesKey("eoco_eq_preamp")
+        val EOCO_EQ_BASS = floatPreferencesKey("eoco_eq_bass")
+        val EOCO_EQ_CLARITY = floatPreferencesKey("eoco_eq_clarity")
+        val EOCO_EQ_SPATIAL = floatPreferencesKey("eoco_eq_spatial")
+        val ENABLED_PLATFORMS = stringPreferencesKey("enabled_platforms")
         val REPEAT_MODE = stringPreferencesKey("repeat_mode")
         val SHUFFLE_ENABLED = booleanPreferencesKey("shuffle_enabled")
         val DESKTOP_LYRICS_ENABLED = booleanPreferencesKey("desktop_lyrics_enabled")
         val DESKTOP_LYRICS_LOCKED = booleanPreferencesKey("desktop_lyrics_locked")
+        val USE_DARK_THEME = booleanPreferencesKey("use_dark_theme")
+        val LIGHT_BG_PRESET = stringPreferencesKey("light_bg_preset")
+        val LIGHT_BG_IMAGE_PATH = stringPreferencesKey("light_bg_image_path")
     }
 
     val dspSettings: Flow<DspSettings> = context.dataStore.data.map { prefs ->
@@ -95,6 +123,7 @@ class DspPreferencesRepository(private val context: Context) {
             usbExclusiveMode = prefs[Keys.USB_EXCLUSIVE_MODE] ?: false,
             antiStutterBufferEnabled = prefs[Keys.ANTI_STUTTER_BUFFER] ?: true,
             backgroundThreadBoost = prefs[Keys.BACKGROUND_THREAD_BOOST] ?: true,
+            audioFocusEnabled = prefs[Keys.AUDIO_FOCUS_ENABLED] ?: true,
         )
     }
 
@@ -104,20 +133,36 @@ class DspPreferencesRepository(private val context: Context) {
         } ?: PlaybackQualityPreference.AUTO
     }
 
-    val equalizerSettings: Flow<EqualizerSettings> = context.dataStore.data.map { prefs ->
-        val preset = prefs[Keys.EQ_PRESET]?.let { name ->
-            SoundEffectPreset.entries.find { it.name == name }
-        } ?: SoundEffectPreset.ORIGINAL
-        val rawBands = prefs[Keys.EQ_BANDS]?.split(",")
+    val eocoEqSettings: Flow<EocoEqSettings> = context.dataStore.data.map { prefs ->
+        val preset = prefs[Keys.EOCO_EQ_PRESET]?.let { name ->
+            EocoEqPreset.entries.find { it.name == name }
+        } ?: EocoEqPreset.BYPASS
+        val bandCount = EOCO_EQ_CENTER_FREQS_HZ.size
+        val rawBands = prefs[Keys.EOCO_EQ_BANDS]?.split(",")
             ?.mapNotNull { it.toFloatOrNull()?.coerceIn(-12f, 12f) }
-            ?.takeIf { it.size == 5 }
+            ?.takeIf { it.size == bandCount }
             ?: preset.bandGainsDb
-        EqualizerSettings(
-            enabled = prefs[Keys.EQ_ENABLED] ?: false,
+        EocoEqSettings(
+            enabled = prefs[Keys.EOCO_EQ_ENABLED] ?: false,
             preset = preset,
             bandGainsDb = rawBands,
-            spatialWidening = (prefs[Keys.EQ_SPATIAL] ?: preset.spatialWidening).coerceIn(0f, 0.7f),
+            preampDb = (prefs[Keys.EOCO_EQ_PREAMP] ?: preset.preampDb).coerceIn(-12f, 12f),
+            bassBoost = (prefs[Keys.EOCO_EQ_BASS] ?: preset.bassBoost).coerceIn(0f, 1f),
+            clarityBoost = (prefs[Keys.EOCO_EQ_CLARITY] ?: preset.clarityBoost).coerceIn(0f, 1f),
+            spatialWidening = (prefs[Keys.EOCO_EQ_SPATIAL] ?: preset.spatialWidening).coerceIn(0f, 0.7f),
         )
+    }
+
+    val enabledPlatforms: Flow<Set<MusicPlatform>> = context.dataStore.data.map { prefs ->
+        val raw = prefs[Keys.ENABLED_PLATFORMS]
+        if (raw.isNullOrBlank()) {
+            MusicPlatform.entries.toSet()
+        } else {
+            val parsed = raw.split(",")
+                .mapNotNull { token -> runCatching { MusicPlatform.valueOf(token.trim()) }.getOrNull() }
+                .toSet()
+            parsed.ifEmpty { MusicPlatform.entries.toSet() }
+        }
     }
 
     val repeatMode: Flow<RepeatMode> = context.dataStore.data.map { prefs ->
@@ -136,6 +181,22 @@ class DspPreferencesRepository(private val context: Context) {
 
     val desktopLyricsLocked: Flow<Boolean> = context.dataStore.data.map { prefs ->
         prefs[Keys.DESKTOP_LYRICS_LOCKED] ?: false
+    }
+
+    val useDarkTheme: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[Keys.USE_DARK_THEME] ?: true
+    }
+
+    val lightBackgroundPreset: Flow<LightBackgroundPreset> = context.dataStore.data.map { prefs ->
+        prefs[Keys.LIGHT_BG_PRESET]?.let { name ->
+            LightBackgroundPreset.entries.find { it.name == name }
+        } ?: LightBackgroundPreset.PURE_WHITE
+    }
+
+    val lightBackgroundImagePath: Flow<String?> = context.dataStore.data.map { prefs ->
+        prefs[Keys.LIGHT_BG_IMAGE_PATH]?.takeIf { path ->
+            path.isNotBlank() && File(path).exists()
+        }
     }
 
     suspend fun setTargetSampleRate(setting: TargetSampleRateSetting) {
@@ -190,16 +251,34 @@ class DspPreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.BACKGROUND_THREAD_BOOST] = enabled }
     }
 
+    suspend fun setAudioFocusEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUDIO_FOCUS_ENABLED] = enabled }
+    }
+
     suspend fun setPlaybackQuality(quality: PlaybackQualityPreference) {
         context.dataStore.edit { it[Keys.PLAYBACK_QUALITY] = quality.name }
     }
 
-    suspend fun setEqualizerSettings(eq: EqualizerSettings) {
+    suspend fun setEocoEqSettings(eq: EocoEqSettings) {
         context.dataStore.edit { prefs ->
-            prefs[Keys.EQ_ENABLED] = eq.enabled
-            prefs[Keys.EQ_PRESET] = eq.preset.name
-            prefs[Keys.EQ_BANDS] = eq.bandGainsDb.take(5).joinToString(",") { "%.1f".format(it) }
-            prefs[Keys.EQ_SPATIAL] = eq.spatialWidening.coerceIn(0f, 0.7f)
+            prefs[Keys.EOCO_EQ_ENABLED] = eq.enabled
+            prefs[Keys.EOCO_EQ_PRESET] = eq.preset.name
+            prefs[Keys.EOCO_EQ_BANDS] = eq.bandGainsDb
+                .take(EOCO_EQ_CENTER_FREQS_HZ.size)
+                .joinToString(",") { String.format(Locale.US, "%.1f", it) }
+            prefs[Keys.EOCO_EQ_PREAMP] = eq.preampDb.coerceIn(-12f, 12f)
+            prefs[Keys.EOCO_EQ_BASS] = eq.bassBoost.coerceIn(0f, 1f)
+            prefs[Keys.EOCO_EQ_CLARITY] = eq.clarityBoost.coerceIn(0f, 1f)
+            prefs[Keys.EOCO_EQ_SPATIAL] = eq.spatialWidening.coerceIn(0f, 0.7f)
+        }
+    }
+
+    suspend fun setEnabledPlatforms(platforms: Set<MusicPlatform>) {
+        val safe = platforms.ifEmpty { MusicPlatform.entries.toSet() }
+        context.dataStore.edit { prefs ->
+            prefs[Keys.ENABLED_PLATFORMS] = MusicPlatform.entries
+                .filter { it in safe }
+                .joinToString(",") { it.name }
         }
     }
 
@@ -217,5 +296,37 @@ class DspPreferencesRepository(private val context: Context) {
 
     suspend fun setDesktopLyricsLocked(locked: Boolean) {
         context.dataStore.edit { it[Keys.DESKTOP_LYRICS_LOCKED] = locked }
+    }
+
+    suspend fun setUseDarkTheme(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.USE_DARK_THEME] = enabled }
+    }
+
+    suspend fun setLightBackgroundPreset(preset: LightBackgroundPreset) {
+        context.dataStore.edit { it[Keys.LIGHT_BG_PRESET] = preset.name }
+    }
+
+    suspend fun saveLightBackgroundImageFromUri(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = File(context.filesDir, "theme_bg").apply { mkdirs() }
+            val oldFiles = dir.listFiles()?.toList().orEmpty()
+            val outFile = File(dir, "light_bg_${System.currentTimeMillis()}.jpg")
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                outFile.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            } ?: error("无法读取所选图片")
+            oldFiles.filter { it.absolutePath != outFile.absolutePath }.forEach { runCatching { it.delete() } }
+            context.dataStore.edit { it[Keys.LIGHT_BG_IMAGE_PATH] = outFile.absolutePath }
+            outFile.absolutePath
+        }
+    }
+
+    suspend fun clearLightBackgroundImage() {
+        withContext(Dispatchers.IO) {
+            val dir = File(context.filesDir, "theme_bg")
+            dir.listFiles()?.forEach { runCatching { it.delete() } }
+        }
+        context.dataStore.edit { it.remove(Keys.LIGHT_BG_IMAGE_PATH) }
     }
 }

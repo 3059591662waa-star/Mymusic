@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -69,6 +68,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -82,7 +82,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.example.data.MusicPlatform
 import com.example.data.StreamingPlatformRepository
-import com.example.ui.QishuiLoginUiState
+import com.example.ui.LibresodaLoginUiState
 import com.example.ui.theme.BlushPink
 import com.example.ui.theme.MonoTimeStyle
 import com.example.ui.theme.SignalTeal
@@ -99,9 +99,9 @@ private const val MOBILE_CHROME_UA =
 @Composable
 fun PlatformLoginScreen(
     platform: MusicPlatform,
-    qishuiLoginState: QishuiLoginUiState,
-    onRequestQishuiQr: (String) -> Unit,
-    onCheckQishuiQr: () -> Unit,
+    libresodaLoginState: LibresodaLoginUiState,
+    onRequestLibresodaQr: (String) -> Unit,
+    onCheckLibresodaQr: () -> Unit,
     onBack: () -> Unit,
     onCompleteWithCookies: (MusicPlatform, String) -> Unit,
 ) {
@@ -116,9 +116,9 @@ fun PlatformLoginScreen(
     // Default to Desktop Chrome UA for QQ/Kugou/NetEase/Apple so desktop login buttons & QR views show
     var useDesktopMode by remember(platform) { mutableStateOf(true) }
 
-    // Soda Music supports qishui-api (Node.js) QR login + Desktop web fallback
+    // Soda Music supports libresoda QR login + Desktop web fallback
     var sodaUseApiMode by remember(platform) { mutableStateOf(true) }
-    var sodaServerUrl by remember(platform) { mutableStateOf(qishuiLoginState.serverUrl) }
+    var sodaServerUrl by remember(platform) { mutableStateOf(libresodaLoginState.serverUrl) }
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -150,8 +150,8 @@ fun PlatformLoginScreen(
                             Text(
                                 text = when (platform) {
                                     MusicPlatform.APPLE_MUSIC -> "网页端临时凭证自动同步"
-                                    MusicPlatform.SODA -> if (sodaUseApiMode) "qishui-api (Node.js) 扫码同步" else "桌面浏览器模式"
-                                    else -> if (useDesktopMode) "桌面浏览器模式（已显示完整登录入口）" else "手机浏览器模式"
+                                    MusicPlatform.SODA -> if (sodaUseApiMode) "libresoda 扫码同步" else "桌面浏览器模式"
+                                    else -> if (useDesktopMode) "桌面浏览器模式" else "手机浏览器模式"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -232,7 +232,7 @@ fun PlatformLoginScreen(
 
                                 MusicPlatform.SODA -> {
                                     if (sodaUseApiMode) {
-                                        onCheckQishuiQr()
+                                        onCheckLibresodaQr()
                                     } else {
                                         val cm = CookieManager.getInstance()
                                         cm.flush()
@@ -264,7 +264,7 @@ fun PlatformLoginScreen(
                             containerColor = BlushPink,
                             contentColor = Color(0xFF3E101D),
                         ),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RectangleShape,
                     ) {
                         Icon(
                             Icons.Filled.CheckCircle,
@@ -289,7 +289,7 @@ fun PlatformLoginScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 6.dp),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RectangleShape,
                         color = MaterialTheme.colorScheme.surfaceContainer,
                         border = BorderStroke(1.dp, platform.accentColor.copy(alpha = 0.35f)),
                     ) {
@@ -332,10 +332,11 @@ fun PlatformLoginScreen(
                         FilterChip(
                             selected = sodaUseApiMode,
                             onClick = { sodaUseApiMode = true },
+                            shape = RectangleShape,
                             leadingIcon = {
                                 Icon(AppIcons.QrCode, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
-                            label = { Text("qishui-api 扫码登录") },
+                            label = { Text("libresoda 扫码登录") },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = BlushPink.copy(alpha = 0.2f),
                                 selectedLabelColor = BlushPink,
@@ -344,6 +345,7 @@ fun PlatformLoginScreen(
                         FilterChip(
                             selected = !sodaUseApiMode,
                             onClick = { sodaUseApiMode = false },
+                            shape = RectangleShape,
                             leadingIcon = {
                                 Icon(AppIcons.Computer, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
@@ -356,12 +358,12 @@ fun PlatformLoginScreen(
                     }
 
                     if (sodaUseApiMode) {
-                        QishuiApiLoginContent(
+                        LibresodaLoginContent(
                             serverUrl = sodaServerUrl,
                             onServerUrlChange = { sodaServerUrl = it },
-                            state = qishuiLoginState,
-                            onRequestQr = { onRequestQishuiQr(sodaServerUrl) },
-                            onCheckQr = onCheckQishuiQr,
+                            state = libresodaLoginState,
+                            onRequestQr = { onRequestLibresodaQr(sodaServerUrl) },
+                            onCheckQr = onCheckLibresodaQr,
                         )
                     } else {
                         DesktopAwareWebViewSection(
@@ -415,10 +417,10 @@ fun PlatformLoginScreen(
 }
 
 @Composable
-private fun QishuiApiLoginContent(
+private fun LibresodaLoginContent(
     serverUrl: String,
     onServerUrlChange: (String) -> Unit,
-    state: QishuiLoginUiState,
+    state: LibresodaLoginUiState,
     onRequestQr: () -> Unit,
     onCheckQr: () -> Unit,
 ) {
@@ -430,7 +432,7 @@ private fun QishuiApiLoginContent(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = RectangleShape,
             color = MaterialTheme.colorScheme.surfaceContainer,
             border = BorderStroke(1.dp, MusicPlatform.SODA.accentColor.copy(alpha = 0.35f)),
         ) {
@@ -439,13 +441,13 @@ private fun QishuiApiLoginContent(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "通过 qishui-api (Node.js) 登录汽水音乐",
+                    text = "libresoda 汽水音乐协议登录",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     color = BlushPink,
                 )
                 Text(
-                    text = "连接自部署或局域网内的 qishui-api 服务，生成登录二维码并通过汽水音乐 / 抖音 App 扫码同步账号与自定义歌单。",
+                    text = "连接自部署或局域网内的 libresoda 服务（搭配 libmssdk 签名），扫码登录并同步汽水歌单与音源。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -456,9 +458,9 @@ private fun QishuiApiLoginContent(
             value = serverUrl,
             onValueChange = onServerUrlChange,
             singleLine = true,
-            label = { Text("qishui-api 服务地址") },
+            label = { Text("libresoda 服务地址") },
             placeholder = { Text("例如 http://192.168.1.10:3000") },
-            shape = RoundedCornerShape(14.dp),
+            shape = RectangleShape,
             modifier = Modifier.fillMaxWidth(),
         )
 
@@ -469,7 +471,7 @@ private fun QishuiApiLoginContent(
             Button(
                 onClick = onRequestQr,
                 enabled = !state.isLoadingQr,
-                shape = RoundedCornerShape(12.dp),
+                shape = RectangleShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = BlushPink,
                     contentColor = Color(0xFF3E101D),
@@ -481,7 +483,7 @@ private fun QishuiApiLoginContent(
             OutlinedButton(
                 onClick = onCheckQr,
                 enabled = state.qrSession != null && !state.isPolling,
-                shape = RoundedCornerShape(12.dp),
+                shape = RectangleShape,
                 modifier = Modifier.weight(1f),
             ) {
                 Text(if (state.isPolling) "验证中..." else "确认已扫码")
@@ -490,7 +492,7 @@ private fun QishuiApiLoginContent(
 
         if (!state.statusMessage.isNullOrBlank()) {
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = RectangleShape,
                 color = MaterialTheme.colorScheme.surfaceContainer,
             ) {
                 Text(
@@ -503,31 +505,32 @@ private fun QishuiApiLoginContent(
         }
 
         state.qrSession?.let { qr ->
-            QishuiQrPreview(qr = qr)
+            LibresodaQrPreview(qr = qr)
         }
 
-        QishuiDesktopDeploymentGuideCard()
+        LibresodaDeploymentGuideCard()
     }
 }
 
 @Composable
-private fun QishuiDesktopDeploymentGuideCard() {
+private fun LibresodaDeploymentGuideCard() {
     val clipboard = LocalClipboardManager.current
     var expanded by remember { mutableStateOf(true) }
     var copiedTip by remember { mutableStateOf(false) }
 
     val deployCommands = remember {
         """
-        git clone https://github.com/Qishui-API/qishui-api.git
-        cd qishui-api
-        npm install
-        node app.js
+        # 1. 启动签名服务 libmssdk (默认 8081)
+        git clone https://github.com/sodahub-org/libmssdk.git
+        # 2. 启动 libresoda HTTP 服务
+        git clone https://github.com/sodahub-org/libresoda.git
+        cd libresoda && cargo run --release
         # USB调试直连手机: adb reverse tcp:3000 tcp:3000
         """.trimIndent()
     }
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = RectangleShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
@@ -555,46 +558,36 @@ private fun QishuiDesktopDeploymentGuideCard() {
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
-                        text = "电脑桌面端 qishui-api (Node.js) 部署教程",
+                        text = "libresoda + libmssdk 本地部署",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
                 Icon(
                     imageVector = if (expanded) AppIcons.ExpandLess else AppIcons.ExpandMore,
-                    contentDescription = if (expanded) "收起教程" else "展开教程",
+                    contentDescription = if (expanded) "收起" else "展开",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
 
             AnimatedVisibility(visible = expanded) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "1. 在 Windows / macOS / Linux 电脑安装 Node.js (v18+) 并拉取启动 qishui-api（默认监听 3000 端口）：",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RectangleShape,
                         color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     ) {
-                        Column(
+                        Text(
+                            text = deployCommands,
+                            style = MonoTimeStyle,
+                            color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = deployCommands,
-                                style = MonoTimeStyle,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
+                        )
                     }
                     Text(
-                        text = "2. 连接方式二选一：\n" +
-                            "• USB 直连调试：电脑执行 adb reverse tcp:3000 tcp:3000 后，上方填写 http://127.0.0.1:3000\n" +
-                            "• 同 Wi-Fi 局域网：确认电脑防火墙放行 TCP 3000 端口，上方填写 http://电脑局域网IP:3000（如 http://192.168.1.10:3000）",
+                        text = "• USB 调试：执行 adb reverse tcp:3000 tcp:3000 后填写 http://127.0.0.1:3000\n" +
+                            "• 同 Wi-Fi 局域网：填写 http://电脑局域网IP:3000（如 http://192.168.1.10:3000）",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -603,7 +596,7 @@ private fun QishuiDesktopDeploymentGuideCard() {
                             clipboard.setText(AnnotatedString(deployCommands))
                             copiedTip = true
                         },
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RectangleShape,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Icon(
@@ -614,7 +607,7 @@ private fun QishuiDesktopDeploymentGuideCard() {
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = if (copiedTip) "已复制部署命令到剪贴板" else "复制桌面端部署命令",
+                            text = if (copiedTip) "已复制部署命令" else "复制部署命令",
                             color = if (copiedTip) SignalTeal else BlushPink,
                         )
                     }
@@ -625,7 +618,7 @@ private fun QishuiDesktopDeploymentGuideCard() {
 }
 
 @Composable
-private fun QishuiQrPreview(qr: StreamingPlatformRepository.QishuiQrSession) {
+private fun LibresodaQrPreview(qr: StreamingPlatformRepository.LibresodaQrSession) {
     val decodedBitmap = remember(qr.qrImageBase64OrUrl) {
         val raw = qr.qrImageBase64OrUrl
         if (raw.startsWith("data:image", ignoreCase = true) && raw.contains(",")) {
@@ -641,7 +634,7 @@ private fun QishuiQrPreview(qr: StreamingPlatformRepository.QishuiQrSession) {
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RectangleShape,
         color = Color.White,
     ) {
         Column(
@@ -662,7 +655,7 @@ private fun QishuiQrPreview(qr: StreamingPlatformRepository.QishuiQrSession) {
                     contentDescription = "汽水音乐登录二维码",
                     modifier = Modifier
                         .size(210.dp)
-                        .clip(RoundedCornerShape(12.dp)),
+                        .clip(RectangleShape),
                     contentScale = ContentScale.Fit,
                 )
             }
@@ -705,6 +698,7 @@ private fun DesktopAwareWebViewSection(
             FilterChip(
                 selected = useDesktopMode,
                 onClick = { onToggleDesktopMode(true) },
+                shape = RectangleShape,
                 leadingIcon = {
                     Icon(AppIcons.Computer, contentDescription = null, modifier = Modifier.size(16.dp))
                 },
@@ -717,6 +711,7 @@ private fun DesktopAwareWebViewSection(
             FilterChip(
                 selected = !useDesktopMode,
                 onClick = { onToggleDesktopMode(false) },
+                shape = RectangleShape,
                 leadingIcon = {
                     Icon(AppIcons.Smartphone, contentDescription = null, modifier = Modifier.size(16.dp))
                 },

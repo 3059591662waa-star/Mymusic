@@ -4,8 +4,16 @@ import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -32,7 +40,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -112,7 +119,6 @@ fun NowPlayingScreen(
     onCycleRepeat: () -> Unit,
     onToggleFavorite: (DsfTrackEntity) -> Unit,
     onInspectTrack: (DsfTrackEntity) -> Unit,
-    onOpenEqualizer: () -> Unit,
     onOpenQualitySelector: () -> Unit,
     onOpenQueue: () -> Unit,
     onDownloadTrack: (DsfTrackEntity) -> Unit,
@@ -274,88 +280,100 @@ fun NowPlayingScreen(
                     }
                 }
 
-                Row(
+                AnimatedContent(
+                    targetState = showLyricsPane,
                     modifier = Modifier.align(Alignment.CenterEnd),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (showLyricsPane) {
-                        IconButton(
-                            onClick = onOpenLyricsSearch,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("lyrics_edit_query_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Edit,
-                                contentDescription = "手动修改搜词",
-                                tint = Color.White.copy(alpha = 0.9f),
-                                modifier = Modifier.size(21.dp),
-                            )
-                        }
-                        IconButton(
-                            onClick = onRefreshLyrics,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("lyrics_refresh_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Refresh,
-                                contentDescription = "重新联网匹配歌词",
-                                tint = Color.White.copy(alpha = 0.9f),
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                        IconButton(
-                            onClick = onOpenShareScreen,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("now_playing_share_lyrics"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Share,
-                                contentDescription = "分享歌曲",
-                                tint = Color.White.copy(alpha = 0.9f),
-                                modifier = Modifier.size(21.dp),
-                            )
-                        }
-                    } else {
-                        IconButton(
-                            onClick = onOpenShareScreen,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("now_playing_share"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Share,
-                                contentDescription = "分享歌曲",
-                                tint = Color.White.copy(alpha = 0.9f),
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                        IconButton(
-                            onClick = { onInspectTrack(track) },
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("now_playing_info"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Info,
-                                contentDescription = stringResource(R.string.action_track_info),
-                                tint = Color.White.copy(alpha = 0.9f),
-                                modifier = Modifier.size(23.dp),
-                            )
+                    transitionSpec = {
+                        fadeIn(tween(200)).togetherWith(fadeOut(tween(160)))
+                    },
+                    label = "now_playing_top_actions",
+                ) { isLyrics ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (isLyrics) {
+                            IconButton(
+                                onClick = onOpenLyricsSearch,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("lyrics_edit_query_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Edit,
+                                    contentDescription = "手动修改搜词",
+                                    tint = Color.White.copy(alpha = 0.9f),
+                                    modifier = Modifier.size(21.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = onRefreshLyrics,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("lyrics_refresh_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Refresh,
+                                    contentDescription = "重新联网匹配歌词",
+                                    tint = Color.White.copy(alpha = 0.9f),
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = onOpenShareScreen,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("now_playing_share_lyrics"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Share,
+                                    contentDescription = "分享歌曲",
+                                    tint = Color.White.copy(alpha = 0.9f),
+                                    modifier = Modifier.size(21.dp),
+                                )
+                            }
+                        } else {
+                            IconButton(
+                                onClick = onOpenShareScreen,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("now_playing_share"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Share,
+                                    contentDescription = "分享歌曲",
+                                    tint = Color.White.copy(alpha = 0.9f),
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = { onInspectTrack(track) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("now_playing_info"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Info,
+                                    contentDescription = stringResource(R.string.action_track_info),
+                                    tint = Color.White.copy(alpha = 0.9f),
+                                    modifier = Modifier.size(23.dp),
+                                )
+                            }
                         }
                     }
                 }
             }
 
             // 中央可切换区
-            Box(
+            AnimatedContent(
+                targetState = showLyricsPane,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-            ) {
-                if (!showLyricsPane) {
+                transitionSpec = {
+                    (fadeIn(tween(260)) + scaleIn(initialScale = 0.97f, animationSpec = tween(260)))
+                        .togetherWith(fadeOut(tween(200)) + scaleOut(targetScale = 0.97f, animationSpec = tween(200)))
+                },
+                label = "cover_lyrics_switch",
+            ) { isLyrics ->
+                if (!isLyrics) {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -527,7 +545,7 @@ fun NowPlayingScreen(
                 ) {
                     Surface(
                         onClick = onOpenQualitySelector,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RectangleShape,
                         color = Color.White.copy(alpha = 0.08f),
                         border = BorderStroke(0.5.dp, BlushPink.copy(alpha = 0.4f)),
                         modifier = Modifier.testTag("now_playing_quality_badge"),
@@ -618,8 +636,18 @@ fun NowPlayingScreen(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // 底部功能图标栏（喜欢、下载、播放顺序、播放列表、均衡器）
+                // 底部功能图标栏（喜欢、循环、下载、播放列表）
                 val isLocalTrack = track.uriString.startsWith("file://") || track.uriString.startsWith("content://")
+                val favTint by animateColorAsState(
+                    targetValue = if (track.isFavorite) BlushPink else Color.White.copy(alpha = 0.72f),
+                    animationSpec = tween(200),
+                    label = "np_fav_tint",
+                )
+                val repeatTint by animateColorAsState(
+                    targetValue = if (playerState.repeatMode != RepeatMode.OFF) BlushPink else Color.White.copy(alpha = 0.72f),
+                    animationSpec = tween(200),
+                    label = "np_repeat_tint",
+                )
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -636,7 +664,26 @@ fun NowPlayingScreen(
                         Icon(
                             imageVector = if (track.isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
                             contentDescription = stringResource(R.string.action_favorite),
-                            tint = if (track.isFavorite) BlushPink else Color.White.copy(alpha = 0.72f),
+                            tint = favTint,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onCycleRepeat,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("now_playing_repeat"),
+                    ) {
+                        val icon = if (playerState.repeatMode == RepeatMode.ONE) {
+                            AppIcons.RepeatOne
+                        } else {
+                            AppIcons.Repeat
+                        }
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = stringResource(R.string.action_repeat),
+                            tint = repeatTint,
                             modifier = Modifier.size(22.dp),
                         )
                     }
@@ -670,29 +717,6 @@ fun NowPlayingScreen(
                     }
 
                     IconButton(
-                        onClick = onCycleRepeat,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("now_playing_repeat"),
-                    ) {
-                        val icon = if (playerState.repeatMode == RepeatMode.ONE) {
-                            AppIcons.RepeatOne
-                        } else {
-                            AppIcons.Repeat
-                        }
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = stringResource(R.string.action_repeat),
-                            tint = if (playerState.repeatMode != RepeatMode.OFF) {
-                                BlushPink
-                            } else {
-                                Color.White.copy(alpha = 0.72f)
-                            },
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-
-                    IconButton(
                         onClick = onOpenQueue,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
@@ -702,20 +726,6 @@ fun NowPlayingScreen(
                             imageVector = AppIcons.QueueMusic,
                             contentDescription = "播放列表",
                             tint = Color.White.copy(alpha = 0.72f),
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onOpenEqualizer,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("now_playing_equalizer_shortcut"),
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.Equalizer,
-                            contentDescription = "均衡器与音效",
-                            tint = Color.White.copy(alpha = 0.75f),
                             modifier = Modifier.size(22.dp),
                         )
                     }
@@ -833,13 +843,18 @@ private fun CenteredImmersiveLyricsView(
                         ) {
                             itemsIndexed(lyricsState.syncedLines) { index, line ->
                                 val distance = if (activeIndex >= 0) abs(index - activeIndex) else index
-                                val lineAlpha = when {
+                                val targetAlpha = when {
                                     index == activeIndex -> 1.0f
                                     distance == 1 -> 0.62f
                                     distance == 2 -> 0.42f
                                     distance == 3 -> 0.26f
                                     else -> 0.16f
                                 }
+                                val animatedAlpha by animateFloatAsState(
+                                    targetValue = targetAlpha,
+                                    animationSpec = tween(220),
+                                    label = "lyric_line_alpha",
+                                )
                                 val isActive = index == activeIndex
                                 Text(
                                     text = line.text,
@@ -848,15 +863,11 @@ private fun CenteredImmersiveLyricsView(
                                         lineHeight = if (isActive) 30.sp else 26.sp,
                                         fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
                                     ),
-                                    color = if (isActive) {
-                                        Color.White
-                                    } else {
-                                        Color.White.copy(alpha = lineAlpha)
-                                    },
+                                    color = Color.White.copy(alpha = animatedAlpha),
                                     textAlign = TextAlign.Center,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(RectangleShape)
                                         .clickable { onSeekTo(line.timeMs) }
                                         .padding(vertical = 4.dp, horizontal = 8.dp),
                                 )

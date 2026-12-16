@@ -13,6 +13,7 @@ import com.example.data.DspPreferencesRepository
 import com.example.data.FavoritePlaylistCard
 import com.example.data.HomeFeedUiState
 import com.example.data.HomePlaylistCard
+import com.example.data.LightBackgroundPreset
 import com.example.data.LyricsRepository
 import com.example.data.LyricsUiState
 import com.example.data.MusicPlatform
@@ -28,12 +29,12 @@ import com.example.data.UserPlaylistStore
 import com.example.dsf.AudioBufferMode
 import com.example.dsf.AudioFormatSupport
 import com.example.dsf.DspSettings
-import com.example.dsf.EqualizerSettings
+import com.example.dsf.EocoEqPreset
+import com.example.dsf.EocoEqSettings
 import com.example.dsf.FirWindowType
 import com.example.dsf.LpfCutoffSetting
 import com.example.dsf.OutputBitFormat
 import com.example.dsf.PlaybackQualityPreference
-import com.example.dsf.SoundEffectPreset
 import com.example.dsf.StereoOutputMode
 import com.example.dsf.TargetSampleRateSetting
 import com.example.player.DsfPlayerEngine
@@ -77,7 +78,6 @@ data class LibraryUiState(
     val allTracks: List<DsfTrackEntity> = emptyList(),
     val filteredTracks: List<DsfTrackEntity> = emptyList(),
     val albumGroups: List<AlbumGroup> = emptyList(),
-    val searchQuery: String = "",
     val activeFilter: LibraryFilter = LibraryFilter.ALL,
     val viewMode: LibraryViewMode = LibraryViewMode.TRACKS,
     val isImporting: Boolean = false,
@@ -105,21 +105,19 @@ data class OnlinePlaylistViewState(
     val isLoading: Boolean = false,
 )
 
-data class QishuiLoginUiState(
+data class LibresodaLoginUiState(
     val serverUrl: String = "http://127.0.0.1:3000",
-    val qrSession: StreamingPlatformRepository.QishuiQrSession? = null,
+    val qrSession: StreamingPlatformRepository.LibresodaQrSession? = null,
     val isLoadingQr: Boolean = false,
     val isPolling: Boolean = false,
     val statusMessage: String? = null,
 )
 
 private data class LibraryControlsState(
-    val searchQuery: String = "",
     val activeFilter: LibraryFilter = LibraryFilter.ALL,
     val viewMode: LibraryViewMode = LibraryViewMode.TRACKS,
     val isImporting: Boolean = false,
     val statusMessage: String? = null,
-    val useDarkTheme: Boolean = true,
 )
 
 class PureDsfViewModel(
@@ -170,9 +168,6 @@ class PureDsfViewModel(
     private val _pendingDownloadTrack = MutableStateFlow<DsfTrackEntity?>(null)
     val pendingDownloadTrack: StateFlow<DsfTrackEntity?> = _pendingDownloadTrack.asStateFlow()
 
-    private val _minePlaylistSearchQuery = MutableStateFlow("")
-    val minePlaylistSearchQuery: StateFlow<String> = _minePlaylistSearchQuery.asStateFlow()
-
     private val _syncedPlaylistTracksCache = MutableStateFlow<Map<String, List<DsfTrackEntity>>>(emptyMap())
     private val _loadingPlaylistId = MutableStateFlow<String?>(null)
     val loadingPlaylistId: StateFlow<String?> = _loadingPlaylistId.asStateFlow()
@@ -181,14 +176,11 @@ class PureDsfViewModel(
     private val _activeLoginPlatform = MutableStateFlow(MusicPlatform.NETEASE)
     val activeLoginPlatform: StateFlow<MusicPlatform> = _activeLoginPlatform.asStateFlow()
 
-    private val _qishuiLoginState = MutableStateFlow(QishuiLoginUiState())
-    val qishuiLoginState: StateFlow<QishuiLoginUiState> = _qishuiLoginState.asStateFlow()
+    private val _libresodaLoginState = MutableStateFlow(LibresodaLoginUiState())
+    val libresodaLoginState: StateFlow<LibresodaLoginUiState> = _libresodaLoginState.asStateFlow()
 
     private val _activePlaylistId = MutableStateFlow<String?>(null)
     val activePlaylistId: StateFlow<String?> = _activePlaylistId.asStateFlow()
-
-    private val _trackPendingAddToPlaylist = MutableStateFlow<DsfTrackEntity?>(null)
-    val trackPendingAddToPlaylist: StateFlow<DsfTrackEntity?> = _trackPendingAddToPlaylist.asStateFlow()
 
     private val _inspectedTrack = MutableStateFlow<DsfTrackEntity?>(null)
     val inspectedTrack: StateFlow<DsfTrackEntity?> = _inspectedTrack.asStateFlow()
@@ -345,10 +337,10 @@ class PureDsfViewModel(
     val libraryState: StateFlow<LibraryUiState> = combine(
         libraryRepository.allTracks,
         controls,
-    ) { tracks, ctrl ->
-        val query = ctrl.searchQuery.trim().lowercase()
+        dspPreferences.useDarkTheme,
+    ) { tracks, ctrl, useDark ->
         val filtered = tracks.filter { track ->
-            val matchesFilter = when (ctrl.activeFilter) {
+            when (ctrl.activeFilter) {
                 LibraryFilter.ALL -> true
                 LibraryFilter.LOSSLESS ->
                     !track.isDsd && track.containerFormat in AudioFormatSupport.LOSSLESS_CONTAINERS
@@ -357,17 +349,6 @@ class PureDsfViewModel(
                     !track.isDsd && track.containerFormat !in AudioFormatSupport.LOSSLESS_CONTAINERS
                 LibraryFilter.FAVORITES -> track.isFavorite
             }
-            val matchesQuery = if (query.isEmpty()) {
-                true
-            } else {
-                track.title.lowercase().contains(query) ||
-                    track.artist.lowercase().contains(query) ||
-                    track.album.lowercase().contains(query) ||
-                    track.dsdRateLabel.lowercase().contains(query) ||
-                    track.containerFormat.lowercase().contains(query) ||
-                    track.fileName.lowercase().contains(query)
-            }
-            matchesFilter && matchesQuery
         }
 
         val albums = filtered.groupBy { it.album }.map { (album, albumTracks) ->
@@ -384,12 +365,11 @@ class PureDsfViewModel(
             allTracks = tracks,
             filteredTracks = filtered,
             albumGroups = albums,
-            searchQuery = ctrl.searchQuery,
             activeFilter = ctrl.activeFilter,
             viewMode = ctrl.viewMode,
             isImporting = ctrl.isImporting,
             statusMessage = ctrl.statusMessage,
-            useDarkTheme = ctrl.useDarkTheme,
+            useDarkTheme = useDark,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -411,10 +391,16 @@ class PureDsfViewModel(
         initialValue = PlaybackQualityPreference.AUTO,
     )
 
-    val equalizerSettings: StateFlow<EqualizerSettings> = dspPreferences.equalizerSettings.stateIn(
+    val eocoEqSettings: StateFlow<EocoEqSettings> = dspPreferences.eocoEqSettings.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
-        initialValue = EqualizerSettings(),
+        initialValue = EocoEqSettings(),
+    )
+
+    val enabledPlatforms: StateFlow<Set<MusicPlatform>> = dspPreferences.enabledPlatforms.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = MusicPlatform.entries.toSet(),
     )
 
     val desktopLyricsEnabled: StateFlow<Boolean> = dspPreferences.desktopLyricsEnabled.stateIn(
@@ -429,9 +415,29 @@ class PureDsfViewModel(
         initialValue = false,
     )
 
+    val lightBackgroundPreset: StateFlow<LightBackgroundPreset> = dspPreferences.lightBackgroundPreset.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = LightBackgroundPreset.PURE_WHITE,
+    )
+
+    val lightBackgroundImagePath: StateFlow<String?> = dspPreferences.lightBackgroundImagePath.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = null,
+    )
+
     init {
-        refreshHomeFeed(null, advanceSeed = false)
-        refreshSearchDiscoverBoards()
+        viewModelScope.launch {
+            val initialEnabled = dspPreferences.enabledPlatforms.first()
+            if (_onlineSearchState.value.selectedPlatform !in initialEnabled) {
+                _onlineSearchState.update {
+                    it.copy(selectedPlatform = initialEnabled.firstOrNull() ?: MusicPlatform.NETEASE)
+                }
+            }
+            refreshHomeFeed(null, advanceSeed = false, enabledOverride = initialEnabled)
+            refreshSearchDiscoverBoards(enabledOverride = initialEnabled)
+        }
         refreshCacheSize()
         validateAllPlatformSessions(showPromptOnExpire = true, showValidFeedback = false)
         viewModelScope.launch {
@@ -496,10 +502,6 @@ class PureDsfViewModel(
         }
     }
 
-    fun updateSearchQuery(query: String) {
-        controls.update { it.copy(searchQuery = query) }
-    }
-
     fun selectFilter(filter: LibraryFilter) {
         controls.update { it.copy(activeFilter = filter) }
     }
@@ -509,7 +511,31 @@ class PureDsfViewModel(
     }
 
     fun setDarkTheme(enabled: Boolean) {
-        controls.update { it.copy(useDarkTheme = enabled) }
+        viewModelScope.launch { dspPreferences.setUseDarkTheme(enabled) }
+    }
+
+    fun setLightBackgroundPreset(preset: LightBackgroundPreset) {
+        viewModelScope.launch {
+            dspPreferences.setLightBackgroundPreset(preset)
+        }
+    }
+
+    fun setLightBackgroundImage(uri: Uri?) {
+        viewModelScope.launch {
+            if (uri == null) {
+                dspPreferences.clearLightBackgroundImage()
+                controls.update { it.copy(statusMessage = "已恢复纯色背景。") }
+            } else {
+                dspPreferences.saveLightBackgroundImageFromUri(uri)
+                    .onSuccess {
+                        dspPreferences.setUseDarkTheme(false)
+                        controls.update { it.copy(statusMessage = "已设置白色模式全局背景图片。") }
+                    }
+                    .onFailure { err ->
+                        controls.update { it.copy(statusMessage = "设置背景失败：${err.message ?: "无法读取图片"}") }
+                    }
+            }
+        }
     }
 
     fun clearStatusMessage() {
@@ -657,7 +683,7 @@ class PureDsfViewModel(
                 refreshCacheSize()
                 val qTag = resolved.qualityLabel.ifBlank { qualityPreference.label }
                 controls.update {
-                    it.copy(statusMessage = "「${track.title}」($qTag) 下载完成，已加入「本地音乐」。")
+                    it.copy(statusMessage = "「${track.title}」($qTag) 已保存至系统 Download 文件夹并加入「本地音乐」。")
                 }
             }.onFailure { err ->
                 controls.update {
@@ -681,7 +707,6 @@ class PureDsfViewModel(
     fun playQueueIndex(index: Int) = playerEngine.playIndex(index)
     fun removeQueueIndex(index: Int) = playerEngine.removeFromQueue(index)
     fun clearQueue() = playerEngine.clearQueue()
-    fun toggleShuffle() = playerEngine.toggleShuffle()
     fun cycleRepeatMode() = playerEngine.cycleRepeatMode()
     fun refreshOutputDevices() = playerEngine.refreshOutputDeviceInfo()
 
@@ -735,6 +760,10 @@ class PureDsfViewModel(
 
     fun setBackgroundThreadBoost(enabled: Boolean) {
         viewModelScope.launch { dspPreferences.setBackgroundThreadBoost(enabled) }
+    }
+
+    fun setAudioFocusEnabled(enabled: Boolean) {
+        viewModelScope.launch { dspPreferences.setAudioFocusEnabled(enabled) }
     }
 
     fun setPlaybackQuality(quality: PlaybackQualityPreference) {
@@ -792,46 +821,88 @@ class PureDsfViewModel(
         }
     }
 
-    fun setEqualizerEnabled(enabled: Boolean) {
+    fun setEocoEqEnabled(enabled: Boolean) {
         viewModelScope.launch {
-            dspPreferences.setEqualizerSettings(equalizerSettings.value.copy(enabled = enabled))
+            dspPreferences.setEocoEqSettings(eocoEqSettings.value.copy(enabled = enabled))
         }
     }
 
-    fun selectEqualizerPreset(preset: SoundEffectPreset) {
+    fun selectEocoEqPreset(preset: EocoEqPreset) {
         viewModelScope.launch {
-            dspPreferences.setEqualizerSettings(
-                equalizerSettings.value.copy(
-                    enabled = preset != SoundEffectPreset.ORIGINAL || equalizerSettings.value.enabled,
+            dspPreferences.setEocoEqSettings(
+                eocoEqSettings.value.copy(
+                    enabled = preset != EocoEqPreset.BYPASS || eocoEqSettings.value.enabled,
                     preset = preset,
                     bandGainsDb = preset.bandGainsDb,
+                    preampDb = preset.preampDb,
+                    bassBoost = preset.bassBoost,
+                    clarityBoost = preset.clarityBoost,
                     spatialWidening = preset.spatialWidening,
                 ),
             )
         }
     }
 
-    fun setEqualizerBandGain(bandIndex: Int, gainDb: Float) {
+    fun setEocoEqBandGain(bandIndex: Int, gainDb: Float) {
         viewModelScope.launch {
-            val current = equalizerSettings.value
+            val current = eocoEqSettings.value
             val updatedBands = current.bandGainsDb.toMutableList()
             if (bandIndex in updatedBands.indices) {
                 updatedBands[bandIndex] = gainDb.coerceIn(-12f, 12f)
             }
-            dspPreferences.setEqualizerSettings(
+            dspPreferences.setEocoEqSettings(
                 current.copy(
                     enabled = true,
-                    preset = SoundEffectPreset.CUSTOM,
+                    preset = EocoEqPreset.CUSTOM,
                     bandGainsDb = updatedBands,
                 ),
             )
         }
     }
 
-    fun setEqualizerSpatialWidening(widening: Float) {
+    fun setEocoEqPreamp(preampDb: Float) {
         viewModelScope.launch {
-            val current = equalizerSettings.value
-            dspPreferences.setEqualizerSettings(
+            val current = eocoEqSettings.value
+            dspPreferences.setEocoEqSettings(
+                current.copy(
+                    enabled = true,
+                    preset = EocoEqPreset.CUSTOM,
+                    preampDb = preampDb.coerceIn(-12f, 12f),
+                ),
+            )
+        }
+    }
+
+    fun setEocoEqBassBoost(bass: Float) {
+        viewModelScope.launch {
+            val current = eocoEqSettings.value
+            dspPreferences.setEocoEqSettings(
+                current.copy(
+                    enabled = true,
+                    preset = EocoEqPreset.CUSTOM,
+                    bassBoost = bass.coerceIn(0f, 1f),
+                ),
+            )
+        }
+    }
+
+    fun setEocoEqClarityBoost(clarity: Float) {
+        viewModelScope.launch {
+            val current = eocoEqSettings.value
+            dspPreferences.setEocoEqSettings(
+                current.copy(
+                    enabled = true,
+                    preset = EocoEqPreset.CUSTOM,
+                    clarityBoost = clarity.coerceIn(0f, 1f),
+                ),
+            )
+        }
+    }
+
+    fun setEocoEqSpatialWidening(widening: Float) {
+        viewModelScope.launch {
+            val current = eocoEqSettings.value
+            dspPreferences.setEocoEqSettings(
                 current.copy(
                     enabled = true,
                     spatialWidening = widening.coerceIn(0f, 0.7f),
@@ -840,10 +911,10 @@ class PureDsfViewModel(
         }
     }
 
-    fun resetEqualizer() {
+    fun resetEocoEq() {
         viewModelScope.launch {
-            dspPreferences.setEqualizerSettings(EqualizerSettings())
-            controls.update { it.copy(statusMessage = "已恢复默认原声直通均衡器。") }
+            dspPreferences.setEocoEqSettings(EocoEqSettings())
+            controls.update { it.copy(statusMessage = "已恢复默认 EocoEQ 原声直通曲线。") }
         }
     }
 
@@ -862,15 +933,52 @@ class PureDsfViewModel(
             dspPreferences.setUsbExclusiveMode(false)
             dspPreferences.setAntiStutterBuffer(true)
             dspPreferences.setBackgroundThreadBoost(true)
+            dspPreferences.setAudioFocusEnabled(true)
             controls.update { it.copy(statusMessage = "已恢复默认参考级音频参数。") }
         }
     }
 
     // ==================== 多平台流媒体、账号登录与首页/搜索 ====================
 
+    fun setPlatformEnabled(platform: MusicPlatform, enabled: Boolean) {
+        viewModelScope.launch {
+            val current = dspPreferences.enabledPlatforms.first()
+            val updated = if (enabled) {
+                current + platform
+            } else {
+                if (current.size <= 1 && platform in current) {
+                    controls.update { it.copy(statusMessage = "至少需保留 1 个启用音源。") }
+                    return@launch
+                }
+                current - platform
+            }
+            if (updated == current) return@launch
+            dspPreferences.setEnabledPlatforms(updated)
+
+            val selectedSearch = _onlineSearchState.value.selectedPlatform
+            if (selectedSearch !in updated) {
+                val fallback = MusicPlatform.entries.firstOrNull { it in updated } ?: MusicPlatform.NETEASE
+                _onlineSearchState.update {
+                    it.copy(
+                        selectedPlatform = fallback,
+                        onlineResults = if (it.hasSearched) emptyList() else it.onlineResults,
+                        hasSearched = false,
+                    )
+                }
+            }
+            refreshHomeFeed(
+                platform = _homeFeedState.value.activeFeedPlatform?.takeIf { it in updated },
+                advanceSeed = false,
+                enabledOverride = updated,
+            )
+            refreshSearchDiscoverBoards(enabledOverride = updated)
+        }
+    }
+
     fun refreshHomeFeed(
         platform: MusicPlatform? = _homeFeedState.value.activeFeedPlatform,
         advanceSeed: Boolean = true,
+        enabledOverride: Set<MusicPlatform>? = null,
     ) {
         if (advanceSeed) {
             homeRefreshSeed++
@@ -878,14 +986,20 @@ class PureDsfViewModel(
         val seed = homeRefreshSeed
         homeFetchJob?.cancel()
         homeFetchJob = viewModelScope.launch {
+            val enabled = enabledOverride ?: dspPreferences.enabledPlatforms.first()
+            val effectivePlatform = platform?.takeIf { it in enabled }
             _homeFeedState.update {
                 it.copy(
                     isLoading = true,
-                    activeFeedPlatform = platform,
+                    activeFeedPlatform = effectivePlatform,
                     errorMessage = null,
                 )
             }
-            val feed = streamingRepository.fetchHomeFeed(platform, refreshSeed = seed)
+            val feed = streamingRepository.fetchHomeFeed(
+                preferredPlatform = effectivePlatform,
+                refreshSeed = seed,
+                enabledPlatforms = enabled,
+            )
             _homeFeedState.value = feed
         }
     }
@@ -893,7 +1007,7 @@ class PureDsfViewModel(
     fun selectLoginPlatform(platform: MusicPlatform) {
         _activeLoginPlatform.value = platform
         if (platform == MusicPlatform.SODA) {
-            _qishuiLoginState.update { it.copy(qrSession = null, statusMessage = null) }
+            _libresodaLoginState.update { it.copy(qrSession = null, statusMessage = null) }
         }
     }
 
@@ -982,18 +1096,18 @@ class PureDsfViewModel(
         }
     }
 
-    fun requestQishuiQr(serverBaseUrl: String) {
+    fun requestLibresodaQr(serverBaseUrl: String) {
         viewModelScope.launch {
-            _qishuiLoginState.update {
+            _libresodaLoginState.update {
                 it.copy(
                     serverUrl = serverBaseUrl,
                     isLoadingQr = true,
-                    statusMessage = "正在向 qishui-api 请求登录二维码...",
+                    statusMessage = "正在向 libresoda 请求登录二维码...",
                 )
             }
-            streamingRepository.requestQishuiQrCode(serverBaseUrl)
+            streamingRepository.requestLibresodaQrCode(serverBaseUrl)
                 .onSuccess { qr ->
-                    _qishuiLoginState.update {
+                    _libresodaLoginState.update {
                         it.copy(
                             qrSession = qr,
                             isLoadingQr = false,
@@ -1002,7 +1116,7 @@ class PureDsfViewModel(
                     }
                 }
                 .onFailure { err ->
-                    _qishuiLoginState.update {
+                    _libresodaLoginState.update {
                         it.copy(
                             qrSession = null,
                             isLoadingQr = false,
@@ -1013,14 +1127,14 @@ class PureDsfViewModel(
         }
     }
 
-    fun checkQishuiQrAndLogin(onSuccessNavigateBack: () -> Unit) {
-        val qr = _qishuiLoginState.value.qrSession ?: return
+    fun checkLibresodaQrAndLogin(onSuccessNavigateBack: () -> Unit) {
+        val qr = _libresodaLoginState.value.qrSession ?: return
         viewModelScope.launch {
-            _qishuiLoginState.update { it.copy(isPolling = true, statusMessage = "正在确认扫码结果...") }
-            streamingRepository.checkQishuiQrStatus(qr)
+            _libresodaLoginState.update { it.copy(isPolling = true, statusMessage = "正在确认扫码结果...") }
+            streamingRepository.checkLibresodaQrStatus(qr)
                 .onSuccess { session ->
                     if (session != null) {
-                        _qishuiLoginState.update {
+                        _libresodaLoginState.update {
                             it.copy(
                                 isPolling = false,
                                 statusMessage = "已成功登录 ${session.displayName}",
@@ -1031,7 +1145,7 @@ class PureDsfViewModel(
                         }
                         onSuccessNavigateBack()
                     } else {
-                        _qishuiLoginState.update {
+                        _libresodaLoginState.update {
                             it.copy(
                                 isPolling = false,
                                 statusMessage = "尚未在手机端确认扫码，请在汽水/抖音确认后再点一次检查",
@@ -1040,7 +1154,7 @@ class PureDsfViewModel(
                     }
                 }
                 .onFailure { err ->
-                    _qishuiLoginState.update {
+                    _libresodaLoginState.update {
                         it.copy(
                             isPolling = false,
                             statusMessage = err.message ?: "扫码确认失败",
@@ -1152,14 +1266,6 @@ class PureDsfViewModel(
         }
     }
 
-    fun prepareTrackAddToPlaylist(track: DsfTrackEntity) {
-        _trackPendingAddToPlaylist.value = track
-    }
-
-    fun clearPendingAddToPlaylist() {
-        _trackPendingAddToPlaylist.value = null
-    }
-
     fun inspectTrack(track: DsfTrackEntity) {
         _inspectedTrack.value = track
     }
@@ -1218,9 +1324,14 @@ class PureDsfViewModel(
     }
 
     fun playHeartbeatMix() {
-        val platformFavs = allPlatformFavorites.value.map { it.toOnlineTrackItem().toPlayableTrackEntity() }
+        val enabledNames = enabledPlatforms.value.map { it.name }.toSet()
+        val platformFavs = allPlatformFavorites.value
+            .filter { it.platformName in enabledNames }
+            .map { it.toOnlineTrackItem().toPlayableTrackEntity() }
         val localFavs = libraryState.value.allTracks.filter { it.isFavorite }
-        val recPool = _homeFeedState.value.recommendedTracks.map { it.toPlayableTrackEntity() }
+        val recPool = _homeFeedState.value.recommendedTracks
+            .filter { it.platform in enabledPlatforms.value }
+            .map { it.toPlayableTrackEntity() }
         val combined = (platformFavs + localFavs + recPool.shuffled()).distinctBy { it.uriString }
         if (combined.isEmpty()) {
             refreshHomeFeed(null)
@@ -1231,7 +1342,9 @@ class PureDsfViewModel(
     }
 
     fun playRoamingMix() {
+        val enabled = enabledPlatforms.value
         val pool = (_homeFeedState.value.recommendedTracks + _homeFeedState.value.dailyTracks)
+            .filter { it.platform in enabled }
             .distinctBy { "${it.platform.name}:${it.id}" }
             .shuffled()
             .map { it.toPlayableTrackEntity() }
@@ -1244,8 +1357,25 @@ class PureDsfViewModel(
         playerEngine.playQueue(finalQueue, 0)
     }
 
-    fun updateMinePlaylistSearchQuery(query: String) {
-        _minePlaylistSearchQuery.value = query
+    fun playFirstAvailableOrQueue(): Boolean {
+        if (playerState.value.currentTrack != null) {
+            playerEngine.togglePlayPause()
+            return true
+        }
+        val enabled = enabledPlatforms.value
+        val feedPool = (_homeFeedState.value.recommendedTracks + _homeFeedState.value.dailyTracks)
+            .filter { it.platform in enabled }
+            .distinctBy { "${it.platform.name}:${it.id}" }
+            .map { it.toPlayableTrackEntity() }
+        val localPool = libraryState.value.allTracks
+        val combined = (localPool + feedPool).distinctBy { it.uriString }
+        if (combined.isEmpty()) {
+            refreshHomeFeed(null)
+            controls.update { it.copy(statusMessage = "正在加载推荐曲目，请稍候点击播放") }
+            return false
+        }
+        playerEngine.playQueue(combined, 0)
+        return true
     }
 
     fun updateSearchQueryOnline(query: String) {
@@ -1259,6 +1389,7 @@ class PureDsfViewModel(
     }
 
     fun selectSearchPlatform(platform: MusicPlatform) {
+        if (platform !in enabledPlatforms.value) return
         _onlineSearchState.update {
             it.copy(selectedPlatform = platform)
         }
@@ -1277,15 +1408,22 @@ class PureDsfViewModel(
 
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
+            val enabled = dspPreferences.enabledPlatforms.first()
+            val targetPlatform = if (currentState.selectedPlatform in enabled) {
+                currentState.selectedPlatform
+            } else {
+                enabled.firstOrNull() ?: MusicPlatform.NETEASE
+            }
             _onlineSearchState.update {
                 it.copy(
                     query = trimmed,
+                    selectedPlatform = targetPlatform,
                     recentQueries = updatedRecent,
                     isSearching = true,
                     hasSearched = true,
                 )
             }
-            val online = streamingRepository.search(trimmed, currentState.selectedPlatform)
+            val online = streamingRepository.search(trimmed, targetPlatform, enabled)
             _onlineSearchState.update {
                 it.copy(
                     onlineResults = online,
@@ -1300,11 +1438,12 @@ class PureDsfViewModel(
         _onlineSearchState.update { it.copy(recentQueries = emptyList()) }
     }
 
-    fun refreshSearchDiscoverBoards() {
+    fun refreshSearchDiscoverBoards(enabledOverride: Set<MusicPlatform>? = null) {
         discoverFetchJob?.cancel()
         discoverFetchJob = viewModelScope.launch {
+            val enabled = enabledOverride ?: dspPreferences.enabledPlatforms.first()
             _searchDiscoverState.update { it.copy(isLoading = true, errorMessage = null) }
-            _searchDiscoverState.value = streamingRepository.fetchSearchDiscoverBoards()
+            _searchDiscoverState.value = streamingRepository.fetchSearchDiscoverBoards(enabled)
         }
     }
 
@@ -1373,17 +1512,6 @@ class PureDsfViewModel(
                     if (cur?.id == playlist.id) cur.copy(tracks = loaded, isLoading = false) else cur
                 }
             }
-        }
-    }
-
-    private fun filterLocalTracks(query: String): List<DsfTrackEntity> {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) return emptyList()
-        return libraryState.value.allTracks.filter { track ->
-            track.title.lowercase().contains(q) ||
-                track.artist.lowercase().contains(q) ||
-                track.album.lowercase().contains(q) ||
-                track.containerFormat.lowercase().contains(q)
         }
     }
 

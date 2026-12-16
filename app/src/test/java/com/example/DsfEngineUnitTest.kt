@@ -386,10 +386,11 @@ class DsfEngineUnitTest {
         assertTrue(defaultDsp.antiStutterBufferEnabled)
         assertTrue(defaultDsp.backgroundThreadBoost)
         assertFalse(defaultDsp.usbExclusiveMode)
+        assertTrue(defaultDsp.audioFocusEnabled)
 
-        val defaultEq = com.example.dsf.EqualizerSettings()
+        val defaultEq = com.example.dsf.EocoEqSettings()
         assertFalse(defaultEq.enabled)
-        assertEquals(5, defaultEq.bandGainsDb.size)
+        assertEquals(10, defaultEq.bandGainsDb.size)
         assertTrue(com.example.dsf.PlaybackQualityPreference.entries.size >= 4)
 
         val chart = com.example.data.ChartGridItem(
@@ -502,17 +503,21 @@ class DsfEngineUnitTest {
         assertFalse(session.isSessionExpired)
         assertTrue(session.copy(isSessionExpired = true).isSessionExpired)
 
-        val eq = com.example.dsf.RealTimeEqualizerProcessor(48_000)
+        val eq = com.example.dsf.EocoEqProcessor(48_000)
         val pcm = FloatArray(128) { i -> 0.4f * sin(2.0 * PI * 1000.0 * (i / 2) / 48_000.0).toFloat() }
-        val eqSettings = com.example.dsf.EqualizerSettings(
+        val eqSettings = com.example.dsf.EocoEqSettings(
             enabled = true,
-            preset = com.example.dsf.SoundEffectPreset.VOCAL,
-            bandGainsDb = com.example.dsf.SoundEffectPreset.VOCAL.bandGainsDb,
+            preset = com.example.dsf.EocoEqPreset.VOCAL_CRYSTAL,
+            bandGainsDb = com.example.dsf.EocoEqPreset.VOCAL_CRYSTAL.bandGainsDb,
+            bassBoost = 0.25f,
+            clarityBoost = 0.3f,
             spatialWidening = 0.2f,
         )
         eq.process(pcm, pcm.size, 2, eqSettings)
         assertFalse(pcm.any { it.isNaN() || it.isInfinite() })
         assertTrue(pcm.any { kotlin.math.abs(it) > 0.01f })
+        val curveDb = com.example.dsf.EocoEqProcessor.evaluateCurveDb(eqSettings, 1000.0)
+        assertFalse(curveDb.isNaN() || curveDb.isInfinite())
 
         assertEquals("jymaster", com.example.dsf.PlaybackQualityPreference.MASTER.neteaseLevel)
         assertEquals("lossless", com.example.dsf.PlaybackQualityPreference.LOSSLESS.neteaseLevel)

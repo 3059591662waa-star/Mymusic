@@ -358,7 +358,7 @@ fun downloadQualityOptionsForPlatform(platform: MusicPlatform?): List<PlatformDo
                 preference = com.example.dsf.PlaybackQualityPreference.LOSSLESS,
                 title = "无损 FLAC",
                 badge = "FLAC",
-                subtitle = "通过 qishui-api / 匹配源获取无损音轨",
+                subtitle = "通过 libresoda / 匹配源获取无损音轨",
             ),
             PlatformDownloadQualityOption(
                 preference = com.example.dsf.PlaybackQualityPreference.HIGH,

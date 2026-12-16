@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,14 +18,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -181,7 +180,7 @@ fun HomeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp),
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RectangleShape,
                     color = MaterialTheme.colorScheme.surfaceContainer,
                 ) {
                     Row(
@@ -205,127 +204,61 @@ fun HomeScreen(
             }
         }
 
-        // 我的雷达歌单（刷新即可换一批歌单与歌曲，点击打开全屏二级页面）
+        // 我的雷达歌单（下拉刷新即可换一批歌单与歌曲，点击打开全屏二级页面）
         if (homeFeedState.radarPlaylists.isNotEmpty()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
+                    Text(
+                        text = "我的雷达歌单",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "我的雷达歌单",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        IconButton(
-                            onClick = onRefreshFeed,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("home_refresh_radar"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Refresh,
-                                contentDescription = "换一批推荐歌单",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
+                    )
 
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         items(homeFeedState.radarPlaylists, key = { it.id }) { card ->
-                            RadarPlaylistCardItem(
-                                card = card,
-                                onClick = { onOpenRadarPlaylist(card) },
-                                onQuickPlay = {
-                                    val first = card.tracks.firstOrNull()
-                                    if (first != null) {
-                                        onPlayTrack(first, card.tracks)
-                                    } else {
-                                        onOpenRadarPlaylist(card)
-                                    }
-                                },
-                            )
+                            Box(modifier = Modifier.animateItem()) {
+                                RadarPlaylistCardItem(
+                                    card = card,
+                                    onClick = { onOpenRadarPlaylist(card) },
+                                    onQuickPlay = {
+                                        val first = card.tracks.firstOrNull()
+                                        if (first != null) {
+                                            onPlayTrack(first, card.tracks)
+                                        } else {
+                                            onOpenRadarPlaylist(card)
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 根据你喜爱的歌曲推荐（3行一列横向分页列表 + 刷新换一批 + 播放 + 下载）
+        // 根据你喜爱的歌曲推荐（3行一列横向分页列表）
         if (homeFeedState.recommendedTracks.isNotEmpty()) {
             item {
                 val trackColumns = remember(homeFeedState.recommendedTracks) {
                     homeFeedState.recommendedTracks.chunked(3)
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
+                    Text(
+                        text = "根据你喜爱的歌曲推荐",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "根据你喜爱的歌曲推荐",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            IconButton(
-                                onClick = onRefreshFeed,
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("home_refresh_recommended"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Refresh,
-                                    contentDescription = "换一批推荐歌曲",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            Surface(
-                                onClick = {
-                                    val first = homeFeedState.recommendedTracks.firstOrNull()
-                                    if (first != null) onPlayTrack(first, homeFeedState.recommendedTracks)
-                                },
-                                shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier.testTag("home_play_recommended_all"),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.PlayArrow,
-                                        contentDescription = null,
-                                        tint = BlushPink,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Text(
-                                        text = "播放",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    )
 
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp),
@@ -333,10 +266,11 @@ fun HomeScreen(
                     ) {
                         items(trackColumns) { colTracks ->
                             Column(
-                                modifier = Modifier.width(316.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .animateItem()
+                                    .width(316.dp),
                             ) {
-                                colTracks.forEach { track ->
+                                colTracks.forEachIndexed { idx, track ->
                                     val key = "${track.platform.name}:${track.id}"
                                     RecommendedStackedTrackRow(
                                         track = track,
@@ -347,6 +281,12 @@ fun HomeScreen(
                                         onBookmark = { onToggleBookmark(track) },
                                         onDownload = { onDownloadTrack(track) },
                                     )
+                                    if (idx < colTracks.lastIndex) {
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -370,7 +310,7 @@ private fun HeroModeCard(
         modifier = Modifier
             .width(148.dp)
             .height(202.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RectangleShape)
             .clickable(onClick = onClick)
             .testTag(testTag),
     ) {
@@ -439,7 +379,7 @@ private fun RadarPlaylistCardItem(
         Box(
             modifier = Modifier
                 .size(146.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .clip(RectangleShape)
                 .background(MaterialTheme.colorScheme.surfaceContainerHigh),
         ) {
             if (!card.coverUrl.isNullOrBlank()) {
@@ -535,16 +475,15 @@ private fun RecommendedStackedTrackRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onPlay)
-            .padding(vertical = 2.dp),
+            .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         DsfArtwork(
             artworkPath = track.coverUrl,
             modifier = Modifier.size(54.dp),
-            cornerRadius = 10.dp,
+            cornerRadius = 0.dp,
         )
         Column(
             modifier = Modifier.weight(1f),
@@ -562,7 +501,7 @@ private fun RecommendedStackedTrackRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Surface(
-                    shape = RoundedCornerShape(4.dp),
+                    shape = RectangleShape,
                     color = track.platform.accentColor.copy(alpha = 0.2f),
                 ) {
                     Text(

@@ -19,8 +19,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Favorite
@@ -35,6 +35,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -55,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -93,8 +95,8 @@ fun LibraryScreen(
 ) {
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 100.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.Top,
     ) {
         item {
             LibraryHeroHeader(
@@ -103,6 +105,7 @@ fun LibraryScreen(
                 onImportFiles = onImportFiles,
                 onImportFolder = onImportFolder,
             )
+            Spacer(modifier = Modifier.height(12.dp))
         }
 
         if (libraryState.allTracks.isEmpty()) {
@@ -126,6 +129,7 @@ fun LibraryScreen(
                             FilterChip(
                                 selected = selected,
                                 onClick = { onSelectFilter(filter) },
+                                shape = RectangleShape,
                                 label = { Text(filter.label) },
                                 modifier = Modifier.testTag("filter_chip_${filter.name.lowercase()}"),
                                 colors = FilterChipDefaults.filterChipColors(
@@ -146,7 +150,7 @@ fun LibraryScreen(
                         SegmentedButton(
                             selected = libraryState.viewMode == LibraryViewMode.TRACKS,
                             onClick = { onSelectViewMode(LibraryViewMode.TRACKS) },
-                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            shape = RectangleShape,
                             colors = SegmentedButtonDefaults.colors(
                                 activeContainerColor = BlushPink.copy(alpha = 0.22f),
                                 activeContentColor = BlushPink,
@@ -159,7 +163,7 @@ fun LibraryScreen(
                         SegmentedButton(
                             selected = libraryState.viewMode == LibraryViewMode.ALBUMS,
                             onClick = { onSelectViewMode(LibraryViewMode.ALBUMS) },
-                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            shape = RectangleShape,
                             colors = SegmentedButtonDefaults.colors(
                                 activeContainerColor = BlushPink.copy(alpha = 0.22f),
                                 activeContentColor = BlushPink,
@@ -170,6 +174,7 @@ fun LibraryScreen(
                             Text("专辑 (${libraryState.albumGroups.size})")
                         }
                     }
+                    Spacer(modifier = Modifier.height(4.dp))
                 }
             }
 
@@ -177,7 +182,7 @@ fun LibraryScreen(
                 item {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RectangleShape,
                         color = MaterialTheme.colorScheme.surfaceContainer,
                     ) {
                         Column(
@@ -196,10 +201,10 @@ fun LibraryScreen(
                     }
                 }
             } else if (libraryState.viewMode == LibraryViewMode.TRACKS) {
-                items(
+                itemsIndexed(
                     items = libraryState.filteredTracks,
-                    key = { it.uriString },
-                ) { track ->
+                    key = { _, t -> t.uriString },
+                ) { index, track ->
                     val isCurrent = playerState.currentTrack?.uriString == track.uriString
                     TrackListItem(
                         track = track,
@@ -211,16 +216,24 @@ fun LibraryScreen(
                         onInspect = { onInspectTrack(track) },
                         onRemove = { onRemoveTrack(track) },
                     )
+                    if (index < libraryState.filteredTracks.lastIndex) {
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                        )
+                    }
                 }
             } else {
                 items(
                     items = libraryState.albumGroups,
                     key = { it.albumName },
                 ) { album ->
-                    AlbumGroupCard(
-                        album = album,
-                        onPlayAlbum = { onPlayAlbum(album) },
-                    )
+                    Box(modifier = Modifier.padding(bottom = 10.dp)) {
+                        AlbumGroupCard(
+                            album = album,
+                            onPlayAlbum = { onPlayAlbum(album) },
+                        )
+                    }
                 }
             }
         }
@@ -236,7 +249,7 @@ private fun LibraryHeroHeader(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
+        shape = RectangleShape,
         border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.35f)),
         color = MaterialTheme.colorScheme.surfaceContainer,
     ) {
@@ -246,7 +259,7 @@ private fun LibraryHeroHeader(
                 contentDescription = stringResource(R.string.cd_hero_banner),
                 modifier = Modifier
                     .matchParentSize()
-                    .clip(RoundedCornerShape(22.dp)),
+                    .clip(RectangleShape),
                 contentScale = ContentScale.Crop,
                 alpha = 0.85f,
             )
@@ -308,7 +321,7 @@ private fun LibraryHeroHeader(
                             containerColor = BlushPink,
                             contentColor = Color(0xFF3E101D),
                         ),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RectangleShape,
                     ) {
                         Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -322,7 +335,7 @@ private fun LibraryHeroHeader(
                             .testTag("import_folder_button"),
                         border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.65f)),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = BlushPink),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RectangleShape,
                     ) {
                         Icon(AppIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -341,7 +354,7 @@ private fun EmptyLibraryCard(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RectangleShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
@@ -355,7 +368,7 @@ private fun EmptyLibraryCard(
             Box(
                 modifier = Modifier
                     .size(64.dp)
-                    .clip(RoundedCornerShape(18.dp))
+                    .clip(RectangleShape)
                     .background(BlushPink.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center,
             ) {
@@ -380,7 +393,7 @@ private fun EmptyLibraryCard(
                     modifier = Modifier.weight(1f).minimumInteractiveComponentSize(),
                     border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.7f)),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = BlushPink),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RectangleShape,
                 ) {
                     Text(stringResource(R.string.action_import_files), maxLines = 1)
                 }
@@ -389,7 +402,7 @@ private fun EmptyLibraryCard(
                     modifier = Modifier.weight(1f).minimumInteractiveComponentSize(),
                     border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.7f)),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = BlushPink),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RectangleShape,
                 ) {
                     Text(stringResource(R.string.action_import_folder), maxLines = 1)
                 }
@@ -411,125 +424,111 @@ private fun TrackListItem(
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
-    Surface(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("track_card_${track.fileName}")
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(16.dp),
-        color = if (isCurrentTrack) {
-            BlushPink.copy(alpha = 0.13f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainer
-        },
-        border = BorderStroke(
-            width = if (isCurrentTrack) 1.2.dp else 1.dp,
-            color = if (isCurrentTrack) BlushPink.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outlineVariant,
-        ),
+            .background(if (isCurrentTrack) BlushPink.copy(alpha = 0.08f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            DsfArtwork(
-                artworkPath = track.artworkPath,
-                modifier = Modifier.size(54.dp),
-                cornerRadius = 12.dp,
-                highlightBorder = isCurrentTrack,
+        DsfArtwork(
+            artworkPath = track.artworkPath,
+            modifier = Modifier.size(54.dp),
+            cornerRadius = 0.dp,
+            highlightBorder = isCurrentTrack,
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = track.title,
+                style = MaterialTheme.typography.titleMedium,
+                color = if (isCurrentTrack) BlushPink else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "${track.artist} • ${track.album}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                DsdRateBadge(label = track.dsdRateLabel, isSignalActive = isPlaying)
                 Text(
-                    text = track.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = if (isCurrentTrack) BlushPink else MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "${track.artist} • ${track.album}",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = formatDurationMs(track.durationMs),
+                    style = MonoTimeStyle,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    DsdRateBadge(label = track.dsdRateLabel, isSignalActive = isPlaying)
-                    Text(
-                        text = formatDurationMs(track.durationMs),
-                        style = MonoTimeStyle,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = track.channelLabel,
-                        style = MonoTimeStyle,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                Text(
+                    text = track.channelLabel,
+                    style = MonoTimeStyle,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
+        }
 
+        IconButton(
+            onClick = onToggleFavorite,
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("favorite_button_${track.fileName}"),
+        ) {
+            Icon(
+                imageVector = if (track.isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                contentDescription = stringResource(R.string.action_favorite),
+                tint = if (track.isFavorite) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Box {
             IconButton(
-                onClick = onToggleFavorite,
+                onClick = { menuExpanded = true },
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
-                    .testTag("favorite_button_${track.fileName}"),
+                    .testTag("track_menu_${track.fileName}"),
             ) {
                 Icon(
-                    imageVector = if (track.isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                    contentDescription = stringResource(R.string.action_favorite),
-                    tint = if (track.isFavorite) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                    imageVector = Icons.Filled.MoreVert,
+                    contentDescription = "曲目操作",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-
-            Box {
-                IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("track_menu_${track.fileName}"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "曲目操作",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false },
-                ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.action_add_to_queue)) },
-                        leadingIcon = { Icon(AppIcons.PlaylistAdd, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onAddToQueue()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.action_track_info)) },
-                        leadingIcon = { Icon(Icons.Filled.Info, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onInspect()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.action_remove_track)) },
-                        leadingIcon = { Icon(AppIcons.DeleteOutline, contentDescription = null) },
-                        onClick = {
-                            menuExpanded = false
-                            onRemove()
-                        },
-                    )
-                }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+            ) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.action_add_to_queue)) },
+                    leadingIcon = { Icon(AppIcons.PlaylistAdd, contentDescription = null) },
+                    onClick = {
+                        menuExpanded = false
+                        onAddToQueue()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.action_track_info)) },
+                    leadingIcon = { Icon(Icons.Filled.Info, contentDescription = null) },
+                    onClick = {
+                        menuExpanded = false
+                        onInspect()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.action_remove_track)) },
+                    leadingIcon = { Icon(AppIcons.DeleteOutline, contentDescription = null) },
+                    onClick = {
+                        menuExpanded = false
+                        onRemove()
+                    },
+                )
             }
         }
     }
@@ -544,7 +543,7 @@ private fun AlbumGroupCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onPlayAlbum),
-        shape = RoundedCornerShape(18.dp),
+        shape = RectangleShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
@@ -557,7 +556,7 @@ private fun AlbumGroupCard(
             DsfArtwork(
                 artworkPath = album.artworkPath,
                 modifier = Modifier.size(64.dp),
-                cornerRadius = 14.dp,
+                cornerRadius = 0.dp,
             )
             Spacer(modifier = Modifier.width(14.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -591,7 +590,7 @@ private fun AlbumGroupCard(
                 onClick = onPlayAlbum,
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RectangleShape)
                     .background(BlushPink),
             ) {
                 Icon(

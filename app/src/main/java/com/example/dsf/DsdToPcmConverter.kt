@@ -60,6 +60,7 @@ data class DspSettings(
     val usbExclusiveMode: Boolean = false,
     val antiStutterBufferEnabled: Boolean = true,
     val backgroundThreadBoost: Boolean = true,
+    val audioFocusEnabled: Boolean = true,
 )
 
 /**

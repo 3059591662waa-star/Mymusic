@@ -24,11 +24,11 @@ import com.example.data.StreamingPlatformRepository
 import com.example.dsf.DsdToPcmConverter
 import com.example.dsf.DsfByteSource
 import com.example.dsf.DspSettings
-import com.example.dsf.EqualizerSettings
+import com.example.dsf.EocoEqProcessor
+import com.example.dsf.EocoEqSettings
 import com.example.dsf.OutputBitFormat
 import com.example.dsf.PcmPostProcessor
 import com.example.dsf.PlaybackQualityPreference
-import com.example.dsf.RealTimeEqualizerProcessor
 import com.example.dsf.TargetSampleRateSetting
 import java.io.File
 import java.io.FileOutputStream
@@ -113,7 +113,7 @@ class DsfPlayerEngine(
     private var activePlaybackQuality: PlaybackQualityPreference = PlaybackQualityPreference.AUTO
 
     @Volatile
-    private var activeEqualizerSettings: EqualizerSettings = EqualizerSettings()
+    private var activeEocoEqSettings: EocoEqSettings = EocoEqSettings()
 
     @Volatile
     private var activeTrackTaskId = 0L
@@ -123,6 +123,12 @@ class DsfPlayerEngine(
 
     @Volatile
     private var activeMediaPlayer: MediaPlayer? = null
+
+    @Volatile
+    private var pausedByTransientFocusLoss: Boolean = false
+
+    @Volatile
+    private var isAudioFocusDucked: Boolean = false
 
     init {
         refreshOutputDeviceInfo()
@@ -143,6 +149,13 @@ class DsfPlayerEngine(
                         prev.softLimiterEnabled != settings.softLimiterEnabled
 
                 activeDspSettings = settings
+                if (prev.audioFocusEnabled && !settings.audioFocusEnabled) {
+                    pausedByTransientFocusLoss = false
+                    isAudioFocusDucked = false
+                    abandonAudioFocus()
+                    runCatching { activeAudioTrack?.setVolume(1.0f) }
+                    runCatching { activeMediaPlayer?.setVolume(1.0f, 1.0f) }
+                }
                 refreshOutputDeviceInfo()
                 _state.update {
                     it.copy(
@@ -167,8 +180,8 @@ class DsfPlayerEngine(
             }
         }
         scope.launch {
-            dspPreferencesRepository.equalizerSettings.collect { eq ->
-                activeEqualizerSettings = eq
+            dspPreferencesRepository.eocoEqSettings.collect { eq ->
+                activeEocoEqSettings = eq
             }
         }
         scope.launch {
@@ -330,7 +343,10 @@ class DsfPlayerEngine(
         }
     }
 
-    fun pause() {
+    fun pause(clearTransientFlag: Boolean = true) {
+        if (clearTransientFlag) {
+            pausedByTransientFocusLoss = false
+        }
         isPausedFlag.set(true)
         releasePlaybackLocks()
         runCatching { activeAudioTrack?.pause() }
@@ -351,13 +367,24 @@ class DsfPlayerEngine(
     }
 
     fun resume() {
-        if (!requestAudioFocus()) return
+        pausedByTransientFocusLoss = false
+        if (!requestAudioFocus()) {
+            _state.update { it.copy(errorMessage = "无法获取系统音频焦点") }
+            return
+        }
         refreshOutputDeviceInfo()
         acquirePlaybackLocks()
         isPausedFlag.set(false)
-        runCatching { activeAudioTrack?.play() }
+        val vol = if (isAudioFocusDucked) 0.25f else 1.0f
+        runCatching {
+            activeAudioTrack?.let {
+                it.setVolume(vol)
+                it.play()
+            }
+        }
         runCatching {
             activeMediaPlayer?.let { mp ->
+                mp.setVolume(vol, vol)
                 if (!mp.isPlaying) mp.start()
             }
         }
@@ -453,6 +480,8 @@ class DsfPlayerEngine(
         activeTrackTaskId++
         isStopRequested.set(true)
         isPausedFlag.set(false)
+        pausedByTransientFocusLoss = false
+        isAudioFocusDucked = false
         releasePlaybackLocks()
         releaseActiveOutputs()
         abandonAudioFocus()
@@ -484,6 +513,7 @@ class DsfPlayerEngine(
     }
 
     private fun startPlaybackOfTrack(track: DsfTrackEntity, startPositionMs: Long, autoPlay: Boolean) {
+        pausedByTransientFocusLoss = false
         if (autoPlay && !requestAudioFocus()) {
             _state.update { it.copy(errorMessage = "无法获取系统音频焦点") }
             return
@@ -612,7 +642,10 @@ class DsfPlayerEngine(
             )
             audioTrack = createdTrack
             activeAudioTrack = createdTrack
-            val eqProcessor = RealTimeEqualizerProcessor(converter.outputSampleRateHz)
+            if (isAudioFocusDucked) {
+                runCatching { createdTrack.setVolume(0.25f) }
+            }
+            val eqProcessor = EocoEqProcessor(converter.outputSampleRateHz)
 
             val decimationRatio = track.samplingFrequencyHz / converter.outputSampleRateHz
             _state.update {
@@ -754,7 +787,7 @@ class DsfPlayerEngine(
                     buffer = pcmOutputBuffer,
                     floatCount = outFloatsCount,
                     channels = outputChannels,
-                    settings = activeEqualizerSettings,
+                    settings = activeEocoEqSettings,
                 )
 
                 if (outFloatsCount > 0) {
@@ -964,8 +997,11 @@ class DsfPlayerEngine(
             var (createdTrack, actualBitFormat) = createPcmAudioTrack(sampleRate, outputChannels, initSettings)
             audioTrack = createdTrack
             activeAudioTrack = createdTrack
+            if (isAudioFocusDucked) {
+                runCatching { createdTrack.setVolume(0.25f) }
+            }
             var processor = PcmPostProcessor(sampleRate)
-            var eqProcessor = RealTimeEqualizerProcessor(sampleRate)
+            var eqProcessor = EocoEqProcessor(sampleRate)
 
             val extractedBitrate = if (inputFormat.containsKey(MediaFormat.KEY_BIT_RATE)) {
                 inputFormat.getInteger(MediaFormat.KEY_BIT_RATE)
@@ -1079,8 +1115,11 @@ class DsfPlayerEngine(
                             audioTrack = pair.first
                             actualBitFormat = pair.second
                             activeAudioTrack = pair.first
+                            if (isAudioFocusDucked) {
+                                runCatching { pair.first.setVolume(0.25f) }
+                            }
                             processor = PcmPostProcessor(sampleRate)
-                            eqProcessor = RealTimeEqualizerProcessor(sampleRate)
+                            eqProcessor = EocoEqProcessor(sampleRate)
                             if (!isPausedFlag.get()) pair.first.play()
                             _state.update {
                                 it.copy(
@@ -1146,7 +1185,7 @@ class DsfPlayerEngine(
                                     buffer = outStereoBuffer,
                                     floatCount = outFloatsCount,
                                     channels = outputChannels,
-                                    settings = activeEqualizerSettings,
+                                    settings = activeEocoEqSettings,
                                 )
 
                                 val targetTrack = audioTrack
@@ -1270,6 +1309,9 @@ class DsfPlayerEngine(
             }
             mp = player
             activeMediaPlayer = player
+            if (isAudioFocusDucked) {
+                runCatching { player.setVolume(0.25f, 0.25f) }
+            }
 
             val duration = player.duration.toLong().coerceAtLeast(track.durationMs)
             _state.update {
@@ -1474,6 +1516,10 @@ class DsfPlayerEngine(
                 if (current.shuffleEnabled || current.currentIndex + 1 < queue.size) {
                     skipNext()
                 } else {
+                    pausedByTransientFocusLoss = false
+                    isAudioFocusDucked = false
+                    releasePlaybackLocks()
+                    abandonAudioFocus()
                     _state.update {
                         it.copy(
                             isPlaying = false,
@@ -1748,24 +1794,58 @@ class DsfPlayerEngine(
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            -> {
-                if (_state.value.isPlaying) pause()
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                // 永久失去焦点（如其他音乐App开始播放），暂停播放并释放焦点
+                scope.launch {
+                    pausedByTransientFocusLoss = false
+                    isAudioFocusDucked = false
+                    if (_state.value.isPlaying) {
+                        pause(clearTransientFlag = false)
+                    }
+                    abandonAudioFocus()
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                // 暂时失去焦点（如来电、导航语音），暂停播放，稍后可恢复
+                scope.launch {
+                    if (_state.value.isPlaying) {
+                        pausedByTransientFocusLoss = true
+                        pause(clearTransientFlag = false)
+                    }
+                }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                runCatching { activeAudioTrack?.setVolume(0.3f) }
-                runCatching { activeMediaPlayer?.setVolume(0.3f, 0.3f) }
+                // 允许降低音量（Duck），而不是完全暂停
+                isAudioFocusDucked = true
+                runCatching { activeAudioTrack?.setVolume(0.25f) }
+                runCatching { activeMediaPlayer?.setVolume(0.25f, 0.25f) }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
-                runCatching { activeAudioTrack?.setVolume(1.0f) }
-                runCatching { activeMediaPlayer?.setVolume(1.0f, 1.0f) }
+                // 重新获得焦点，恢复音量或继续播放
+                scope.launch {
+                    val resumeNeeded = pausedByTransientFocusLoss
+                    pausedByTransientFocusLoss = false
+                    isAudioFocusDucked = false
+                    runCatching { activeAudioTrack?.setVolume(1.0f) }
+                    runCatching { activeMediaPlayer?.setVolume(1.0f, 1.0f) }
+                    if (resumeNeeded && !_state.value.isPlaying) {
+                        val track = _state.value.currentTrack
+                        if (track != null) {
+                            if (activeAudioTrack == null && activeMediaPlayer == null) {
+                                startPlaybackOfTrack(track, _state.value.positionMs, autoPlay = true)
+                            } else {
+                                resume()
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
     @Suppress("DEPRECATION")
     private fun requestAudioFocus(): Boolean {
+        if (!activeDspSettings.audioFocusEnabled) return true
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(
@@ -1782,19 +1862,20 @@ class DsfPlayerEngine(
             audioManager.requestAudioFocus(
                 audioFocusListener,
                 AudioManager.STREAM_MUSIC,
-                AudioAudioManagerGainFallback(),
+                AudioManager.AUDIOFOCUS_GAIN,
             ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         }
     }
 
-    private fun AudioAudioManagerGainFallback(): Int = AudioManager.AUDIOFOCUS_GAIN
-
     @Suppress("DEPRECATION")
     private fun abandonAudioFocus() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            audioFocusRequest?.let { req ->
+                runCatching { audioManager.abandonAudioFocusRequest(req) }
+            }
+            audioFocusRequest = null
         } else {
-            audioManager.abandonAudioFocus(audioFocusListener)
+            runCatching { audioManager.abandonAudioFocus(audioFocusListener) }
         }
     }
 }

@@ -19,27 +19,21 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -47,266 +41,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.DsfTrackEntity
 import com.example.dsf.DspSettings
-import com.example.dsf.EQ_BAND_LABELS
-import com.example.dsf.EqualizerSettings
 import com.example.dsf.OutputBitFormat
 import com.example.dsf.PlaybackQualityPreference
-import com.example.dsf.SoundEffectPreset
-import com.example.dsf.StereoOutputMode
 import com.example.player.PlayerUiState
 import com.example.ui.theme.BlushPink
 import com.example.ui.theme.MonoBadgeStyle
 import com.example.ui.theme.MonoTimeStyle
 import com.example.ui.theme.SignalTeal
 import java.util.Locale
-import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
-@Composable
-fun EqualizerScreen(
-    equalizerSettings: EqualizerSettings,
-    dspSettings: DspSettings,
-    onToggleEnabled: (Boolean) -> Unit,
-    onSelectPreset: (SoundEffectPreset) -> Unit,
-    onChangeBandGain: (Int, Float) -> Unit,
-    onChangeSpatialWidening: (Float) -> Unit,
-    onSelectStereoMode: (StereoOutputMode) -> Unit,
-    onResetEqualizer: () -> Unit,
-    onBack: () -> Unit,
-) {
-    BackHandler { onBack() }
-
-    Scaffold(
-        contentWindowInsets = WindowInsets.safeDrawing,
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.minimumInteractiveComponentSize(),
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                title = {
-                    Column {
-                        Text(
-                            text = "均衡器与音效",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = if (equalizerSettings.enabled) {
-                                "${equalizerSettings.preset.label} · ${equalizerSettings.preset.subtitle}"
-                            } else {
-                                "已关闭 · 原声直通输出"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                },
-                actions = {
-                    Switch(
-                        checked = equalizerSettings.enabled,
-                        onCheckedChange = onToggleEnabled,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color(0xFF3E101D),
-                            checkedTrackColor = BlushPink,
-                        ),
-                        modifier = Modifier
-                            .padding(end = 12.dp)
-                            .testTag("eq_master_switch"),
-                    )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                ),
-            )
-        },
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "音效预设",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                TextButton(
-                    onClick = onResetEqualizer,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                    modifier = Modifier.testTag("eq_reset_button"),
-                ) {
-                    Icon(
-                        imageVector = AppIcons.RestartAlt,
-                        contentDescription = null,
-                        tint = BlushPink,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text("恢复原声", color = BlushPink, style = MaterialTheme.typography.labelMedium)
-                }
-            }
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                SoundEffectPreset.entries.forEach { preset ->
-                    val selected = equalizerSettings.enabled && equalizerSettings.preset == preset
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onSelectPreset(preset) },
-                        label = { Text(preset.label, style = MaterialTheme.typography.labelMedium) },
-                        modifier = Modifier.testTag("eq_preset_${preset.name.lowercase()}"),
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                            selectedLabelColor = BlushPink,
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = selected,
-                            selectedBorderColor = BlushPink,
-                            borderColor = MaterialTheme.colorScheme.outlineVariant,
-                        ),
-                    )
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-
-            Text(
-                text = "5 段均衡器调节 (-12 dB ~ +12 dB)",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                EQ_BAND_LABELS.forEachIndexed { index, freqLabel ->
-                    val gain = equalizerSettings.bandGainsDb.getOrElse(index) { 0f }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = freqLabel,
-                            style = MonoTimeStyle,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.width(48.dp),
-                        )
-                        Slider(
-                            value = gain,
-                            onValueChange = { raw ->
-                                val snapped = (raw * 2f).roundToInt() / 2f
-                                onChangeBandGain(index, snapped)
-                            },
-                            valueRange = -12f..12f,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("eq_band_slider_$index"),
-                            colors = SliderDefaults.colors(
-                                thumbColor = if (equalizerSettings.enabled) BlushPink else MaterialTheme.colorScheme.outline,
-                                activeTrackColor = if (equalizerSettings.enabled) BlushPink else MaterialTheme.colorScheme.outline,
-                                inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            ),
-                        )
-                        Text(
-                            text = String.format(Locale.US, "%+.1f", gain),
-                            style = MonoTimeStyle,
-                            color = if (equalizerSettings.enabled && kotlin.math.abs(gain) >= 0.1f) {
-                                BlushPink
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.width(44.dp),
-                        )
-                    }
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "3D 空间声场延展",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                val pct = ((equalizerSettings.spatialWidening / 0.7f) * 100f).roundToInt().coerceIn(0, 100)
-                Text(
-                    text = "$pct%",
-                    style = MonoTimeStyle,
-                    color = if (equalizerSettings.enabled && pct > 0) SignalTeal else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Slider(
-                value = equalizerSettings.spatialWidening.coerceIn(0f, 0.7f),
-                onValueChange = onChangeSpatialWidening,
-                valueRange = 0f..0.7f,
-                modifier = Modifier.testTag("eq_spatial_slider"),
-                colors = SliderDefaults.colors(
-                    thumbColor = SignalTeal,
-                    activeTrackColor = SignalTeal,
-                    inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                ),
-            )
-
-            Text(
-                text = "声道声场模式",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                StereoOutputMode.entries.forEach { mode ->
-                    val selected = dspSettings.stereoMode == mode
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onSelectStereoMode(mode) },
-                        label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                            selectedLabelColor = BlushPink,
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = selected,
-                            selectedBorderColor = BlushPink,
-                            borderColor = MaterialTheme.colorScheme.outlineVariant,
-                        ),
-                    )
-                }
-            }
-        }
-    }
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -358,7 +108,7 @@ fun AudioQualityScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Surface(
-                shape = RoundedCornerShape(14.dp),
+                shape = RectangleShape,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.3f)),
             ) {
@@ -372,7 +122,7 @@ fun AudioQualityScreen(
                     Box(
                         modifier = Modifier
                             .size(36.dp)
-                            .background(BlushPink.copy(alpha = 0.16f), RoundedCornerShape(10.dp)),
+                            .background(BlushPink.copy(alpha = 0.16f), RectangleShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -414,7 +164,7 @@ fun AudioQualityScreen(
                         onSelectQuality(quality)
                         onBack()
                     },
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RectangleShape,
                     color = if (isSelected) {
                         BlushPink.copy(alpha = 0.14f)
                     } else {
@@ -447,7 +197,7 @@ fun AudioQualityScreen(
                                     color = if (isSelected) BlushPink else MaterialTheme.colorScheme.onSurface,
                                 )
                                 Surface(
-                                    shape = RoundedCornerShape(6.dp),
+                                    shape = RectangleShape,
                                     color = if (isSelected) BlushPink.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainer,
                                 ) {
                                     Text(
@@ -509,7 +259,7 @@ fun AudioQualityScreen(
 
             OutlinedButton(
                 onClick = { onInspectTrack(track) },
-                shape = RoundedCornerShape(12.dp),
+                shape = RectangleShape,
                 border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.55f)),
                 modifier = Modifier
                     .fillMaxWidth()
