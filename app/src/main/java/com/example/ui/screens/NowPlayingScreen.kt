@@ -13,12 +13,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,8 +48,6 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -72,6 +70,7 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -110,7 +109,6 @@ fun NowPlayingScreen(
     onSeekTo: (Long) -> Unit,
     onSkipNext: () -> Unit,
     onSkipPrevious: () -> Unit,
-    onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
     onToggleFavorite: (DsfTrackEntity) -> Unit,
     onInspectTrack: (DsfTrackEntity) -> Unit,
@@ -121,11 +119,9 @@ fun NowPlayingScreen(
     onRefreshLyrics: () -> Unit,
     onOpenLyricsSearch: () -> Unit,
     onOpenShareScreen: () -> Unit,
-    onAddToPlaylist: (DsfTrackEntity) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showLyricsPane by remember { mutableStateOf(false) }
-    var showMoreMenu by remember { mutableStateOf(false) }
 
     BackHandler {
         if (showLyricsPane) {
@@ -148,94 +144,60 @@ fun NowPlayingScreen(
         return
     }
 
-    val baseBackdropColor = Color(0xFF473E45)
-    val deepBackdropColor = Color(0xFF282227)
+    val deepBackdropColor = Color(0xFF1F1F23)
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(deepBackdropColor),
     ) {
-        // 1. 全屏底层氛围背景
+        // 1. 全屏底层氛围背景（磨砂模糊封面，自适应任意设备比例）
         Crossfade(
             targetState = showLyricsPane,
             animationSpec = tween(durationMillis = 320),
             label = "backdrop_transition",
         ) { isLyrics ->
-            if (!isLyrics) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    ArtworkImageLayer(
-                        artworkPath = track.artworkPath,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .fillMaxHeight(0.68f)
-                            .align(Alignment.TopCenter),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(110.dp)
-                            .align(Alignment.TopCenter)
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(
-                                        Color.Black.copy(alpha = 0.32f),
-                                        Color.Transparent,
-                                    ),
-                                ),
-                            ),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    colorStops = arrayOf(
-                                        0.0f to Color.Transparent,
-                                        0.40f to Color.Transparent,
-                                        0.56f to baseBackdropColor.copy(alpha = 0.68f),
-                                        0.68f to baseBackdropColor.copy(alpha = 0.96f),
-                                        0.85f to Color(0xFF393238),
-                                        1.0f to deepBackdropColor,
-                                    ),
-                                ),
-                            ),
-                    )
-                }
-            } else {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    ArtworkImageLayer(
-                        artworkPath = track.artworkPath,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .then(
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                    Modifier.graphicsLayer {
-                                        renderEffect = RenderEffect.createBlurEffect(
-                                            90f,
-                                            90f,
-                                            Shader.TileMode.CLAMP,
-                                        ).asComposeRenderEffect()
-                                    }
+            Box(modifier = Modifier.fillMaxSize()) {
+                ArtworkImageLayer(
+                    artworkPath = track.artworkPath,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                Modifier.graphicsLayer {
+                                    renderEffect = RenderEffect.createBlurEffect(
+                                        90f,
+                                        90f,
+                                        Shader.TileMode.CLAMP,
+                                    ).asComposeRenderEffect()
+                                }
+                            } else {
+                                Modifier.blur(32.dp)
+                            },
+                        ),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = if (isLyrics) {
+                                    listOf(
+                                        Color(0x8818181B),
+                                        Color(0x9E18181B),
+                                        Color(0xB818181B),
+                                    )
                                 } else {
-                                    Modifier.blur(32.dp)
+                                    listOf(
+                                        Color(0x45000000),
+                                        Color(0x2E000000),
+                                        Color(0x88000000),
+                                    )
                                 },
                             ),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(
-                                        Color(0xB82C262B),
-                                        Color(0xCC352E34),
-                                        Color(0xE0262025),
-                                    ),
-                                ),
-                            ),
-                    )
-                }
+                        ),
+                )
             }
         }
 
@@ -394,7 +356,7 @@ fun NowPlayingScreen(
                     .fillMaxWidth(),
             ) {
                 if (!showLyricsPane) {
-                    Box(
+                    Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("cover_tap_for_lyrics")
@@ -404,19 +366,43 @@ fun NowPlayingScreen(
                                 onClick = { showLyricsPane = true },
                             ),
                     ) {
+                        BoxWithConstraints(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val coverSize = minOf(maxWidth, maxHeight).coerceAtLeast(96.dp)
+                            Surface(
+                                modifier = Modifier
+                                    .size(coverSize)
+                                    .testTag("now_playing_cover_card"),
+                                shape = RectangleShape,
+                                color = Color.Transparent,
+                                shadowElevation = 0.dp,
+                                border = null,
+                            ) {
+                                ArtworkImageLayer(
+                                    artworkPath = track.artworkPath,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
+
                         Column(
                             modifier = Modifier
-                                .align(Alignment.BottomStart)
                                 .fillMaxWidth()
                                 .padding(horizontal = 24.dp)
-                                .padding(bottom = 12.dp),
+                                .padding(bottom = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
                                 text = track.title,
                                 style = MaterialTheme.typography.headlineMedium.copy(
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 26.sp,
+                                    fontSize = 24.sp,
                                 ),
                                 color = Color.White,
                                 maxLines = 1,
@@ -576,35 +562,12 @@ fun NowPlayingScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // 5个主播放控制图标（循环、上一首、播放/暂停、下一首、播放队列页）
+                // 主播放控制图标（上一首、播放/暂停、下一首）
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(28.dp, Alignment.CenterHorizontally),
                 ) {
-                    IconButton(
-                        onClick = onCycleRepeat,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("now_playing_repeat"),
-                    ) {
-                        val icon = if (playerState.repeatMode == RepeatMode.ONE) {
-                            AppIcons.RepeatOne
-                        } else {
-                            AppIcons.Repeat
-                        }
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = stringResource(R.string.action_repeat),
-                            tint = if (playerState.repeatMode != RepeatMode.OFF) {
-                                BlushPink
-                            } else {
-                                Color.White.copy(alpha = 0.72f)
-                            },
-                            modifier = Modifier.size(26.dp),
-                        )
-                    }
-
                     IconButton(
                         onClick = onSkipPrevious,
                         modifier = Modifier
@@ -651,25 +614,11 @@ fun NowPlayingScreen(
                             modifier = Modifier.size(34.dp),
                         )
                     }
-
-                    IconButton(
-                        onClick = onOpenQueue,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("now_playing_queue_button"),
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.QueueMusic,
-                            contentDescription = "播放队列",
-                            tint = Color.White.copy(alpha = 0.72f),
-                            modifier = Modifier.size(26.dp),
-                        )
-                    }
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // 底部功能图标栏（均衡器音效、歌词、下载至本地音乐、随机、红心、更多）
+                // 底部功能图标栏（喜欢、下载、播放顺序、播放列表、均衡器）
                 val isLocalTrack = track.uriString.startsWith("file://") || track.uriString.startsWith("content://")
                 Row(
                     modifier = Modifier
@@ -679,29 +628,15 @@ fun NowPlayingScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     IconButton(
-                        onClick = onOpenEqualizer,
+                        onClick = { onToggleFavorite(track) },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .testTag("now_playing_equalizer_shortcut"),
+                            .testTag("now_playing_favorite"),
                     ) {
                         Icon(
-                            imageVector = AppIcons.Equalizer,
-                            contentDescription = "均衡器与音效",
-                            tint = Color.White.copy(alpha = 0.75f),
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-
-                    IconButton(
-                        onClick = { showLyricsPane = !showLyricsPane },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("now_playing_lyrics_toggle"),
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.Lyrics,
-                            contentDescription = "切换歌词视图",
-                            tint = if (showLyricsPane) BlushPink else Color.White.copy(alpha = 0.72f),
+                            imageVector = if (track.isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                            contentDescription = stringResource(R.string.action_favorite),
+                            tint = if (track.isFavorite) BlushPink else Color.White.copy(alpha = 0.72f),
                             modifier = Modifier.size(22.dp),
                         )
                     }
@@ -735,118 +670,54 @@ fun NowPlayingScreen(
                     }
 
                     IconButton(
-                        onClick = onToggleShuffle,
+                        onClick = onCycleRepeat,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .testTag("now_playing_shuffle"),
+                            .testTag("now_playing_repeat"),
                     ) {
+                        val icon = if (playerState.repeatMode == RepeatMode.ONE) {
+                            AppIcons.RepeatOne
+                        } else {
+                            AppIcons.Repeat
+                        }
                         Icon(
-                            imageVector = AppIcons.Shuffle,
-                            contentDescription = stringResource(R.string.action_shuffle),
-                            tint = if (playerState.shuffleEnabled) BlushPink else Color.White.copy(alpha = 0.72f),
+                            imageVector = icon,
+                            contentDescription = stringResource(R.string.action_repeat),
+                            tint = if (playerState.repeatMode != RepeatMode.OFF) {
+                                BlushPink
+                            } else {
+                                Color.White.copy(alpha = 0.72f)
+                            },
                             modifier = Modifier.size(22.dp),
                         )
                     }
 
                     IconButton(
-                        onClick = { onToggleFavorite(track) },
+                        onClick = onOpenQueue,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .testTag("now_playing_favorite"),
+                            .testTag("now_playing_queue_button"),
                     ) {
                         Icon(
-                            imageVector = if (track.isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                            contentDescription = stringResource(R.string.action_favorite),
-                            tint = if (track.isFavorite) BlushPink else Color.White.copy(alpha = 0.72f),
+                            imageVector = AppIcons.QueueMusic,
+                            contentDescription = "播放列表",
+                            tint = Color.White.copy(alpha = 0.72f),
                             modifier = Modifier.size(22.dp),
                         )
                     }
 
-                    Box {
-                        IconButton(
-                            onClick = { showMoreMenu = true },
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("now_playing_more"),
-                        ) {
-                            Icon(
-                                imageVector = AppIcons.MoreHoriz,
-                                contentDescription = "更多选项",
-                                tint = Color.White.copy(alpha = 0.72f),
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = showMoreMenu,
-                            onDismissRequest = { showMoreMenu = false },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("切换播放音质") },
-                                leadingIcon = { Icon(AppIcons.HighQuality, contentDescription = null) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    onOpenQualitySelector()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("均衡器与音效") },
-                                leadingIcon = { Icon(AppIcons.Equalizer, contentDescription = null) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    onOpenEqualizer()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("下载到本地音乐") },
-                                leadingIcon = { Icon(AppIcons.Download, contentDescription = null) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    onDownloadTrack(track)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("添加到收藏歌单") },
-                                leadingIcon = { Icon(AppIcons.PlaylistAdd, contentDescription = null) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    onAddToPlaylist(track)
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("分享歌曲到社交平台") },
-                                leadingIcon = { Icon(Icons.Filled.Share, contentDescription = null) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    onOpenShareScreen()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("手动搜索联网歌词") },
-                                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    showLyricsPane = true
-                                    onOpenLyricsSearch()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("重新匹配歌词") },
-                                leadingIcon = { Icon(Icons.Filled.Refresh, contentDescription = null) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    showLyricsPane = true
-                                    onRefreshLyrics()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.action_track_info)) },
-                                leadingIcon = { Icon(Icons.Filled.Info, contentDescription = null) },
-                                onClick = {
-                                    showMoreMenu = false
-                                    onInspectTrack(track)
-                                },
-                            )
-                        }
+                    IconButton(
+                        onClick = onOpenEqualizer,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("now_playing_equalizer_shortcut"),
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Equalizer,
+                            contentDescription = "均衡器与音效",
+                            tint = Color.White.copy(alpha = 0.75f),
+                            modifier = Modifier.size(22.dp),
+                        )
                     }
                 }
             }
@@ -857,6 +728,7 @@ fun NowPlayingScreen(
 @Composable
 private fun ArtworkImageLayer(
     artworkPath: String?,
+    contentScale: ContentScale = ContentScale.Crop,
     modifier: Modifier = Modifier,
 ) {
     val isRemoteUrl = !artworkPath.isNullOrBlank() &&
@@ -869,21 +741,21 @@ private fun ArtworkImageLayer(
             placeholder = painterResource(id = R.drawable.img_sacd_default_cover),
             error = painterResource(id = R.drawable.img_sacd_default_cover),
             modifier = modifier,
-            contentScale = ContentScale.Crop,
+            contentScale = contentScale,
         )
     } else if (file != null) {
         AsyncImage(
             model = file,
             contentDescription = stringResource(R.string.cd_album_art),
             modifier = modifier,
-            contentScale = ContentScale.Crop,
+            contentScale = contentScale,
         )
     } else {
         Image(
             painter = painterResource(id = R.drawable.img_sacd_default_cover),
             contentDescription = stringResource(R.string.cd_album_art),
             modifier = modifier,
-            contentScale = ContentScale.Crop,
+            contentScale = contentScale,
         )
     }
 }
@@ -933,15 +805,9 @@ private fun CenteredImmersiveLyricsView(
                             modifier = Modifier.padding(24.dp),
                         ) {
                             Text(
-                                text = "纯音乐作品",
+                                text = "纯音乐",
                                 style = MaterialTheme.typography.headlineSmall,
                                 color = BlushPink,
-                            )
-                            Text(
-                                text = "「${lyricsState.matchedTitle}」为纯器乐演奏，敬请欣赏",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = Color.White.copy(alpha = 0.72f),
-                                textAlign = TextAlign.Center,
                             )
                         }
                     }
@@ -1032,12 +898,6 @@ private fun CenteredImmersiveLyricsView(
                         style = MaterialTheme.typography.titleLarge,
                         color = Color.White,
                     )
-                    Text(
-                        text = "已在线检索「${lyricsState.queryUsed}」，可点击下方按钮手动输入歌名搜索。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.68f),
-                        textAlign = TextAlign.Center,
-                    )
                     Button(
                         onClick = onOpenManualSearch,
                         colors = ButtonDefaults.buttonColors(
@@ -1108,7 +968,7 @@ internal fun buildAuthenticQualityDisplay(
             return "$activeLabel · $sampleStr"
         }
         if (playerState.isBuffering) {
-            return "${platform.displayName} · 正在检测流音质"
+            return "${platform.displayName} · 缓冲中"
         }
         val br = if (playerState.actualSourceBitrateBps > 0) playerState.actualSourceBitrateBps else track.bitrateBps
         return if (br > 0) {

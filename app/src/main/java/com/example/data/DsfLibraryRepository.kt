@@ -426,4 +426,33 @@ class DsfLibraryRepository(
         val digest = MessageDigest.getInstance("SHA-1").digest(input.toByteArray())
         return digest.joinToString("") { "%02x".format(it) }
     }
+
+    suspend fun calculateAppCacheBytes(): Long = withContext(Dispatchers.IO) {
+        directorySizeBytes(context.cacheDir) + directorySizeBytes(context.externalCacheDir)
+    }
+
+    suspend fun clearAppCache(lyricsDao: DsfLyricsDao? = null): Long = withContext(Dispatchers.IO) {
+        val before = calculateAppCacheBytes()
+        clearDirectoryContents(context.cacheDir)
+        clearDirectoryContents(context.externalCacheDir)
+        lyricsDao?.deleteAll()
+        val after = calculateAppCacheBytes()
+        (before - after).coerceAtLeast(0L)
+    }
+
+    private fun directorySizeBytes(dir: File?): Long {
+        if (dir == null || !dir.exists()) return 0L
+        var sum = 0L
+        dir.listFiles()?.forEach { child ->
+            sum += if (child.isDirectory) directorySizeBytes(child) else child.length()
+        }
+        return sum
+    }
+
+    private fun clearDirectoryContents(dir: File?) {
+        if (dir == null || !dir.exists()) return
+        dir.listFiles()?.forEach { child ->
+            runCatching { child.deleteRecursively() }
+        }
+    }
 }

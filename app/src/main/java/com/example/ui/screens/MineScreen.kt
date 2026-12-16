@@ -21,16 +21,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -52,10 +58,15 @@ import com.example.ui.components.DsfArtwork
 import com.example.ui.components.PlatformBrandIcon
 import com.example.ui.theme.BlushPink
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MineScreen(
     accountSessions: Map<MusicPlatform, PlatformAccountSession>,
     favoritePlaylists: List<FavoritePlaylistCard>,
+    playlistSearchQuery: String = "",
+    onPlaylistSearchChange: (String) -> Unit = {},
+    isRefreshing: Boolean = false,
+    onRefreshPlaylists: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenPlatforms: () -> Unit,
     onOpenLocalMusic: () -> Unit,
@@ -70,14 +81,39 @@ fun MineScreen(
     val firstSyncedAvatarSession = remember(loggedInSessions) {
         loggedInSessions.firstOrNull { !it.avatarUrl.isNullOrBlank() } ?: loggedInSessions.firstOrNull()
     }
+    val filteredPlaylists = remember(favoritePlaylists, playlistSearchQuery) {
+        val q = playlistSearchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            favoritePlaylists
+        } else {
+            favoritePlaylists.filter { playlist ->
+                playlist.title.lowercase().contains(q) ||
+                    playlist.subtitle.lowercase().contains(q) ||
+                    (playlist.platform?.displayName?.lowercase()?.contains(q) == true) ||
+                    (playlist.platform?.shortName?.lowercase()?.contains(q) == true) ||
+                    playlist.tracks.any { track ->
+                        track.title.lowercase().contains(q) ||
+                            track.artist.lowercase().contains(q) ||
+                            track.album.lowercase().contains(q)
+                    }
+            }
+        }
+    }
 
-    LazyColumn(
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefreshPlaylists,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
-        contentPadding = PaddingValues(vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background),
+            contentPadding = PaddingValues(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
         // 顶部栏：「我的」 + 右上角紧凑「设置」按钮
         item {
             Row(
@@ -118,7 +154,7 @@ fun MineScreen(
                     .testTag("mine_open_platforms"),
                 shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.30f)),
+                border = null,
             ) {
                 Box(
                     modifier = Modifier
@@ -176,11 +212,7 @@ fun MineScreen(
                                 }
                             }
                             Text(
-                                text = if (firstSyncedAvatarSession != null) {
-                                    "${firstSyncedAvatarSession.displayName} · 点击管理 ${MusicPlatform.entries.size} 大平台账号"
-                                } else {
-                                    "登录网易云 / Apple / QQ / 酷狗 / 汽水"
-                                },
+                                text = firstSyncedAvatarSession?.displayName ?: "未登录",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -214,16 +246,18 @@ fun MineScreen(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "${favoritePlaylists.size} 个曲库与歌单",
+                        text = if (playlistSearchQuery.isBlank()) {
+                            "${favoritePlaylists.size} 个歌单"
+                        } else {
+                            "匹配 ${filteredPlaylists.size} / ${favoritePlaylists.size} 个歌单"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                OutlinedButton(
+                TextButton(
                     onClick = onOpenCreatePlaylist,
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.55f)),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .testTag("mine_create_playlist"),
@@ -240,26 +274,82 @@ fun MineScreen(
             }
         }
 
-        // 收藏的歌单列表（首项为「本地音乐」，其后为「我喜欢的音乐」、自建歌单与平台同步歌单）
-        items(favoritePlaylists, key = { it.id }) { playlist ->
-            val isLocalCard = playlist.id == PureDsfViewModel.LOCAL_MUSIC_CARD_ID
-            FavoritePlaylistRowCard(
-                playlist = playlist,
-                onClick = {
-                    if (isLocalCard) {
-                        onOpenLocalMusic()
-                    } else {
-                        onOpenPlaylistDetail(playlist)
+        // 我的歌单搜索框（与本地音乐搜索框保持一致样式）
+        item {
+            OutlinedTextField(
+                value = playlistSearchQuery,
+                onValueChange = { next -> onPlaylistSearchChange(next.replace('\n', ' ')) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .testTag("mine_playlist_search_input"),
+                placeholder = { Text("搜索歌单标题、平台或歌曲…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Filled.Search,
+                        contentDescription = null,
+                        tint = BlushPink,
+                    )
+                },
+                trailingIcon = {
+                    if (playlistSearchQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = { onPlaylistSearchChange("") },
+                            modifier = Modifier.minimumInteractiveComponentSize(),
+                        ) {
+                            Icon(Icons.Filled.Close, contentDescription = "清除歌单搜索")
+                        }
                     }
                 },
-                onPlayAll = { onPlayPlaylist(playlist.tracks, 0) },
-                onDelete = if (playlist.isCustom && playlist.customPlaylistId != null) {
-                    { onDeletePlaylist(playlist.customPlaylistId) }
-                } else {
-                    null
-                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = BlushPink,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                ),
             )
         }
+
+        if (filteredPlaylists.isEmpty() && playlistSearchQuery.isNotBlank()) {
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 32.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "未找到匹配的歌单",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        } else {
+            // 收藏的歌单列表（首项为「本地音乐」，其后为「我喜欢的音乐」、自建歌单与平台同步歌单）
+            items(filteredPlaylists, key = { it.id }) { playlist ->
+                val isLocalCard = playlist.id == PureDsfViewModel.LOCAL_MUSIC_CARD_ID
+                FavoritePlaylistRowCard(
+                    playlist = playlist,
+                    onClick = {
+                        if (isLocalCard) {
+                            onOpenLocalMusic()
+                        } else {
+                            onOpenPlaylistDetail(playlist)
+                        }
+                    },
+                    onPlayAll = { onPlayPlaylist(playlist.tracks, 0) },
+                    onDelete = if (playlist.isCustom && playlist.customPlaylistId != null) {
+                        { onDeletePlaylist(playlist.customPlaylistId) }
+                    } else {
+                        null
+                    },
+                )
+            }
+        }
+    }
     }
 }
 
@@ -355,8 +445,13 @@ private fun FavoritePlaylistRowCard(
                         PlatformBrandIcon(platform = playlist.platform, size = 16.dp)
                     }
                 }
+                val subText = if (playlist.isPlatformSynced && playlist.platform != null) {
+                    "${playlist.trackCount} 首 · ${playlist.platform.shortName}"
+                } else {
+                    "${playlist.trackCount} 首"
+                }
                 Text(
-                    text = "${playlist.trackCount} 首 · ${playlist.subtitle}",
+                    text = subText,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

@@ -412,6 +412,14 @@ class DsfEngineUnitTest {
             tracks = listOf(item),
         )
         assertEquals(1, quickPlaylist.tracks.size)
+
+        val discoverState = com.example.data.SearchDiscoverState(
+            isLoading = false,
+            globalCharts = listOf(chart),
+            platformCharts = listOf(quickPlaylist),
+        )
+        assertEquals(1, discoverState.platformCharts.size)
+        assertEquals("网易云热歌榜", discoverState.platformCharts.first().title)
     }
 
     @Test
@@ -468,5 +476,47 @@ class DsfEngineUnitTest {
         )
         assertEquals("深夜收藏", customPlaylist.title)
         assertEquals(1, customPlaylist.trackKeys.size)
+    }
+
+    @Test
+    fun appleWebTempPayloadEqualizerAndSessionExpiryWork() {
+        val (dev1, usr1, raw1) = com.example.data.StreamingPlatformRepository.parseAppleWebAuthPayload(
+            "APPLE_WEB_TEMP:::eyJdev:::usr_tok_123:::media-user-token=cookie_tok; foo=bar",
+        )
+        assertEquals("eyJdev", dev1)
+        assertEquals("usr_tok_123", usr1)
+        assertTrue(raw1.contains("media-user-token=cookie_tok"))
+
+        val (dev2, usr2, _) = com.example.data.StreamingPlatformRepository.parseAppleWebAuthPayload(
+            "APPLE_WEB_TEMP:::eyJdev::::::foo=1; media-user-token=cookie_fallback_456; bar=2",
+        )
+        assertEquals("eyJdev", dev2)
+        assertEquals("cookie_fallback_456", usr2)
+
+        val (_, usr3, _) = com.example.data.StreamingPlatformRepository.parseAppleWebAuthPayload(
+            "media-user-token=raw_cookie_789; other=1",
+        )
+        assertEquals("raw_cookie_789", usr3)
+
+        val session = com.example.data.PlatformAccountSession(com.example.data.MusicPlatform.APPLE_MUSIC)
+        assertFalse(session.isSessionExpired)
+        assertTrue(session.copy(isSessionExpired = true).isSessionExpired)
+
+        val eq = com.example.dsf.RealTimeEqualizerProcessor(48_000)
+        val pcm = FloatArray(128) { i -> 0.4f * sin(2.0 * PI * 1000.0 * (i / 2) / 48_000.0).toFloat() }
+        val eqSettings = com.example.dsf.EqualizerSettings(
+            enabled = true,
+            preset = com.example.dsf.SoundEffectPreset.VOCAL,
+            bandGainsDb = com.example.dsf.SoundEffectPreset.VOCAL.bandGainsDb,
+            spatialWidening = 0.2f,
+        )
+        eq.process(pcm, pcm.size, 2, eqSettings)
+        assertFalse(pcm.any { it.isNaN() || it.isInfinite() })
+        assertTrue(pcm.any { kotlin.math.abs(it) > 0.01f })
+
+        assertEquals("jymaster", com.example.dsf.PlaybackQualityPreference.MASTER.neteaseLevel)
+        assertEquals("lossless", com.example.dsf.PlaybackQualityPreference.LOSSLESS.neteaseLevel)
+        assertEquals("exhigh", com.example.dsf.PlaybackQualityPreference.HIGH.neteaseLevel)
+        assertEquals("standard", com.example.dsf.PlaybackQualityPreference.STANDARD.neteaseLevel)
     }
 }

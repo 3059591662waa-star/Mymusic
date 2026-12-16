@@ -6,29 +6,50 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -40,7 +61,9 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -56,6 +79,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -66,15 +90,24 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.R
+import com.example.data.DsfTrackEntity
+import com.example.data.MusicPlatform
+import com.example.data.downloadQualityOptionsForPlatform
+import com.example.dsf.PlaybackQualityPreference
+import com.example.ui.components.AppIcons
 import com.example.ui.components.AudioQualityScreen
+import com.example.ui.components.DsfHeaderInspectorContent
 import com.example.ui.components.DsfHeaderInspectorScreen
 import com.example.ui.components.EqualizerScreen
 import com.example.ui.components.MiniPlayerBar
+import com.example.ui.components.PlatformBrandIcon
 import com.example.ui.components.PlatformLoginScreen
+import com.example.ui.components.dsfHeaderInspectorTitle
 import com.example.ui.screens.AddTrackToPlaylistScreen
 import com.example.ui.screens.CreatePlaylistScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.LyricsSearchContent
 import com.example.ui.screens.LyricsSearchScreen
 import com.example.ui.screens.MineScreen
 import com.example.ui.screens.NowPlayingScreen
@@ -85,10 +118,12 @@ import com.example.ui.screens.PlaylistDetailScreen
 import com.example.ui.screens.QueueScreen
 import com.example.ui.screens.SearchScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.ShareTrackContent
 import com.example.ui.screens.ShareTrackScreen
 import com.example.ui.screens.TrackPickerScreen
 import com.example.ui.screens.buildAuthenticQualityDisplay
 import com.example.ui.theme.BlushPink
+import com.example.ui.theme.MonoBadgeStyle
 import com.example.ui.theme.PureDsfTheme
 
 const val ROUTE_HOME = "home"
@@ -111,6 +146,12 @@ const val ROUTE_AUDIO_QUALITY = "audio_quality"
 const val ROUTE_LYRICS_SEARCH = "lyrics_search"
 const val ROUTE_SHARE_TRACK = "share_track"
 const val ROUTE_NOW_PLAYING = "now_playing"
+
+private val TOP_LEVEL_ROUTES = setOf(
+    ROUTE_HOME,
+    ROUTE_SEARCH,
+    ROUTE_MINE,
+)
 
 private val SECONDARY_MINE_ROUTES = setOf(
     ROUTE_SETTINGS,
@@ -171,6 +212,14 @@ private val NAV_ITEMS = listOf(
     ),
 )
 
+private enum class NowPlayingOverlayType {
+    QUEUE,
+    INSPECT,
+    LYRICS_SEARCH,
+    SHARE,
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PureDsfApp(viewModel: PureDsfViewModel) {
     val libraryState by viewModel.libraryState.collectAsStateWithLifecycle()
@@ -194,12 +243,19 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
     val isLoadingPlatformPlaylists by viewModel.isLoadingPlatformPlaylists.collectAsStateWithLifecycle()
     val downloadedKeys by viewModel.downloadedTrackKeys.collectAsStateWithLifecycle()
     val downloadingIds by viewModel.downloadingTrackIds.collectAsStateWithLifecycle()
+    val pendingDownloadTrack by viewModel.pendingDownloadTrack.collectAsStateWithLifecycle()
+    val minePlaylistSearchQuery by viewModel.minePlaylistSearchQuery.collectAsStateWithLifecycle()
     val activeLoginPlatform by viewModel.activeLoginPlatform.collectAsStateWithLifecycle()
     val qishuiLoginState by viewModel.qishuiLoginState.collectAsStateWithLifecycle()
     val activePlaylistId by viewModel.activePlaylistId.collectAsStateWithLifecycle()
     val loadingPlaylistId by viewModel.loadingPlaylistId.collectAsStateWithLifecycle()
     val trackPendingAddToPlaylist by viewModel.trackPendingAddToPlaylist.collectAsStateWithLifecycle()
     val inspectedTrack by viewModel.inspectedTrack.collectAsStateWithLifecycle()
+    val desktopLyricsEnabled by viewModel.desktopLyricsEnabled.collectAsStateWithLifecycle()
+    val desktopLyricsLocked by viewModel.desktopLyricsLocked.collectAsStateWithLifecycle()
+    val cacheSizeBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
+    val expiredPlatformsPrompt by viewModel.expiredPlatformsPrompt.collectAsStateWithLifecycle()
+    val isRefreshingMine by viewModel.isRefreshingMine.collectAsStateWithLifecycle()
 
     val bookmarkedIds = remember(allPlatformFavorites) {
         allPlatformFavorites.map { it.idKey }.toSet()
@@ -350,9 +406,9 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         label = { Text(stringResource(item.labelRes)) },
                                         modifier = Modifier.testTag(item.testTag),
                                         colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = Color(0xFF3E101D),
+                                            selectedIconColor = BlushPink,
                                             selectedTextColor = BlushPink,
-                                            indicatorColor = BlushPink,
+                                            indicatorColor = Color.Transparent,
                                             unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                             unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                         ),
@@ -388,9 +444,11 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     label = { Text(stringResource(item.labelRes)) },
                                     modifier = Modifier.testTag(item.testTag),
                                     colors = NavigationRailItemDefaults.colors(
-                                        selectedIconColor = Color(0xFF3E101D),
+                                        selectedIconColor = BlushPink,
                                         selectedTextColor = BlushPink,
-                                        indicatorColor = BlushPink,
+                                        indicatorColor = Color.Transparent,
+                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                     ),
                                 )
                             }
@@ -407,6 +465,42 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                 navController = navController,
                                 startDestination = ROUTE_HOME,
                                 modifier = Modifier.weight(1f),
+                                enterTransition = {
+                                    val from = initialState.destination.route
+                                    val to = targetState.destination.route
+                                    when {
+                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES -> EnterTransition.None
+                                        to == ROUTE_NOW_PLAYING -> slideInVertically(tween(300)) { it }
+                                        else -> slideInHorizontally(tween(260)) { it }
+                                    }
+                                },
+                                exitTransition = {
+                                    val from = initialState.destination.route
+                                    val to = targetState.destination.route
+                                    when {
+                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES -> ExitTransition.None
+                                        to == ROUTE_NOW_PLAYING -> ExitTransition.None
+                                        else -> slideOutHorizontally(tween(220)) { -it / 4 }
+                                    }
+                                },
+                                popEnterTransition = {
+                                    val from = initialState.destination.route
+                                    val to = targetState.destination.route
+                                    when {
+                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES -> EnterTransition.None
+                                        from == ROUTE_NOW_PLAYING -> EnterTransition.None
+                                        else -> slideInHorizontally(tween(240)) { -it / 4 }
+                                    }
+                                },
+                                popExitTransition = {
+                                    val from = initialState.destination.route
+                                    val to = targetState.destination.route
+                                    when {
+                                        from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES -> ExitTransition.None
+                                        from == ROUTE_NOW_PLAYING -> slideOutVertically(tween(260)) { it }
+                                        else -> slideOutHorizontally(tween(260)) { it }
+                                    }
+                                },
                             ) {
                                 composable(ROUTE_HOME) {
                                     HomeScreen(
@@ -414,7 +508,6 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         bookmarkedIds = bookmarkedIds,
                                         downloadedKeys = downloadedKeys,
                                         downloadingIds = downloadingIds,
-                                        onOpenSearch = { navigateTopLevel(ROUTE_SEARCH) },
                                         onRefreshFeed = { viewModel.refreshHomeFeed() },
                                         onOpenRadarPlaylist = { card ->
                                             viewModel.openRadarPlaylist(card)
@@ -453,6 +546,10 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                             viewModel.openChartBoard(chart)
                                             navController.navigate(ROUTE_ONLINE_PLAYLIST)
                                         },
+                                        onOpenQuickPlaylist = { pl ->
+                                            viewModel.openQuickPlaylistDetail(pl)
+                                            navController.navigate(ROUTE_ONLINE_PLAYLIST)
+                                        },
                                         onPlayOnlineTrack = { item, queue ->
                                             ensureNotificationPermission()
                                             viewModel.playOnlineTrack(item, queue)
@@ -460,11 +557,6 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         onAddOnlineToQueue = viewModel::addOnlineTrackToQueue,
                                         onToggleOnlineBookmark = viewModel::bookmarkOnlineTrack,
                                         onDownloadOnlineTrack = viewModel::downloadOnlineTrack,
-                                        onPlayLocalTrack = { track, list ->
-                                            ensureNotificationPermission()
-                                            viewModel.playTrackFromList(track, list)
-                                        },
-                                        onAddLocalToQueue = viewModel::addToQueue,
                                     )
                                 }
 
@@ -472,6 +564,10 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     MineScreen(
                                         accountSessions = accountSessions,
                                         favoritePlaylists = favoritePlaylists,
+                                        playlistSearchQuery = minePlaylistSearchQuery,
+                                        onPlaylistSearchChange = viewModel::updateMinePlaylistSearchQuery,
+                                        isRefreshing = isRefreshingMine,
+                                        onRefreshPlaylists = viewModel::refreshMinePlaylists,
                                         onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },
                                         onOpenPlatforms = { navController.navigate(ROUTE_PLATFORMS) },
                                         onOpenLocalMusic = { navController.navigate(ROUTE_LIBRARY) },
@@ -507,6 +603,12 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                 onOpenPlatformPlaylists = { platform ->
                                                     viewModel.openPlatformQuickPlaylists(platform)
                                                     navController.navigate(ROUTE_PLATFORM_PLAYLISTS)
+                                                },
+                                                onCheckSessionsValidity = {
+                                                    viewModel.validateAllPlatformSessions(
+                                                        showPromptOnExpire = true,
+                                                        showValidFeedback = true,
+                                                    )
                                                 },
                                             )
                                         }
@@ -641,6 +743,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                 libraryState = libraryState,
                                                 dspSettings = dspSettings,
                                                 playerState = playerState,
+                                                desktopLyricsEnabled = desktopLyricsEnabled,
+                                                onToggleDesktopLyrics = viewModel::setDesktopLyricsEnabled,
+                                                desktopLyricsLocked = desktopLyricsLocked,
+                                                onToggleDesktopLyricsLocked = viewModel::setDesktopLyricsLocked,
+                                                cacheSizeBytes = cacheSizeBytes,
+                                                onRefreshCacheSize = viewModel::refreshCacheSize,
+                                                onClearAppCache = viewModel::clearAppCache,
                                                 onSelectSampleRate = viewModel::setTargetSampleRate,
                                                 onSelectLpfCutoff = viewModel::setLpfCutoff,
                                                 onSelectFirWindow = viewModel::setFirWindowType,
@@ -673,7 +782,6 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                             LibraryScreen(
                                                 libraryState = libraryState,
                                                 playerState = playerState,
-                                                onSearchChange = viewModel::updateSearchQuery,
                                                 onSelectFilter = viewModel::selectFilter,
                                                 onSelectViewMode = viewModel::setViewMode,
                                                 onImportFiles = {
@@ -728,6 +836,8 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     val curKey = curTrack?.let { viewModel.trackDownloadKey(it) }
                                     val isCurDownloaded = curKey != null && curKey in downloadedKeys
                                     val isCurDownloading = curKey != null && curKey in downloadingIds
+                                    var activeOverlay by remember { mutableStateOf<NowPlayingOverlayType?>(null) }
+                                    var overlayInspectTrack by remember { mutableStateOf<DsfTrackEntity?>(null) }
 
                                     NowPlayingScreen(
                                         playerState = effectivePlayerState,
@@ -742,25 +852,159 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         onSeekTo = viewModel::seekTo,
                                         onSkipNext = viewModel::skipNext,
                                         onSkipPrevious = viewModel::skipPrevious,
-                                        onToggleShuffle = viewModel::toggleShuffle,
                                         onCycleRepeat = viewModel::cycleRepeatMode,
                                         onToggleFavorite = viewModel::toggleFavorite,
                                         onInspectTrack = { track ->
                                             viewModel.inspectTrack(track)
-                                            navController.navigate(ROUTE_HEADER_INSPECTOR)
+                                            overlayInspectTrack = track
+                                            activeOverlay = NowPlayingOverlayType.INSPECT
                                         },
                                         onOpenEqualizer = { navController.navigate(ROUTE_EQUALIZER) },
                                         onOpenQualitySelector = { navController.navigate(ROUTE_AUDIO_QUALITY) },
-                                        onOpenQueue = { navController.navigate(ROUTE_QUEUE) },
+                                        onOpenQueue = { activeOverlay = NowPlayingOverlayType.QUEUE },
                                         onDownloadTrack = viewModel::downloadTrack,
                                         onRefreshLyrics = { viewModel.matchLyricsForCurrentTrack(forceRefresh = true) },
-                                        onOpenLyricsSearch = { navController.navigate(ROUTE_LYRICS_SEARCH) },
-                                        onOpenShareScreen = { navController.navigate(ROUTE_SHARE_TRACK) },
-                                        onAddToPlaylist = { track ->
-                                            viewModel.prepareTrackAddToPlaylist(track)
-                                            navController.navigate(ROUTE_ADD_TO_PLAYLIST)
-                                        },
+                                        onOpenLyricsSearch = { activeOverlay = NowPlayingOverlayType.LYRICS_SEARCH },
+                                        onOpenShareScreen = { activeOverlay = NowPlayingOverlayType.SHARE },
                                     )
+
+                                    activeOverlay?.let { overlay ->
+                                        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                                        val inspectTarget = overlayInspectTrack ?: curTrack
+                                        val overlayTitle = when (overlay) {
+                                            NowPlayingOverlayType.QUEUE -> "播放队列"
+                                            NowPlayingOverlayType.INSPECT -> inspectTarget?.let { dsfHeaderInspectorTitle(it) } ?: "音频参数"
+                                            NowPlayingOverlayType.LYRICS_SEARCH -> "手动搜索联网歌词"
+                                            NowPlayingOverlayType.SHARE -> "分享歌曲"
+                                        }
+                                        ModalBottomSheet(
+                                            onDismissRequest = { activeOverlay = null },
+                                            sheetState = sheetState,
+                                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(bottom = 20.dp),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                ) {
+                                                    Text(
+                                                        text = overlayTitle,
+                                                        style = MaterialTheme.typography.titleMedium,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.weight(1f),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    IconButton(
+                                                        onClick = { activeOverlay = null },
+                                                        modifier = Modifier
+                                                            .minimumInteractiveComponentSize()
+                                                            .testTag("now_playing_overlay_close"),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Filled.Close,
+                                                            contentDescription = "关闭悬浮窗",
+                                                        )
+                                                    }
+                                                }
+
+                                                when (overlay) {
+                                                    NowPlayingOverlayType.QUEUE -> {
+                                                        QueueScreen(
+                                                            playerState = effectivePlayerState,
+                                                            onPlayIndex = { idx ->
+                                                                ensureNotificationPermission()
+                                                                viewModel.playQueueIndex(idx)
+                                                            },
+                                                            onRemoveIndex = viewModel::removeQueueIndex,
+                                                            onClearQueue = viewModel::clearQueue,
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .heightIn(min = 240.dp, max = 480.dp),
+                                                        )
+                                                    }
+
+                                                    NowPlayingOverlayType.INSPECT -> {
+                                                        if (inspectTarget != null) {
+                                                            val isCurrent = effectivePlayerState.currentTrack?.uriString == inspectTarget.uriString
+                                                            DsfHeaderInspectorContent(
+                                                                track = inspectTarget,
+                                                                outputPcmHz = if (isCurrent) effectivePlayerState.outputPcmSampleRateHz else 0,
+                                                                outputBitFormat = effectivePlayerState.outputBitFormat,
+                                                                streamQualityLabel = if (isCurrent) effectivePlayerState.activeStreamQualityLabel else null,
+                                                                actualBitrateBps = if (isCurrent) effectivePlayerState.actualSourceBitrateBps else 0,
+                                                                actualSampleRateHz = if (isCurrent) effectivePlayerState.actualSourceSampleRateHz else 0,
+                                                                actualMime = if (isCurrent) effectivePlayerState.actualSourceMime else null,
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .heightIn(max = 500.dp)
+                                                                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                                                            )
+                                                        }
+                                                    }
+
+                                                    NowPlayingOverlayType.LYRICS_SEARCH -> {
+                                                        var searchTitle by remember(curTrack?.uriString) {
+                                                            mutableStateOf(curTrack?.title.orEmpty())
+                                                        }
+                                                        var searchArtist by remember(curTrack?.uriString) {
+                                                            mutableStateOf(curTrack?.artist.orEmpty())
+                                                        }
+                                                        LyricsSearchContent(
+                                                            title = searchTitle,
+                                                            onTitleChange = { searchTitle = it },
+                                                            artist = searchArtist,
+                                                            onArtistChange = { searchArtist = it },
+                                                            candidates = lyricsCandidates,
+                                                            isSearching = isSearchingCandidates,
+                                                            onSearchCandidates = {
+                                                                viewModel.searchLyricsCandidates(searchTitle, searchArtist)
+                                                            },
+                                                            onSelectCandidate = { cand ->
+                                                                viewModel.applyLyricsCandidate(cand)
+                                                                activeOverlay = null
+                                                            },
+                                                            showInlineApplyButton = true,
+                                                            onDirectMatch = {
+                                                                viewModel.matchLyricsWithCustomQuery(searchTitle, searchArtist)
+                                                                activeOverlay = null
+                                                            },
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .padding(horizontal = 20.dp, vertical = 8.dp),
+                                                        )
+                                                    }
+
+                                                    NowPlayingOverlayType.SHARE -> {
+                                                        val qualityLabel = if (curTrack != null) {
+                                                            buildAuthenticQualityDisplay(curTrack, effectivePlayerState)
+                                                        } else {
+                                                            "Hi-Res Audio"
+                                                        }
+                                                        ShareTrackContent(
+                                                            track = curTrack,
+                                                            qualityLabel = qualityLabel,
+                                                            lyricsState = lyricsState,
+                                                            positionMs = effectivePlayerState.positionMs,
+                                                            onClose = { activeOverlay = null },
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .heightIn(max = 500.dp)
+                                                                .verticalScroll(rememberScrollState())
+                                                                .padding(horizontal = 20.dp, vertical = 8.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
 
                                 composable(ROUTE_EQUALIZER) {
@@ -872,6 +1116,183 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                 )
                             }
                         }
+                    }
+                }
+            }
+
+            pendingDownloadTrack?.let { downloadTarget ->
+                DownloadQualityPickerSheet(
+                    track = downloadTarget,
+                    defaultQuality = playbackQuality,
+                    onSelectQuality = { quality ->
+                        viewModel.confirmDownloadTrack(downloadTarget, quality)
+                    },
+                    onDismiss = viewModel::dismissDownloadQualityPicker,
+                )
+            }
+
+            if (expiredPlatformsPrompt.isNotEmpty()) {
+                val names = expiredPlatformsPrompt.joinToString("、") { it.displayName }
+                val primaryExpired = expiredPlatformsPrompt.first()
+                AlertDialog(
+                    onDismissRequest = viewModel::dismissExpiredPlatformPrompt,
+                    title = { Text("平台登录已失效", fontWeight = FontWeight.Bold) },
+                    text = {
+                        Text(
+                            text = "$names 登录已失效，是否重新登录？",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                viewModel.dismissExpiredPlatformPrompt()
+                                viewModel.selectLoginPlatform(primaryExpired)
+                                navController.navigate(ROUTE_PLATFORM_LOGIN) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            modifier = Modifier.testTag("expired_relogin_confirm_button"),
+                        ) {
+                            Text("重新登录")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = viewModel::dismissExpiredPlatformPrompt,
+                            modifier = Modifier.testTag("expired_relogin_dismiss_button"),
+                        ) {
+                            Text("稍后")
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DownloadQualityPickerSheet(
+    track: DsfTrackEntity,
+    defaultQuality: PlaybackQualityPreference,
+    onSelectQuality: (PlaybackQualityPreference) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val platform = remember(track.platformSource) {
+        track.platformSource?.let { name -> runCatching { MusicPlatform.valueOf(name) }.getOrNull() }
+    }
+    val options = remember(platform) { downloadQualityOptionsForPlatform(platform) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (platform != null) {
+                    PlatformBrandIcon(platform = platform, size = 28.dp)
+                } else {
+                    Icon(
+                        imageVector = AppIcons.Download,
+                        contentDescription = null,
+                        tint = BlushPink,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "选择下载音质",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "${track.title} · ${track.artist}" + (platform?.let { "（${it.displayName}）" } ?: ""),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            options.forEach { option ->
+                val isRecommended = option.preference == defaultQuality
+                Surface(
+                    onClick = { onSelectQuality(option.preference) },
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (isRecommended) {
+                        BlushPink.copy(alpha = 0.14f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
+                    border = BorderStroke(
+                        width = if (isRecommended) 1.2.dp else 1.dp,
+                        color = if (isRecommended) BlushPink.copy(alpha = 0.72f) else MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("download_quality_option_${option.preference.name.lowercase()}"),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = option.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isRecommended) BlushPink else MaterialTheme.colorScheme.onSurface,
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (isRecommended) BlushPink.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainer,
+                                ) {
+                                    Text(
+                                        text = option.badge,
+                                        style = MonoBadgeStyle,
+                                        color = if (isRecommended) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = option.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            imageVector = AppIcons.Download,
+                            contentDescription = "下载 ${option.title}",
+                            tint = if (isRecommended) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
                     }
                 }
             }

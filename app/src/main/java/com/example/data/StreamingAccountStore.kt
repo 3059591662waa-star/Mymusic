@@ -24,6 +24,7 @@ class StreamingAccountStore(private val context: Context) {
     private fun keyRefresh(p: MusicPlatform) = stringPreferencesKey("${p.name}_refresh")
     private fun keySyncedAt(p: MusicPlatform) = longPreferencesKey("${p.name}_synced_at")
     private fun keyFavCount(p: MusicPlatform) = intPreferencesKey("${p.name}_fav_count")
+    private fun keyExpired(p: MusicPlatform) = booleanPreferencesKey("${p.name}_expired")
 
     val sessions: Flow<Map<MusicPlatform, PlatformAccountSession>> =
         context.streamingAccountsDataStore.data.map { prefs ->
@@ -48,6 +49,7 @@ class StreamingAccountStore(private val context: Context) {
             prefs[keyRefresh(p)] = session.refreshToken
             prefs[keySyncedAt(p)] = session.lastSyncedAtMs
             prefs[keyFavCount(p)] = session.syncedFavoriteCount
+            prefs[keyExpired(p)] = session.isSessionExpired
         }
     }
 
@@ -55,6 +57,13 @@ class StreamingAccountStore(private val context: Context) {
         context.streamingAccountsDataStore.edit { prefs ->
             prefs[keyFavCount(platform)] = count
             prefs[keySyncedAt(platform)] = System.currentTimeMillis()
+            prefs[keyExpired(platform)] = false
+        }
+    }
+
+    suspend fun updateSessionExpiry(platform: MusicPlatform, expired: Boolean) {
+        context.streamingAccountsDataStore.edit { prefs ->
+            prefs[keyExpired(platform)] = expired
         }
     }
 
@@ -68,6 +77,7 @@ class StreamingAccountStore(private val context: Context) {
             prefs.remove(keyRefresh(platform))
             prefs.remove(keySyncedAt(platform))
             prefs.remove(keyFavCount(platform))
+            prefs.remove(keyExpired(platform))
         }
     }
 
@@ -82,6 +92,7 @@ class StreamingAccountStore(private val context: Context) {
             refreshToken = prefs[keyRefresh(p)] ?: "",
             lastSyncedAtMs = prefs[keySyncedAt(p)] ?: 0L,
             syncedFavoriteCount = prefs[keyFavCount(p)] ?: 0,
+            isSessionExpired = prefs[keyExpired(p)] ?: false,
         )
     }
 }

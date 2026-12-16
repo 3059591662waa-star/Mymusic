@@ -3,8 +3,6 @@
     <string name="nav_home">首页</string>
     <string name="nav_search">搜索</string>
     <string name="nav_mine">我的</string>
-    <string name="nav_library">本地音乐</string>
-    <string name="nav_queue">队列</string>
     <string name="action_import_files">导入音频文件</string>
     <string name="action_import_folder">扫描文件夹</string>
     <string name="action_play">播放</string>
@@ -20,9 +18,7 @@
     <string name="action_back">返回</string>
     <string name="action_clear_queue">清空队列</string>
     <string name="empty_library_title">暂无本地音频</string>
-    <string name="empty_library_subtitle">支持导入 MP3、FLAC、WAV、AAC、M4A、OGG、OPUS、DSF、DFF 等常见及高解析无损音频，或扫描整个音乐文件夹。</string>
     <string name="empty_queue_title">播放队列为空</string>
-    <string name="empty_queue_subtitle">请从本地音乐中选择任意歌曲开始高解析播放。</string>
     <string name="search_placeholder">搜索歌曲、歌手或专辑</string>
     <string name="cd_album_art">专辑封面</string>
     <string name="cd_hero_banner">我的音乐横幅</string>

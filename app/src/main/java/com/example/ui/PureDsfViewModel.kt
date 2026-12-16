@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
 import com.example.data.ChartGridItem
 import com.example.data.DsfLibraryRepository
+import com.example.data.DsfLyricsDao
 import com.example.data.DsfTrackEntity
 import com.example.data.DspPreferencesRepository
 import com.example.data.FavoritePlaylistCard
@@ -44,6 +45,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChangedBy
+import java.util.Locale
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -84,11 +87,9 @@ data class LibraryUiState(
 
 data class OnlineSearchUiState(
     val query: String = "",
-    val selectedPlatform: MusicPlatform? = null, // null = 全平台
-    val localOnly: Boolean = false,
+    val selectedPlatform: MusicPlatform = MusicPlatform.NETEASE,
     val isSearching: Boolean = false,
     val onlineResults: List<OnlineTrackItem> = emptyList(),
-    val localResults: List<DsfTrackEntity> = emptyList(),
     val recentQueries: List<String> = emptyList(),
     val hasSearched: Boolean = false,
 )
@@ -123,6 +124,7 @@ private data class LibraryControlsState(
 
 class PureDsfViewModel(
     private val libraryRepository: DsfLibraryRepository,
+    private val lyricsDao: DsfLyricsDao,
     private val dspPreferences: DspPreferencesRepository,
     private val lyricsRepository: LyricsRepository,
     private val streamingRepository: StreamingPlatformRepository,
@@ -165,6 +167,12 @@ class PureDsfViewModel(
     private val _downloadingTrackIds = MutableStateFlow<Set<String>>(emptySet())
     val downloadingTrackIds: StateFlow<Set<String>> = _downloadingTrackIds.asStateFlow()
 
+    private val _pendingDownloadTrack = MutableStateFlow<DsfTrackEntity?>(null)
+    val pendingDownloadTrack: StateFlow<DsfTrackEntity?> = _pendingDownloadTrack.asStateFlow()
+
+    private val _minePlaylistSearchQuery = MutableStateFlow("")
+    val minePlaylistSearchQuery: StateFlow<String> = _minePlaylistSearchQuery.asStateFlow()
+
     private val _syncedPlaylistTracksCache = MutableStateFlow<Map<String, List<DsfTrackEntity>>>(emptyMap())
     private val _loadingPlaylistId = MutableStateFlow<String?>(null)
     val loadingPlaylistId: StateFlow<String?> = _loadingPlaylistId.asStateFlow()
@@ -184,6 +192,15 @@ class PureDsfViewModel(
 
     private val _inspectedTrack = MutableStateFlow<DsfTrackEntity?>(null)
     val inspectedTrack: StateFlow<DsfTrackEntity?> = _inspectedTrack.asStateFlow()
+
+    private val _cacheSizeBytes = MutableStateFlow(0L)
+    val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
+
+    private val _expiredPlatformsPrompt = MutableStateFlow<List<MusicPlatform>>(emptyList())
+    val expiredPlatformsPrompt: StateFlow<List<MusicPlatform>> = _expiredPlatformsPrompt.asStateFlow()
+
+    private val _isRefreshingMine = MutableStateFlow(false)
+    val isRefreshingMine: StateFlow<Boolean> = _isRefreshingMine.asStateFlow()
 
     private var homeRefreshSeed = 0
     private var lyricsFetchJob: Job? = null
@@ -259,7 +276,7 @@ class PureDsfViewModel(
                 FavoritePlaylistCard(
                     id = LOCAL_MUSIC_CARD_ID,
                     title = "本地音乐",
-                    subtitle = "本地曲库与已下载歌曲 · ${localTracks.size} 首",
+                    subtitle = "${localTracks.size} 首",
                     coverUrl = localTracks.firstNotNullOfOrNull { it.artworkPath },
                     trackCount = localTracks.size,
                     isCustom = false,
@@ -272,7 +289,7 @@ class PureDsfViewModel(
                 FavoritePlaylistCard(
                     id = LIKED_MUSIC_CARD_ID,
                     title = "我喜欢的音乐",
-                    subtitle = "仅展示主动红心收藏的曲目 · ${allFavTracks.size} 首",
+                    subtitle = "${allFavTracks.size} 首",
                     coverUrl = allFavTracks.firstNotNullOfOrNull { it.artworkPath },
                     trackCount = allFavTracks.size,
                     isCustom = false,
@@ -289,7 +306,7 @@ class PureDsfViewModel(
                     FavoritePlaylistCard(
                         id = custom.id,
                         title = custom.title,
-                        subtitle = custom.description.ifBlank { "自建收藏歌单 · ${resolvedTracks.size} 首" },
+                        subtitle = custom.description.ifBlank { "${resolvedTracks.size} 首" },
                         coverUrl = resolvedTracks.firstNotNullOfOrNull { it.artworkPath },
                         trackCount = resolvedTracks.size,
                         isCustom = true,
@@ -307,7 +324,7 @@ class PureDsfViewModel(
                     FavoritePlaylistCard(
                         id = cardId,
                         title = pl.title,
-                        subtitle = "${pl.platform.displayName} · ${pl.subtitle}",
+                        subtitle = pl.platform.displayName,
                         coverUrl = pl.coverUrl ?: cachedTracks.firstNotNullOfOrNull { it.artworkPath },
                         trackCount = maxOf(pl.trackCount, cachedTracks.size),
                         isCustom = false,
@@ -400,9 +417,23 @@ class PureDsfViewModel(
         initialValue = EqualizerSettings(),
     )
 
+    val desktopLyricsEnabled: StateFlow<Boolean> = dspPreferences.desktopLyricsEnabled.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = false,
+    )
+
+    val desktopLyricsLocked: StateFlow<Boolean> = dspPreferences.desktopLyricsLocked.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = false,
+    )
+
     init {
         refreshHomeFeed(null, advanceSeed = false)
         refreshSearchDiscoverBoards()
+        refreshCacheSize()
+        validateAllPlatformSessions(showPromptOnExpire = true, showValidFeedback = false)
         viewModelScope.launch {
             playerEngine.state
                 .distinctUntilChangedBy { it.currentTrack?.uriString }
@@ -483,10 +514,6 @@ class PureDsfViewModel(
 
     fun clearStatusMessage() {
         controls.update { it.copy(statusMessage = null) }
-    }
-
-    fun showStatusMessage(message: String) {
-        controls.update { it.copy(statusMessage = message) }
     }
 
     fun importFiles(uris: List<Uri>, autoPlayFirst: Boolean = false) {
@@ -594,19 +621,44 @@ class PureDsfViewModel(
         }
         val trackKey = trackDownloadKey(track)
         if (_downloadingTrackIds.value.contains(trackKey)) return
+        _pendingDownloadTrack.value = track
+    }
+
+    fun dismissDownloadQualityPicker() {
+        _pendingDownloadTrack.value = null
+    }
+
+    fun confirmDownloadTrack(
+        track: DsfTrackEntity,
+        qualityPreference: PlaybackQualityPreference,
+    ) {
+        _pendingDownloadTrack.value = null
+        if (track.uriString.startsWith("file://") || track.uriString.startsWith("content://")) {
+            controls.update { it.copy(statusMessage = "「${track.title}」已在本地音乐中。") }
+            return
+        }
+        val trackKey = trackDownloadKey(track)
+        if (_downloadingTrackIds.value.contains(trackKey)) return
 
         viewModelScope.launch {
             _downloadingTrackIds.update { it + trackKey }
-            controls.update { it.copy(statusMessage = "正在缓存下载「${track.title}」...") }
+            controls.update {
+                it.copy(statusMessage = "正在按「${qualityPreference.label}」下载「${track.title}」...")
+            }
             runCatching {
-                val resolved = streamingRepository.resolvePlayableStream(track, playbackQuality.value)
+                val resolved = streamingRepository.resolvePlayableStream(track, qualityPreference)
                 libraryRepository.downloadOnlineTrack(
                     track = track,
                     resolved = resolved,
                     httpClient = streamingRepository.sharedHttpClient,
                 )
-            }.onSuccess {
-                controls.update { it.copy(statusMessage = "「${track.title}」下载完成，已加入「本地音乐」。") }
+                resolved
+            }.onSuccess { resolved ->
+                refreshCacheSize()
+                val qTag = resolved.qualityLabel.ifBlank { qualityPreference.label }
+                controls.update {
+                    it.copy(statusMessage = "「${track.title}」($qTag) 下载完成，已加入「本地音乐」。")
+                }
             }.onFailure { err ->
                 controls.update {
                     it.copy(statusMessage = "下载失败：${err.message ?: "无法获取可下载音源"}")
@@ -688,7 +740,55 @@ class PureDsfViewModel(
     fun setPlaybackQuality(quality: PlaybackQualityPreference) {
         viewModelScope.launch {
             dspPreferences.setPlaybackQuality(quality)
-            controls.update { it.copy(statusMessage = "播放音质已切换为「${quality.label}」。") }
+            val suffix = if (playerState.value.currentTrack != null) "，正在重新加载音源..." else "。"
+            controls.update { it.copy(statusMessage = "播放音质已切换为「${quality.label}」$suffix") }
+        }
+    }
+
+    fun setDesktopLyricsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            dspPreferences.setDesktopLyricsEnabled(enabled)
+            controls.update {
+                it.copy(
+                    statusMessage = if (enabled) "已开启桌面歌词悬浮窗" else "已关闭桌面歌词",
+                )
+            }
+        }
+    }
+
+    fun setDesktopLyricsLocked(locked: Boolean) {
+        viewModelScope.launch {
+            dspPreferences.setDesktopLyricsLocked(locked)
+            controls.update {
+                it.copy(
+                    statusMessage = if (locked) {
+                        "桌面歌词已锁定：仅显示纯字幕且不可点击移动"
+                    } else {
+                        "桌面歌词已解锁：可拖动位置或点击关闭"
+                    },
+                )
+            }
+        }
+    }
+
+    fun refreshCacheSize() {
+        viewModelScope.launch {
+            _cacheSizeBytes.value = libraryRepository.calculateAppCacheBytes()
+        }
+    }
+
+    fun clearAppCache() {
+        viewModelScope.launch {
+            val freed = libraryRepository.clearAppCache(lyricsDao)
+            _cacheSizeBytes.value = libraryRepository.calculateAppCacheBytes()
+            val formatted = when {
+                freed >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", freed / (1024.0 * 1024.0))
+                freed >= 1024L -> String.format(Locale.US, "%.1f KB", freed / 1024.0)
+                else -> "$freed B"
+            }
+            controls.update {
+                it.copy(statusMessage = "已清理应用缓存（释放 $formatted），已下载的本地歌曲已保留。")
+            }
         }
     }
 
@@ -797,8 +897,69 @@ class PureDsfViewModel(
         }
     }
 
-    fun hasAppleDeveloperTokenConfigured(): Boolean =
-        streamingRepository.hasAppleDeveloperTokenConfigured()
+    fun dismissExpiredPlatformPrompt() {
+        _expiredPlatformsPrompt.value = emptyList()
+    }
+
+    fun validateAllPlatformSessions(
+        showPromptOnExpire: Boolean = true,
+        showValidFeedback: Boolean = true,
+    ) {
+        viewModelScope.launch {
+            val loggedIn = streamingRepository.accountSessions.first().values.filter { it.isLoggedIn }
+            if (loggedIn.isEmpty()) {
+                if (showValidFeedback) {
+                    controls.update { it.copy(statusMessage = "当前暂无已绑定的音乐平台账号。") }
+                }
+                return@launch
+            }
+            val expired = streamingRepository.validateAllLoggedInSessions()
+            if (expired.isNotEmpty() && showPromptOnExpire) {
+                _expiredPlatformsPrompt.value = expired
+            } else if (showValidFeedback && expired.isEmpty()) {
+                controls.update { it.copy(statusMessage = "所有已绑定平台登录凭证均有效。") }
+            }
+        }
+    }
+
+    fun refreshMinePlaylists() {
+        if (_isRefreshingMine.value) return
+        viewModelScope.launch {
+            _isRefreshingMine.value = true
+            runCatching {
+                val expired = streamingRepository.validateAllLoggedInSessions()
+                val sessions = streamingRepository.accountSessions.first()
+                var totalSynced = 0
+                MusicPlatform.entries.forEach { platform ->
+                    val s = sessions[platform]
+                    if (s != null && s.isLoggedIn && platform !in expired) {
+                        streamingRepository.syncPlatformFavorites(platform)
+                            .onSuccess { totalSynced += it }
+                    }
+                }
+                _syncedPlaylistTracksCache.value = emptyMap()
+                if (expired.isNotEmpty()) {
+                    _expiredPlatformsPrompt.value = expired
+                } else {
+                    val loggedCount = sessions.values.count { it.isLoggedIn }
+                    controls.update {
+                        it.copy(
+                            statusMessage = if (loggedCount > 0) {
+                                "歌单已更新，共同步 $totalSynced 个平台自定义歌单。"
+                            } else {
+                                "本地歌单列表已刷新。"
+                            },
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                controls.update {
+                    it.copy(statusMessage = "刷新歌单失败：${err.message ?: "请检查网络"}")
+                }
+            }
+            _isRefreshingMine.value = false
+        }
+    }
 
     fun completeWebLogin(platform: MusicPlatform, cookiesOrToken: String) {
         viewModelScope.launch {
@@ -1083,24 +1244,23 @@ class PureDsfViewModel(
         playerEngine.playQueue(finalQueue, 0)
     }
 
+    fun updateMinePlaylistSearchQuery(query: String) {
+        _minePlaylistSearchQuery.value = query
+    }
+
     fun updateSearchQueryOnline(query: String) {
-        val localMatches = if (query.isBlank()) emptyList() else filterLocalTracks(query)
         _onlineSearchState.update {
             it.copy(
                 query = query,
-                localResults = localMatches,
                 hasSearched = if (query.isBlank()) false else it.hasSearched,
                 onlineResults = if (query.isBlank()) emptyList() else it.onlineResults,
             )
         }
     }
 
-    fun selectSearchPlatform(platform: MusicPlatform?, localOnly: Boolean = false) {
+    fun selectSearchPlatform(platform: MusicPlatform) {
         _onlineSearchState.update {
-            it.copy(
-                selectedPlatform = platform,
-                localOnly = localOnly,
-            )
+            it.copy(selectedPlatform = platform)
         }
         val currentQuery = _onlineSearchState.value.query.trim()
         if (currentQuery.isNotBlank()) {
@@ -1114,22 +1274,6 @@ class PureDsfViewModel(
 
         val currentState = _onlineSearchState.value
         val updatedRecent = (listOf(trimmed) + currentState.recentQueries.filterNot { it == trimmed }).take(10)
-        val localMatches = filterLocalTracks(trimmed)
-
-        if (currentState.localOnly) {
-            searchJob?.cancel()
-            _onlineSearchState.update {
-                it.copy(
-                    query = trimmed,
-                    recentQueries = updatedRecent,
-                    localResults = localMatches,
-                    onlineResults = emptyList(),
-                    isSearching = false,
-                    hasSearched = true,
-                )
-            }
-            return
-        }
 
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
@@ -1137,7 +1281,6 @@ class PureDsfViewModel(
                 it.copy(
                     query = trimmed,
                     recentQueries = updatedRecent,
-                    localResults = localMatches,
                     isSearching = true,
                     hasSearched = true,
                 )
@@ -1146,7 +1289,6 @@ class PureDsfViewModel(
             _onlineSearchState.update {
                 it.copy(
                     onlineResults = online,
-                    localResults = filterLocalTracks(trimmed),
                     isSearching = false,
                     hasSearched = true,
                 )
@@ -1255,6 +1397,7 @@ class PureDsfViewModel(
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     return PureDsfViewModel(
                         libraryRepository = container.libraryRepository,
+                        lyricsDao = container.lyricsDao,
                         dspPreferences = container.dspPreferences,
                         lyricsRepository = container.lyricsRepository,
                         streamingRepository = container.streamingRepository,

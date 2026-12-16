@@ -1353,12 +1353,14 @@ class DsfPlayerEngine(
     ): File? {
         return runCatching {
             val cacheDir = File(context.cacheDir, "stream_cache").apply { mkdirs() }
-            val digest = MessageDigest.getInstance("SHA-1").digest(url.toByteArray())
+            val cacheSeed = "${activePlaybackQuality.name}:$url"
+            val digest = MessageDigest.getInstance("SHA-1").digest(cacheSeed.toByteArray())
             val key = digest.joinToString("") { "%02x".format(it) }
             val outFile = File(cacheDir, "$key.tmp")
             if (outFile.exists() && outFile.length() > 16 * 1024L) {
                 return@runCatching outFile
             }
+            val partFile = File(cacheDir, "$key.part")
             val reqBuilder = Request.Builder().url(url)
             headers.forEach { (k, v) -> reqBuilder.header(k, v) }
             streamingRepository.sharedHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
@@ -1366,9 +1368,18 @@ class DsfPlayerEngine(
                 val ct = resp.header("Content-Type").orEmpty().lowercase()
                 if (ct.contains("text/html") || ct.contains("application/json")) return@runCatching null
                 val body = resp.body ?: return@runCatching null
-                FileOutputStream(outFile).use { fos ->
+                FileOutputStream(partFile).use { fos ->
                     body.byteStream().copyTo(fos, bufferSize = 16 * 1024)
                 }
+            }
+            if (!partFile.exists() || partFile.length() <= 1024L) {
+                partFile.delete()
+                return@runCatching null
+            }
+            if (outFile.exists()) outFile.delete()
+            if (!partFile.renameTo(outFile)) {
+                partFile.copyTo(outFile, overwrite = true)
+                partFile.delete()
             }
             // Purge oldest cached tracks if cache exceeds 80 MB
             val all = cacheDir.listFiles()?.sortedBy { it.lastModified() }.orEmpty()

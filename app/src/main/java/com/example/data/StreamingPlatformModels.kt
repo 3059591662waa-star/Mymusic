@@ -24,7 +24,7 @@ enum class MusicPlatform(
         accentColor = Color(0xFFFA243C),
         loginUrl = "https://music.apple.com/cn",
         cookieDomainHint = "music.apple.com",
-        description = "MusicKit 授权同步 Apple 资料库与歌单",
+        description = "网页登录后自动同步资料库与自定义歌单",
     ),
     QQ_MUSIC(
         displayName = "QQ音乐",
@@ -62,6 +62,7 @@ data class PlatformAccountSession(
     val refreshToken: String = "",
     val lastSyncedAtMs: Long = 0L,
     val syncedFavoriteCount: Int = 0,
+    val isSessionExpired: Boolean = false,
 )
 
 data class OnlineTrackItem(
@@ -239,6 +240,7 @@ data class SearchDiscoverState(
     val isLoading: Boolean = false,
     val globalCharts: List<ChartGridItem> = emptyList(),
     val languageGenres: List<ChartGridItem> = emptyList(),
+    val platformCharts: List<PlatformQuickPlaylist> = emptyList(),
     val errorMessage: String? = null,
 )
 
@@ -251,4 +253,148 @@ data class PlatformQuickPlaylist(
     val platform: MusicPlatform,
     val tracks: List<OnlineTrackItem> = emptyList(),
 )
+
+data class PlatformDownloadQualityOption(
+    val preference: com.example.dsf.PlaybackQualityPreference,
+    val title: String,
+    val badge: String,
+    val subtitle: String,
+)
+
+fun downloadQualityOptionsForPlatform(platform: MusicPlatform?): List<PlatformDownloadQualityOption> {
+    return when (platform) {
+        MusicPlatform.NETEASE -> listOf(
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.MASTER,
+                title = "超清母带 / Hi-Res",
+                badge = "HR",
+                subtitle = "优先下载母带或 Hi-Res 最高规格无损 FLAC",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.LOSSLESS,
+                title = "SQ 无损音质",
+                badge = "FLAC",
+                subtitle = "CD 级无损 FLAC（16-bit / 44.1kHz+）",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.HIGH,
+                title = "极高音质",
+                badge = "320K",
+                subtitle = "320 kbps 高码率 MP3 音频",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.STANDARD,
+                title = "标准音质",
+                badge = "128K",
+                subtitle = "128 kbps 省流 MP3 音频",
+            ),
+        )
+
+        MusicPlatform.QQ_MUSIC -> listOf(
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.LOSSLESS,
+                title = "SQ 无损音质",
+                badge = "FLAC",
+                subtitle = "F000 无损 FLAC / APE（需对应会员权限）",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.HIGH,
+                title = "HQ 高品质",
+                badge = "320K",
+                subtitle = "M800 320 kbps 高品质 MP3",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.STANDARD,
+                title = "标准音质",
+                badge = "128K",
+                subtitle = "M500 MP3 / AAC 标准压缩音频",
+            ),
+        )
+
+        MusicPlatform.KUGOU -> listOf(
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.LOSSLESS,
+                title = "SQ 无损音质",
+                badge = "FLAC",
+                subtitle = "无损 FLAC 原声文件（视曲目版权可用性）",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.HIGH,
+                title = "高品质",
+                badge = "320K",
+                subtitle = "320 kbps 高码率 MP3 音频",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.STANDARD,
+                title = "标准音质",
+                badge = "128K",
+                subtitle = "128 kbps 标准 MP3 音频",
+            ),
+        )
+
+        MusicPlatform.APPLE_MUSIC -> listOf(
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.LOSSLESS,
+                title = "高解析无损优先",
+                badge = "ALAC/SQ",
+                subtitle = "优先匹配无损音源，试听曲目自动回退 AAC",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.HIGH,
+                title = "Apple AAC 256k",
+                badge = "M4A",
+                subtitle = "256 kbps AAC M4A 高品质试听与下载",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.STANDARD,
+                title = "标准流畅",
+                badge = "STD",
+                subtitle = "标准压缩 M4A 音频，节省空间",
+            ),
+        )
+
+        MusicPlatform.SODA -> listOf(
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.LOSSLESS,
+                title = "无损 FLAC",
+                badge = "FLAC",
+                subtitle = "通过 qishui-api / 匹配源获取无损音轨",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.HIGH,
+                title = "极高音质",
+                badge = "320K",
+                subtitle = "320 kbps 高码率流媒体音轨",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.STANDARD,
+                title = "标准音质",
+                badge = "128K",
+                subtitle = "128 kbps 标准压缩音频",
+            ),
+        )
+
+        null -> listOf(
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.LOSSLESS,
+                title = "SQ 无损音质",
+                badge = "FLAC",
+                subtitle = "无损 FLAC 原声文件",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.HIGH,
+                title = "极高 320k",
+                badge = "320K",
+                subtitle = "320 kbps 高码率音频",
+            ),
+            PlatformDownloadQualityOption(
+                preference = com.example.dsf.PlaybackQualityPreference.STANDARD,
+                title = "标准 128k",
+                badge = "128K",
+                subtitle = "128 kbps 标准音频",
+            ),
+        )
+    }
+}
+
 

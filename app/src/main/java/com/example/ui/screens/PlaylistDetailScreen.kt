@@ -207,10 +207,10 @@ fun PlaylistDetailScreen(
                                     }
                                 }
                                 Text(
-                                    text = playlist.subtitle,
+                                    text = "${playlist.trackCount} 首",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
+                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -296,11 +296,6 @@ fun PlaylistDetailScreen(
                                 text = "该歌单暂无歌曲",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = "可在首页、搜索点击红心收藏，或在播放详情页将歌曲添加到此歌单。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }

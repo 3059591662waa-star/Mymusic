@@ -9,13 +9,15 @@ import com.example.data.PureDsfDatabase
 import com.example.data.StreamingAccountStore
 import com.example.data.StreamingPlatformRepository
 import com.example.data.UserPlaylistStore
+import com.example.player.DesktopLyricsOverlayManager
 import com.example.player.DsfPlayerEngine
 
 class AppContainer(context: Context) {
     private val database = PureDsfDatabase.getInstance(context)
+    val lyricsDao = database.lyricsDao()
     val dspPreferences = DspPreferencesRepository(context)
     val libraryRepository = DsfLibraryRepository(context, database.trackDao())
-    val lyricsRepository = LyricsRepository(database.lyricsDao())
+    val lyricsRepository = LyricsRepository(lyricsDao)
     val streamingAccountStore = StreamingAccountStore(context)
     val userPlaylistStore = UserPlaylistStore(context)
     val streamingRepository = StreamingPlatformRepository(
@@ -23,6 +25,7 @@ class AppContainer(context: Context) {
         platformFavoriteDao = database.platformFavoriteDao(),
         userPlaylistStore = userPlaylistStore,
     )
+    val overlayManager = DesktopLyricsOverlayManager(context)
     val playerEngine = DsfPlayerEngine(
         context = context,
         libraryRepository = libraryRepository,

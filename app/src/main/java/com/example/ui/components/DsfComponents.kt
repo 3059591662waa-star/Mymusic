@@ -1,10 +1,7 @@
 package com.example.ui.components
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,7 +20,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -46,11 +42,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -94,15 +87,21 @@ fun DsfArtwork(
     cornerRadius: Dp = 14.dp,
     highlightBorder: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = if (cornerRadius <= 0.dp) RectangleShape else RoundedCornerShape(cornerRadius)
     val borderColor = if (highlightBorder) BlushPink else MaterialTheme.colorScheme.outlineVariant
     Box(
         modifier = modifier
             .clip(shape)
-            .border(
-                width = if (highlightBorder) 1.5.dp else 1.dp,
-                color = borderColor,
-                shape = shape,
+            .then(
+                if (highlightBorder || cornerRadius > 0.dp) {
+                    Modifier.border(
+                        width = if (highlightBorder) 1.5.dp else 1.dp,
+                        color = borderColor,
+                        shape = shape,
+                    )
+                } else {
+                    Modifier
+                },
             )
             .background(MaterialTheme.colorScheme.surfaceContainerHigh),
         contentAlignment = Alignment.Center,
@@ -175,122 +174,6 @@ fun DsdRateBadge(
 }
 
 @Composable
-fun LiveWaveformVisualizer(
-    levels: List<Float>,
-    isPlaying: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    val primaryColor = BlushPink
-    val secondaryColor = SignalTeal
-    val mutedColor = MaterialTheme.colorScheme.outlineVariant
-
-    Canvas(modifier = modifier) {
-        val count = levels.size.coerceAtLeast(1)
-        val totalWidth = size.width
-        val totalHeight = size.height
-        val slotWidth = totalWidth / count
-        val barWidth = (slotWidth * 0.56f).coerceAtLeast(3.dp.toPx())
-        val centerY = totalHeight / 2f
-
-        for (i in 0 until count) {
-            val rawLevel = if (isPlaying) levels[i].coerceIn(0.06f, 1f) else 0.08f
-            val barHeight = (rawLevel * totalHeight * 0.88f).coerceAtLeast(4.dp.toPx())
-            val x = i * slotWidth + (slotWidth - barWidth) / 2f
-            val y = centerY - barHeight / 2f
-
-            val brush = if (isPlaying) {
-                Brush.verticalGradient(
-                    colors = listOf(primaryColor, secondaryColor.copy(alpha = 0.85f), primaryColor),
-                    startY = y,
-                    endY = y + barHeight,
-                )
-            } else {
-                Brush.verticalGradient(colors = listOf(mutedColor, mutedColor))
-            }
-
-            drawRoundRect(
-                brush = brush,
-                topLeft = Offset(x, y),
-                size = Size(barWidth, barHeight),
-                cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f),
-            )
-        }
-    }
-}
-
-@Composable
-fun StereoVuMeter(
-    peakDbLeft: Float,
-    peakDbRight: Float,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        VuChannelRow(channel = "L", db = peakDbLeft)
-        VuChannelRow(channel = "R", db = peakDbRight)
-    }
-}
-
-@Composable
-private fun VuChannelRow(channel: String, db: Float) {
-    val normalized = ((db + 60f) / 60f).coerceIn(0f, 1f)
-    val animated by animateFloatAsState(
-        targetValue = normalized,
-        animationSpec = tween(durationMillis = 70),
-        label = "vu_$channel",
-    )
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text(
-            text = channel,
-            style = MonoBadgeStyle,
-            color = BlushPink,
-            modifier = Modifier.width(14.dp),
-        )
-        Canvas(
-            modifier = Modifier
-                .weight(1f)
-                .height(10.dp)
-                .clip(RoundedCornerShape(5.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-        ) {
-            val segments = 24
-            val gap = 2.dp.toPx()
-            val segW = (size.width - gap * (segments - 1)) / segments
-            val activeSegs = (animated * segments).toInt()
-            for (i in 0 until segments) {
-                val color = when {
-                    i >= activeSegs -> Color.Transparent
-                    i >= segments - 3 -> Color(0xFFFF5A79)
-                    i >= segments - 7 -> SignalTeal
-                    else -> BlushPink
-                }
-                if (color != Color.Transparent) {
-                    drawRoundRect(
-                        color = color,
-                        topLeft = Offset(i * (segW + gap), 0f),
-                        size = Size(segW, size.height),
-                        cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
-                    )
-                }
-            }
-        }
-        Text(
-            text = if (db <= -59f) "-∞ dB" else String.format(Locale.US, "%+.0f dB", db),
-            style = MonoTimeStyle,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(56.dp),
-        )
-    }
-}
-
-@Composable
 fun MiniPlayerBar(
     playerState: PlayerUiState,
     onExpand: () -> Unit,
@@ -308,34 +191,33 @@ fun MiniPlayerBar(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
             .testTag("mini_player_bar")
             .clickable(onClick = onExpand),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.45f)),
-        tonalElevation = 6.dp,
+        shape = RectangleShape,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 0.dp,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             LinearProgressIndicator(
                 progress = { progress },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(2.5.dp),
-                color = BlushPink,
-                trackColor = MaterialTheme.colorScheme.outlineVariant,
+                    .height(2.dp),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
             )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 DsfArtwork(
                     artworkPath = track.artworkPath,
                     modifier = Modifier.size(46.dp),
-                    cornerRadius = 10.dp,
-                    highlightBorder = playerState.isPlaying,
+                    cornerRadius = 0.dp,
+                    highlightBorder = false,
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -353,7 +235,7 @@ fun MiniPlayerBar(
                     ) {
                         DsdRateBadge(
                             label = track.dsdRateLabel,
-                            isSignalActive = playerState.isPlaying,
+                            isSignalActive = false,
                         )
                         Text(
                             text = track.artist,
@@ -368,9 +250,6 @@ fun MiniPlayerBar(
                     onClick = onTogglePlayPause,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(BlushPink)
                         .testTag("mini_player_play_pause"),
                 ) {
                     Icon(
@@ -378,10 +257,9 @@ fun MiniPlayerBar(
                         contentDescription = stringResource(
                             if (playerState.isPlaying) R.string.action_pause else R.string.action_play,
                         ),
-                        tint = Color(0xFF3E101D),
+                        tint = MaterialTheme.colorScheme.onSurface,
                     )
                 }
-                Spacer(modifier = Modifier.width(4.dp))
                 IconButton(
                     onClick = onSkipNext,
                     modifier = Modifier
@@ -399,6 +277,17 @@ fun MiniPlayerBar(
     }
 }
 
+fun dsfHeaderInspectorTitle(track: DsfTrackEntity): String {
+    val platformDisplayName = track.platformSource?.let { src ->
+        runCatching { com.example.data.MusicPlatform.valueOf(src).displayName }.getOrNull()
+    }
+    return when {
+        track.isDsd -> "DSD 容器二进制参数"
+        platformDisplayName != null -> "${platformDisplayName} 音频流参数"
+        else -> "音频格式与解码参数"
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DsfHeaderInspectorScreen(
@@ -412,13 +301,6 @@ fun DsfHeaderInspectorScreen(
     onBack: () -> Unit,
 ) {
     BackHandler { onBack() }
-
-    val platformDisplayName = track.platformSource?.let { src ->
-        runCatching { com.example.data.MusicPlatform.valueOf(src).displayName }.getOrNull()
-    }
-    val effectiveSampleRate = if (actualSampleRateHz > 0) actualSampleRateHz else track.samplingFrequencyHz
-    val effectiveBitrate = if (actualBitrateBps > 0) actualBitrateBps else track.bitrateBps
-    val effectiveMime = actualMime?.ifBlank { null } ?: track.mimeType
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -435,11 +317,7 @@ fun DsfHeaderInspectorScreen(
                 },
                 title = {
                     Text(
-                        text = when {
-                            track.isDsd -> "DSD 容器二进制参数"
-                            platformDisplayName != null -> "${platformDisplayName} 音频流参数"
-                            else -> "音频格式与解码参数"
-                        },
+                        text = dsfHeaderInspectorTitle(track),
                         style = MaterialTheme.typography.titleLarge,
                     )
                 },
@@ -449,72 +327,101 @@ fun DsfHeaderInspectorScreen(
             )
         },
     ) { innerPadding ->
-        Column(
+        DsfHeaderInspectorContent(
+            track = track,
+            outputPcmHz = outputPcmHz,
+            outputBitFormat = outputBitFormat,
+            streamQualityLabel = streamQualityLabel,
+            actualBitrateBps = actualBitrateBps,
+            actualSampleRateHz = actualSampleRateHz,
+            actualMime = actualMime,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                text = track.fileName,
-                style = MonoTimeStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        )
+    }
+}
 
-            if (track.isDsd) {
-                val containerName = if (track.containerFormat == "DFF") "Philips DSDIFF (.dff)" else "Sony DSF (.dsf)"
-                TelemetryRow("封装标准", "$containerName (${track.dsdRateLabel})")
-                TelemetryRow(
-                    "DSD 采样时钟",
-                    String.format(Locale.US, "%,d Hz (%.4f MHz)", track.samplingFrequencyHz, track.samplingFrequencyHz / 1_000_000.0),
-                )
-                TelemetryRow("位流编码顺序", if (track.bitsPerSample == 1) "1-bit LSB 优先" else "8-bit MSB 优先")
-                TelemetryRow("声道布局", "${track.channelCount} 声道 (${track.channelLabel})")
-                TelemetryRow(
-                    "块/交织结构",
-                    if (track.blockSizePerChannel > 1) "${track.blockSizePerChannel} 字节 / 声道" else "字节交替直通 (1 字节)",
-                )
-                TelemetryRow("总采样点数", String.format(Locale.US, "%,d / 声道", track.sampleCountPerChannel))
-                TelemetryRow("音频数据块", "${formatFileSize(track.dataByteSize)} (偏移 0x${track.dataOffset.toString(16).uppercase()})")
+@Composable
+fun DsfHeaderInspectorContent(
+    track: DsfTrackEntity,
+    outputPcmHz: Int,
+    outputBitFormat: OutputBitFormat,
+    streamQualityLabel: String? = null,
+    actualBitrateBps: Int = 0,
+    actualSampleRateHz: Int = 0,
+    actualMime: String? = null,
+    modifier: Modifier = Modifier,
+) {
+    val platformDisplayName = track.platformSource?.let { src ->
+        runCatching { com.example.data.MusicPlatform.valueOf(src).displayName }.getOrNull()
+    }
+    val effectiveSampleRate = if (actualSampleRateHz > 0) actualSampleRateHz else track.samplingFrequencyHz
+    val effectiveBitrate = if (actualBitrateBps > 0) actualBitrateBps else track.bitrateBps
+    val effectiveMime = actualMime?.ifBlank { null } ?: track.mimeType
+
+    Column(
+        modifier = modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = track.fileName,
+            style = MonoTimeStyle,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+        if (track.isDsd) {
+            val containerName = if (track.containerFormat == "DFF") "Philips DSDIFF (.dff)" else "Sony DSF (.dsf)"
+            TelemetryRow("封装标准", "$containerName (${track.dsdRateLabel})")
+            TelemetryRow(
+                "DSD 采样时钟",
+                String.format(Locale.US, "%,d Hz (%.4f MHz)", track.samplingFrequencyHz, track.samplingFrequencyHz / 1_000_000.0),
+            )
+            TelemetryRow("位流编码顺序", if (track.bitsPerSample == 1) "1-bit LSB 优先" else "8-bit MSB 优先")
+            TelemetryRow("声道布局", "${track.channelCount} 声道 (${track.channelLabel})")
+            TelemetryRow(
+                "块/交织结构",
+                if (track.blockSizePerChannel > 1) "${track.blockSizePerChannel} 字节 / 声道" else "字节交替直通 (1 字节)",
+            )
+            TelemetryRow("总采样点数", String.format(Locale.US, "%,d / 声道", track.sampleCountPerChannel))
+            TelemetryRow("音频数据块", "${formatFileSize(track.dataByteSize)} (偏移 0x${track.dataOffset.toString(16).uppercase()})")
+            TelemetryRow("文件总大小", formatFileSize(track.fileSizeBytes))
+            TelemetryRow("内嵌标签版本", track.id3Version ?: "无 ID3 标签 (使用文件名)")
+        } else {
+            if (platformDisplayName != null) {
+                TelemetryRow("所属音乐平台", platformDisplayName)
+            }
+            if (!streamQualityLabel.isNullOrBlank()) {
+                TelemetryRow("实测平台音质", streamQualityLabel)
+            }
+            TelemetryRow("音频封装", "${track.containerFormat} (${track.dsdRateLabel})")
+            TelemetryRow(
+                "原始采样率",
+                String.format(Locale.US, "%,d Hz (%.1f kHz)", effectiveSampleRate, effectiveSampleRate / 1000.0),
+            )
+            TelemetryRow(
+                "音频比特率",
+                when {
+                    effectiveBitrate > 0 -> "${effectiveBitrate / 1000} kbps"
+                    track.containerFormat in com.example.dsf.AudioFormatSupport.LOSSLESS_CONTAINERS -> "无损 / 变码率"
+                    else -> "平台动态码率流"
+                },
+            )
+            TelemetryRow("声道布局", "${track.channelCount} 声道 (${track.channelLabel})")
+            TelemetryRow("位深 / 采样精度", "${track.bitsPerSample}-bit")
+            TelemetryRow("MIME 编码", effectiveMime ?: "audio/*")
+            if (track.fileSizeBytes > 0L) {
                 TelemetryRow("文件总大小", formatFileSize(track.fileSizeBytes))
-                TelemetryRow("内嵌标签版本", track.id3Version ?: "无 ID3 标签 (使用文件名)")
-            } else {
-                if (platformDisplayName != null) {
-                    TelemetryRow("所属音乐平台", platformDisplayName)
-                }
-                if (!streamQualityLabel.isNullOrBlank()) {
-                    TelemetryRow("实测平台音质", streamQualityLabel)
-                }
-                TelemetryRow("音频封装", "${track.containerFormat} (${track.dsdRateLabel})")
-                TelemetryRow(
-                    "原始采样率",
-                    String.format(Locale.US, "%,d Hz (%.1f kHz)", effectiveSampleRate, effectiveSampleRate / 1000.0),
-                )
-                TelemetryRow(
-                    "音频比特率",
-                    when {
-                        effectiveBitrate > 0 -> "${effectiveBitrate / 1000} kbps"
-                        track.containerFormat in com.example.dsf.AudioFormatSupport.LOSSLESS_CONTAINERS -> "无损 / 变码率"
-                        else -> "平台动态码率流"
-                    },
-                )
-                TelemetryRow("声道布局", "${track.channelCount} 声道 (${track.channelLabel})")
-                TelemetryRow("位深 / 采样精度", "${track.bitsPerSample}-bit")
-                TelemetryRow("MIME 编码", effectiveMime ?: "audio/*")
-                if (track.fileSizeBytes > 0L) {
-                    TelemetryRow("文件总大小", formatFileSize(track.fileSizeBytes))
-                }
             }
-            if (outputPcmHz > 0) {
-                val bitLabel = if (outputBitFormat == OutputBitFormat.FLOAT_32) "32-bit 浮点" else "16-bit TPDF"
-                TelemetryRow(
-                    "当前解码输出",
-                    String.format(Locale.US, "%.1f kHz • %s", outputPcmHz / 1000.0, bitLabel),
-                )
-            }
+        }
+        if (outputPcmHz > 0) {
+            val bitLabel = if (outputBitFormat == OutputBitFormat.FLOAT_32) "32-bit 浮点" else "16-bit TPDF"
+            TelemetryRow(
+                "当前解码输出",
+                String.format(Locale.US, "%.1f kHz • %s", outputPcmHz / 1000.0, bitLabel),
+            )
         }
     }
 }

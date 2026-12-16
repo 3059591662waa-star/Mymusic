@@ -1,0 +1,28 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFF">
+    <!-- Left radical 讠 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M5.2,3.4L7.8,6.2L6.6,7.4L4.0,4.6z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3.2,9.2H7.6V17.4L9.7,15.5L10.6,16.9L7.4,19.8C6.6,20.5 6.0,20.1 6.0,19.1V10.8H3.2z" />
+    <!-- Right component 司 (clipped top-right so check badge sits cleanly at bottom-right) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.4,4.2H19.6V13.2H18.0V5.8H10.4z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.4,8.2H16.2V9.8H10.4z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.8,11.6H14.6V13.0H12.2V15.0H13.4V16.4H10.8z" />
+    <!-- Bottom-right check circle badge matching NetEase screenshot -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M18.0,14.0C15.8,14.0 14.0,15.8 14.0,18.0C14.0,20.2 15.8,22.0 18.0,22.0C20.2,22.0 22.0,20.2 22.0,18.0C22.0,15.8 20.2,14.0 18.0,14.0ZM17.3,20.1L15.4,18.2L16.3,17.3L17.3,18.3L19.7,15.9L20.6,16.8L17.3,20.1Z" />
+</vector>

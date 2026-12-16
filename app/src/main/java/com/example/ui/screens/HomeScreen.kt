@@ -24,9 +24,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -58,13 +59,13 @@ import com.example.ui.components.DsfArtwork
 import com.example.ui.theme.BlushPink
 import com.example.ui.theme.SignalTeal
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     homeFeedState: HomeFeedUiState,
     bookmarkedIds: Set<String>,
     downloadedKeys: Set<String>,
     downloadingIds: Set<String>,
-    onOpenSearch: () -> Unit,
     onRefreshFeed: () -> Unit,
     onOpenRadarPlaylist: (HomePlaylistCard) -> Unit,
     onPlayTrack: (OnlineTrackItem, List<OnlineTrackItem>) -> Unit,
@@ -73,54 +74,31 @@ fun HomeScreen(
     onPlayRoaming: () -> Unit,
     onPlayHeartbeat: () -> Unit,
 ) {
-    LazyColumn(
+    PullToRefreshBox(
+        isRefreshing = homeFeedState.isLoading,
+        onRefresh = onRefreshFeed,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
-        contentPadding = PaddingValues(bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        // 顶部栏：已移除左上角三条杠菜单，居中「推荐」，右侧搜索入口
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background),
+            contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+        // 顶部栏：简洁左上角「推荐」标题
         item {
-            Box(
+            Text(
+                text = "推荐",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onBackground,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Column(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = "推荐",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                    Box(
-                        modifier = Modifier
-                            .width(24.dp)
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(BlushPink),
-                    )
-                }
-
-                IconButton(
-                    onClick = onOpenSearch,
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .minimumInteractiveComponentSize()
-                        .testTag("home_search_shortcut"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Search,
-                        contentDescription = "搜索全网与本地音乐",
-                        tint = MaterialTheme.colorScheme.onBackground,
-                    )
-                }
-            }
+                    .padding(horizontal = 16.dp),
+            )
         }
 
         // 三大特色推荐大卡：每日推荐、漫游、心动模式
@@ -138,7 +116,6 @@ fun HomeScreen(
                 item {
                     HeroModeCard(
                         title = "每日推荐",
-                        subtitle = "今日限定好歌推荐",
                         coverUrl = dailyCover,
                         tintGradient = listOf(Color(0x33141118), Color(0xCC1A121C)),
                         testTag = "hero_daily_recommend",
@@ -156,7 +133,6 @@ fun HomeScreen(
                 item {
                     HeroModeCard(
                         title = "漫游",
-                        subtitle = "多样频道无限畅听",
                         coverUrl = roamCover,
                         tintGradient = listOf(Color(0x443B323A), Color(0xCC292329)),
                         testTag = "hero_roaming",
@@ -166,7 +142,6 @@ fun HomeScreen(
                 item {
                     HeroModeCard(
                         title = "心动模式",
-                        subtitle = "红心歌曲和相似推荐",
                         coverUrl = heartCover,
                         tintGradient = listOf(Color(0x444A1822), Color(0xD6320F17)),
                         testTag = "hero_heartbeat",
@@ -192,7 +167,7 @@ fun HomeScreen(
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "正在同步精选歌单与每日推荐...",
+                        text = "加载中...",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -380,12 +355,12 @@ fun HomeScreen(
             }
         }
     }
+    }
 }
 
 @Composable
 private fun HeroModeCard(
     title: String,
-    subtitle: String,
     coverUrl: String?,
     tintGradient: List<Color>,
     testTag: String,
@@ -429,23 +404,15 @@ private fun HeroModeCard(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    color = Color.White,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = subtitle,
-                    color = Color.White.copy(alpha = 0.86f),
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
             Icon(
                 imageVector = Icons.Filled.PlayArrow,
                 contentDescription = "播放$title",
@@ -552,15 +519,6 @@ private fun RadarPlaylistCardItem(
                 }
             }
         }
-
-        Text(
-            text = card.subtitle,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            lineHeight = 16.sp,
-        )
     }
 }
 

@@ -148,6 +148,9 @@ interface DsfLyricsDao {
 
     @Query("DELETE FROM track_lyrics WHERE trackUri = :trackUri")
     suspend fun deleteLyrics(trackUri: String)
+
+    @Query("DELETE FROM track_lyrics")
+    suspend fun deleteAll()
 }
 
 @Database(

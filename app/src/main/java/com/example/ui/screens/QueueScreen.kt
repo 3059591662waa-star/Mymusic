@@ -118,11 +118,6 @@ fun QueueScreen(
                             text = stringResource(R.string.empty_queue_title),
                             style = MaterialTheme.typography.titleLarge,
                         )
-                        Text(
-                            text = stringResource(R.string.empty_queue_subtitle),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
                 }
             }

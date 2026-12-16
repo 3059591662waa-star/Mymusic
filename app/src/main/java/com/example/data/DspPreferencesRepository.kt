@@ -52,6 +52,8 @@ class DspPreferencesRepository(private val context: Context) {
         val EQ_SPATIAL = floatPreferencesKey("eq_spatial")
         val REPEAT_MODE = stringPreferencesKey("repeat_mode")
         val SHUFFLE_ENABLED = booleanPreferencesKey("shuffle_enabled")
+        val DESKTOP_LYRICS_ENABLED = booleanPreferencesKey("desktop_lyrics_enabled")
+        val DESKTOP_LYRICS_LOCKED = booleanPreferencesKey("desktop_lyrics_locked")
     }
 
     val dspSettings: Flow<DspSettings> = context.dataStore.data.map { prefs ->
@@ -128,6 +130,14 @@ class DspPreferencesRepository(private val context: Context) {
         prefs[Keys.SHUFFLE_ENABLED] ?: false
     }
 
+    val desktopLyricsEnabled: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[Keys.DESKTOP_LYRICS_ENABLED] ?: false
+    }
+
+    val desktopLyricsLocked: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[Keys.DESKTOP_LYRICS_LOCKED] ?: false
+    }
+
     suspend fun setTargetSampleRate(setting: TargetSampleRateSetting) {
         context.dataStore.edit { it[Keys.TARGET_SAMPLE_RATE] = setting.name }
     }
@@ -199,5 +209,13 @@ class DspPreferencesRepository(private val context: Context) {
 
     suspend fun setShuffleEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.SHUFFLE_ENABLED] = enabled }
+    }
+
+    suspend fun setDesktopLyricsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.DESKTOP_LYRICS_ENABLED] = enabled }
+    }
+
+    suspend fun setDesktopLyricsLocked(locked: Boolean) {
+        context.dataStore.edit { it[Keys.DESKTOP_LYRICS_LOCKED] = locked }
     }
 }

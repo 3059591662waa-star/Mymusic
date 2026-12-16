@@ -23,13 +23,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -41,8 +39,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -83,7 +79,6 @@ import com.example.ui.theme.MonoTimeStyle
 fun LibraryScreen(
     libraryState: LibraryUiState,
     playerState: PlayerUiState,
-    onSearchChange: (String) -> Unit,
     onSelectFilter: (LibraryFilter) -> Unit,
     onSelectViewMode: (LibraryViewMode) -> Unit,
     onImportFiles: () -> Unit,
@@ -118,42 +113,6 @@ fun LibraryScreen(
                 )
             }
         } else {
-            item {
-                OutlinedTextField(
-                    value = libraryState.searchQuery,
-                    onValueChange = onSearchChange,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("library_search_input"),
-                    placeholder = { Text(stringResource(R.string.search_placeholder), maxLines = 1) },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Filled.Search,
-                            contentDescription = null,
-                            tint = BlushPink,
-                        )
-                    },
-                    trailingIcon = {
-                        if (libraryState.searchQuery.isNotEmpty()) {
-                            IconButton(
-                                onClick = { onSearchChange("") },
-                                modifier = Modifier.minimumInteractiveComponentSize(),
-                            ) {
-                                Icon(Icons.Filled.Close, contentDescription = "清除搜索")
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = BlushPink,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    ),
-                )
-            }
-
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
@@ -227,17 +186,12 @@ fun LibraryScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Search,
+                                imageVector = AppIcons.MusicNote,
                                 contentDescription = null,
                                 tint = BlushPink,
                                 modifier = Modifier.size(32.dp),
                             )
                             Text("未找到匹配的音频曲目", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "请尝试清空搜索关键词或切换音频格式筛选。",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                         }
                     }
                 }
@@ -326,11 +280,7 @@ private fun LibraryHeroHeader(
                             style = MaterialTheme.typography.headlineSmall,
                         )
                         Text(
-                            text = if (trackCount == 0) {
-                                "支持 MP3 / FLAC / WAV / AAC / OGG / DSF / DFF 与已下载曲目"
-                            } else {
-                                "已收录 $trackCount 首本地及已下载音频"
-                            },
+                            text = "$trackCount 首",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -419,11 +369,6 @@ private fun EmptyLibraryCard(
             Text(
                 text = stringResource(R.string.empty_library_title),
                 style = MaterialTheme.typography.titleLarge,
-            )
-            Text(
-                text = "可导入本机音频文件，或在搜索/首页点击下载按钮将线上歌曲保存至本地音乐。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.height(4.dp))
             Row(

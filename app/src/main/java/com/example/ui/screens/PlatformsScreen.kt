@@ -24,6 +24,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -54,6 +55,7 @@ fun PlatformsScreen(
     onSyncPlatform: (MusicPlatform) -> Unit,
     onLogoutPlatform: (MusicPlatform) -> Unit,
     onOpenPlatformPlaylists: (MusicPlatform) -> Unit = {},
+    onCheckSessionsValidity: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val loggedInSessions = remember(accountSessions) {
@@ -89,7 +91,7 @@ fun PlatformsScreen(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = primarySession?.displayName ?: "尚未绑定音乐平台账号",
+                            text = primarySession?.displayName ?: "未登录",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -97,12 +99,24 @@ fun PlatformsScreen(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "已连接 ${loggedInSessions.size} / ${MusicPlatform.entries.size} 个音乐平台 · 点击平台查看热歌歌单",
+                            text = "已连接 ${loggedInSessions.size}/${MusicPlatform.entries.size}",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (loggedInSessions.isNotEmpty()) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                    if (loggedInSessions.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = onCheckSessionsValidity,
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("check_platforms_validity_button"),
+                        ) {
+                            Text("检测有效性", style = MaterialTheme.typography.labelMedium, color = BlushPink)
+                        }
                     }
                 }
             }
@@ -114,7 +128,7 @@ fun PlatformsScreen(
                 platform = platform,
                 session = session,
                 onRowClick = {
-                    if (session.isLoggedIn) {
+                    if (session.isLoggedIn && !session.isSessionExpired) {
                         onOpenPlatformPlaylists(platform)
                     } else {
                         onLoginPlatform(platform)
@@ -161,12 +175,18 @@ private fun CompactPlatformRow(
     onSync: () -> Unit,
     onLogout: () -> Unit,
 ) {
+    val isExpired = session.isLoggedIn && session.isSessionExpired
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             width = 1.dp,
-            color = if (session.isLoggedIn) platform.accentColor.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant,
+            color = when {
+                isExpired -> Color(0xFFFF4757).copy(alpha = 0.65f)
+                session.isLoggedIn -> platform.accentColor.copy(alpha = 0.45f)
+                else -> MaterialTheme.colorScheme.outlineVariant
+            },
         ),
         modifier = Modifier.clickable(onClick = onRowClick),
     ) {
@@ -212,40 +232,60 @@ private fun CompactPlatformRow(
                             modifier = Modifier
                                 .size(7.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF2ED573)),
+                                .background(if (isExpired) Color(0xFFFF4757) else Color(0xFF2ED573)),
                         )
                     }
                 }
                 Text(
-                    text = if (session.isLoggedIn) {
-                        if (session.syncedFavoriteCount > 0) {
-                            "${session.displayName} · 已同步 ${session.syncedFavoriteCount} 个歌单"
+                    text = when {
+                        isExpired -> "登录已失效"
+                        session.isLoggedIn -> if (session.syncedFavoriteCount > 0) {
+                            "${session.displayName} · ${session.syncedFavoriteCount} 个歌单"
                         } else {
-                            "${session.displayName} · 点击右侧同步自定义歌单"
+                            session.displayName
                         }
-                    } else {
-                        "未登录 · 点击登录"
+                        else -> "未登录"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (isExpired) Color(0xFFFF6B81) else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
 
             if (session.isLoggedIn) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onSync,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("sync_platform_${platform.name.lowercase()}"),
-                    ) {
-                        Icon(
-                            imageVector = AppIcons.Sync,
-                            contentDescription = "同步${platform.displayName}自定义歌单",
-                            tint = BlushPink,
-                        )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (isExpired) {
+                        Button(
+                            onClick = onLogin,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFFFF4757),
+                                contentColor = Color.White,
+                            ),
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("relogin_platform_${platform.name.lowercase()}"),
+                        ) {
+                            Text("重新登录", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        IconButton(
+                            onClick = onSync,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("sync_platform_${platform.name.lowercase()}"),
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.Sync,
+                                contentDescription = "同步${platform.displayName}自定义歌单",
+                                tint = BlushPink,
+                            )
+                        }
                     }
                     IconButton(
                         onClick = onLogout,

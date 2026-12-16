@@ -44,6 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -82,6 +83,13 @@ fun SettingsScreen(
     libraryState: LibraryUiState,
     dspSettings: DspSettings,
     playerState: PlayerUiState,
+    desktopLyricsEnabled: Boolean = false,
+    onToggleDesktopLyrics: (Boolean) -> Unit = {},
+    desktopLyricsLocked: Boolean = false,
+    onToggleDesktopLyricsLocked: (Boolean) -> Unit = {},
+    cacheSizeBytes: Long = 0L,
+    onRefreshCacheSize: () -> Unit = {},
+    onClearAppCache: () -> Unit = {},
     onSelectSampleRate: (TargetSampleRateSetting) -> Unit,
     onSelectLpfCutoff: (LpfCutoffSetting) -> Unit,
     onSelectFirWindow: (FirWindowType) -> Unit,
@@ -109,12 +117,21 @@ fun SettingsScreen(
     var hasUsbAudioDevice by remember {
         mutableStateOf(checkUsbAudioConnected(context))
     }
+    var hasOverlayPermission by remember {
+        mutableStateOf(checkCanDrawOverlays(context))
+    }
+
+    LaunchedEffect(Unit) {
+        onRefreshCacheSize()
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 isIgnoringBatteryOpt = checkIgnoringBatteryOptimizations(context)
                 hasUsbAudioDevice = checkUsbAudioConnected(context)
+                hasOverlayPermission = checkCanDrawOverlays(context)
+                onRefreshCacheSize()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -447,9 +464,9 @@ fun SettingsScreen(
                     CompactSwitchRow(
                         title = "USB DAC 独占直通模式",
                         subtitle = if (hasUsbAudioDevice) {
-                            "已检测到 USB DAC 外接设备，开启后音频流将直连硬件输出"
+                            "已检测到 USB DAC/耳机设备，优先独占路由降低重采样"
                         } else {
-                            "接入 USB-C 声卡 / 小尾巴后自动将音轨独占路由至 DAC"
+                            "连接 USB DAC 时优先请求独占直通与位深对齐"
                         },
                         checked = dspSettings.usbExclusiveMode,
                         onCheckedChange = onToggleUsbExclusive,
@@ -458,7 +475,7 @@ fun SettingsScreen(
 
                     CompactSwitchRow(
                         title = "后台大缓冲抗抖动保护",
-                        subtitle = "息屏或切换应用时自动扩大 AudioTrack 硬件环形缓冲（最高 6x）",
+                        subtitle = "息屏或后台切换时扩大音频环形缓冲，防止卡顿与破音",
                         checked = dspSettings.antiStutterBufferEnabled,
                         onCheckedChange = onToggleAntiStutter,
                         testTag = "settings_anti_stutter_switch",
@@ -466,7 +483,7 @@ fun SettingsScreen(
 
                     CompactSwitchRow(
                         title = "实时解码线程提权与唤醒锁",
-                        subtitle = "为解码线程开启 THREAD_PRIORITY_AUDIO 并保持 CPU / Wi-Fi 唤醒",
+                        subtitle = "提升 AudioTrack 解码线程优先级并保持 CPU 唤醒锁",
                         checked = dspSettings.backgroundThreadBoost,
                         onCheckedChange = onToggleBackgroundBoost,
                         testTag = "settings_background_boost_switch",
@@ -486,15 +503,15 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                             Text(
-                                text = "忽略后台高耗电限制（防杀后台）",
+                                text = "忽略后台高耗电限制",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                             )
                             Text(
                                 text = if (isIgnoringBatteryOpt) {
-                                    "当前状态：已允许「无限制」后台运行"
+                                    "已开启（系统不会在后台休眠本应用音频服务）"
                                 } else {
-                                    "当前状态：受系统省电限制，点击前往设置为「无限制」"
+                                    "未开启 · 点击前往系统电池设置设为「无限制 / 不优化」"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (isIgnoringBatteryOpt) SignalTeal else BlushPink,
@@ -510,7 +527,98 @@ fun SettingsScreen(
             }
         }
 
-        // 3. 主题设置
+        // 3. 桌面歌词与缓存管理卡片
+        item {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(AppIcons.Lyrics, contentDescription = null, tint = BlushPink, modifier = Modifier.size(20.dp))
+                        Text(
+                            text = "歌词与缓存管理",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+
+                    CompactSwitchRow(
+                        title = "桌面歌词悬浮窗",
+                        subtitle = if (!hasOverlayPermission) "未授权悬浮窗权限" else null,
+                        checked = desktopLyricsEnabled,
+                        onCheckedChange = { enable ->
+                            if (enable && !hasOverlayPermission) {
+                                openOverlayPermissionSettings(context)
+                            }
+                            onToggleDesktopLyrics(enable)
+                        },
+                        testTag = "settings_desktop_lyrics_switch",
+                    )
+
+                    CompactSwitchRow(
+                        title = "锁定桌面歌词",
+                        checked = desktopLyricsLocked,
+                        onCheckedChange = onToggleDesktopLyricsLocked,
+                        testTag = "settings_desktop_lyrics_lock_switch",
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onClearAppCache)
+                            .padding(vertical = 4.dp)
+                            .testTag("settings_clear_cache_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f).padding(end = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = AppIcons.DeleteSweep,
+                                contentDescription = null,
+                                tint = BlushPink,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Column {
+                                Text(
+                                    text = "清除应用缓存",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = formatCacheSize(cacheSizeBytes),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = onClearAppCache,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("settings_clear_cache_button"),
+                        ) {
+                            Text("清理", color = BlushPink, style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 主题设置
         item {
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -532,18 +640,11 @@ fun SettingsScreen(
                             contentDescription = null,
                             tint = BlushPink,
                         )
-                        Column {
-                            Text(
-                                text = "暗黑粉黛主题",
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = if (libraryState.useDarkTheme) "暗夜曜石紫风格" else "浅粉晨曦风格",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        Text(
+                            text = "深色主题",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium,
+                        )
                     }
                     Switch(
                         checked = libraryState.useDarkTheme,
@@ -560,7 +661,7 @@ fun SettingsScreen(
 @Composable
 private fun CompactSwitchRow(
     title: String,
-    subtitle: String,
+    subtitle: String? = null,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     testTag: String? = null,
@@ -572,11 +673,13 @@ private fun CompactSwitchRow(
     ) {
         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
             Text(text = title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         Switch(
             checked = checked,
@@ -624,5 +727,34 @@ private fun openBatteryOptimizationSettings(context: Context) {
             }
             context.startActivity(details)
         }
+    }
+}
+
+private fun checkCanDrawOverlays(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        runCatching { Settings.canDrawOverlays(context) }.getOrDefault(false)
+    } else {
+        true
+    }
+}
+
+private fun openOverlayPermissionSettings(context: Context) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    runCatching {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}"),
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }
+}
+
+private fun formatCacheSize(bytes: Long): String {
+    return when {
+        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        else -> "$bytes B"
     }
 }

@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.PlayArrow
@@ -65,15 +66,14 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.ChartGridItem
-import com.example.data.DsfTrackEntity
 import com.example.data.MusicPlatform
 import com.example.data.OnlineTrackItem
+import com.example.data.PlatformQuickPlaylist
 import com.example.data.SearchDiscoverState
 import com.example.ui.OnlineSearchUiState
 import com.example.ui.components.AppIcons
-import com.example.ui.components.DsdRateBadge
 import com.example.ui.components.DsfArtwork
-import com.example.ui.components.formatDurationMs
+import com.example.ui.components.PlatformBrandIcon
 import com.example.ui.theme.BlushPink
 import com.example.ui.theme.SignalTeal
 
@@ -87,16 +87,15 @@ fun SearchScreen(
     downloadingIds: Set<String>,
     onQueryChange: (String) -> Unit,
     onExecuteSearch: (String) -> Unit,
-    onSelectPlatform: (MusicPlatform?, Boolean) -> Unit,
+    onSelectPlatform: (MusicPlatform) -> Unit,
     onClearRecent: () -> Unit,
     onRefreshDiscover: () -> Unit,
     onOpenChartBoard: (ChartGridItem) -> Unit,
+    onOpenQuickPlaylist: (PlatformQuickPlaylist) -> Unit = {},
     onPlayOnlineTrack: (OnlineTrackItem, List<OnlineTrackItem>) -> Unit,
     onAddOnlineToQueue: (OnlineTrackItem) -> Unit,
     onToggleOnlineBookmark: (OnlineTrackItem) -> Unit,
     onDownloadOnlineTrack: (OnlineTrackItem) -> Unit,
-    onPlayLocalTrack: (DsfTrackEntity, List<DsfTrackEntity>) -> Unit,
-    onAddLocalToQueue: (DsfTrackEntity) -> Unit,
 ) {
     val focusManager = LocalFocusManager.current
 
@@ -176,67 +175,54 @@ fun SearchScreen(
             }
         }
 
-        // 按音乐平台筛选搜索结果
-        Row(
+        // 平台快捷切换横幅（仅保留 5 大流媒体平台，带品牌图标与选中高亮）
+        Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
         ) {
-            val allSelected = !searchState.localOnly && searchState.selectedPlatform == null
-            FilterChip(
-                selected = allSelected,
-                onClick = { onSelectPlatform(null, false) },
-                label = { Text("全平台", maxLines = 1) },
-                modifier = Modifier.testTag("search_filter_all"),
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                    selectedLabelColor = BlushPink,
-                ),
-                border = FilterChipDefaults.filterChipBorder(
-                    enabled = true,
-                    selected = allSelected,
-                    selectedBorderColor = BlushPink,
-                    borderColor = MaterialTheme.colorScheme.outlineVariant,
-                ),
-            )
-
-            FilterChip(
-                selected = searchState.localOnly,
-                onClick = { onSelectPlatform(null, true) },
-                label = { Text("本地音乐", maxLines = 1) },
-                modifier = Modifier.testTag("search_filter_local"),
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                    selectedLabelColor = BlushPink,
-                ),
-                border = FilterChipDefaults.filterChipBorder(
-                    enabled = true,
-                    selected = searchState.localOnly,
-                    selectedBorderColor = BlushPink,
-                    borderColor = MaterialTheme.colorScheme.outlineVariant,
-                ),
-            )
-
-            MusicPlatform.entries.forEach { platform ->
-                val selected = !searchState.localOnly && searchState.selectedPlatform == platform
-                FilterChip(
-                    selected = selected,
-                    onClick = { onSelectPlatform(platform, false) },
-                    label = { Text(platform.shortName, maxLines = 1) },
-                    modifier = Modifier.testTag("search_filter_${platform.name.lowercase()}"),
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = platform.accentColor.copy(alpha = 0.22f),
-                        selectedLabelColor = BlushPink,
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = selected,
-                        selectedBorderColor = BlushPink,
-                        borderColor = MaterialTheme.colorScheme.outlineVariant,
-                    ),
-                )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MusicPlatform.entries.forEach { platform ->
+                    val selected = searchState.selectedPlatform == platform
+                    Surface(
+                        onClick = { onSelectPlatform(platform) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) platform.accentColor.copy(alpha = 0.22f) else Color.Transparent,
+                        border = if (selected) {
+                            BorderStroke(1.dp, platform.accentColor.copy(alpha = 0.72f))
+                        } else {
+                            null
+                        },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("search_filter_${platform.name.lowercase()}"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            PlatformBrandIcon(platform = platform, size = 16.dp)
+                            Text(
+                                text = platform.shortName,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -260,9 +246,8 @@ fun SearchScreen(
                             strokeWidth = 2.5.dp,
                         )
                         Spacer(Modifier.width(10.dp))
-                        val scopeLabel = searchState.selectedPlatform?.displayName ?: "全网与本地曲库"
                         Text(
-                            text = "正在检索 $scopeLabel...",
+                            text = "搜索中...",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -320,7 +305,17 @@ fun SearchScreen(
                     }
                 }
 
-                if (discoverState.isLoading && discoverState.globalCharts.isEmpty()) {
+                val selectedPlatform = searchState.selectedPlatform
+                val showNeteaseGrids = selectedPlatform == MusicPlatform.NETEASE
+                val visibleGlobalCharts = if (showNeteaseGrids) discoverState.globalCharts else emptyList()
+                val visibleLanguageGenres = if (showNeteaseGrids) discoverState.languageGenres else emptyList()
+                val visiblePlatformCharts = discoverState.platformCharts.filter { it.platform == selectedPlatform }
+
+                val hasVisibleDiscoverContent = visibleGlobalCharts.isNotEmpty() ||
+                    visibleLanguageGenres.isNotEmpty() ||
+                    visiblePlatformCharts.isNotEmpty()
+
+                if (discoverState.isLoading && !hasVisibleDiscoverContent) {
                     item {
                         Row(
                             modifier = Modifier
@@ -336,15 +331,13 @@ fun SearchScreen(
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                text = "正在获取全球榜单与语种精选...",
+                                text = "加载中...",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
-                }
-
-                if (!discoverState.errorMessage.isNullOrBlank() && discoverState.globalCharts.isEmpty()) {
+                } else if (!hasVisibleDiscoverContent) {
                     item {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
@@ -358,7 +351,7 @@ fun SearchScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = discoverState.errorMessage,
+                                    text = discoverState.errorMessage ?: "暂无${selectedPlatform.displayName}榜单数据",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.weight(1f),
@@ -371,7 +364,7 @@ fun SearchScreen(
                     }
                 }
 
-                if (discoverState.globalCharts.isNotEmpty()) {
+                if (visibleGlobalCharts.isNotEmpty()) {
                     item {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -389,7 +382,7 @@ fun SearchScreen(
                                     modifier = Modifier.size(19.dp),
                                 )
                                 Text(
-                                    text = "全球国家热榜 · TopHit / Billboard",
+                                    text = "全球热榜",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                 )
@@ -407,7 +400,7 @@ fun SearchScreen(
                         }
                     }
 
-                    val globalRows = discoverState.globalCharts.chunked(3)
+                    val globalRows = visibleGlobalCharts.chunked(3)
                     items(globalRows) { rowItems ->
                         ChartSquareGridRow(
                             items = rowItems,
@@ -416,7 +409,7 @@ fun SearchScreen(
                     }
                 }
 
-                if (discoverState.languageGenres.isNotEmpty()) {
+                if (visibleLanguageGenres.isNotEmpty()) {
                     item {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -430,14 +423,14 @@ fun SearchScreen(
                                 modifier = Modifier.size(19.dp),
                             )
                             Text(
-                                text = "语种与曲风精选方格",
+                                text = "语种精选",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                             )
                         }
                     }
 
-                    val langRows = discoverState.languageGenres.chunked(3)
+                    val langRows = visibleLanguageGenres.chunked(3)
                     items(langRows) { rowItems ->
                         ChartSquareGridRow(
                             items = rowItems,
@@ -445,77 +438,60 @@ fun SearchScreen(
                         )
                     }
                 }
-            }
 
-            // 本地音乐匹配结果（全平台或仅本地音乐时显示）
-            if ((searchState.localOnly || searchState.selectedPlatform == null) && searchState.localResults.isNotEmpty()) {
-                item {
-                    Text(
-                        text = "本地音乐 (${searchState.localResults.size})",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = BlushPink,
-                    )
-                }
-                items(searchState.localResults, key = { "local_${it.uriString}" }) { track ->
-                    Surface(
-                        onClick = { onPlayLocalTrack(track, searchState.localResults) },
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                    ) {
+                if (visiblePlatformCharts.isNotEmpty()) {
+                    item {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            DsfArtwork(
-                                artworkPath = track.artworkPath,
-                                modifier = Modifier.size(50.dp),
-                                cornerRadius = 10.dp,
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = track.title,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "${track.artist} · ${formatDurationMs(track.durationMs)}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            DsdRateBadge(label = track.dsdRateLabel, isSignalActive = track.isDsd)
-                            IconButton(
-                                onClick = { onAddLocalToQueue(track) },
-                                modifier = Modifier.minimumInteractiveComponentSize(),
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Icon(
-                                    imageVector = AppIcons.PlaylistAdd,
-                                    contentDescription = "加入队列",
+                                    imageVector = AppIcons.MusicNote,
+                                    contentDescription = null,
+                                    tint = BlushPink,
+                                    modifier = Modifier.size(19.dp),
                                 )
+                                Text(
+                                    text = "${selectedPlatform.displayName} 榜单",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            if (visibleGlobalCharts.isEmpty()) {
+                                IconButton(
+                                    onClick = onRefreshDiscover,
+                                    modifier = Modifier.minimumInteractiveComponentSize(),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Refresh,
+                                        contentDescription = "刷新榜单",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     }
+
+                    items(visiblePlatformCharts, key = { it.id }) { board ->
+                        PlatformLiveChartCard(
+                            board = board,
+                            onOpenBoard = { onOpenQuickPlaylist(board) },
+                            onPlayTrack = { track -> onPlayOnlineTrack(track, board.tracks) },
+                        )
+                    }
                 }
             }
 
-            // 在线平台结果（未限定仅本地时展示）
-            if (!searchState.localOnly && searchState.onlineResults.isNotEmpty()) {
+            // 在线平台结果
+            if (searchState.onlineResults.isNotEmpty()) {
                 item {
-                    val headerText = if (searchState.selectedPlatform != null) {
-                        "${searchState.selectedPlatform.displayName} 结果 (${searchState.onlineResults.size})"
-                    } else {
-                        "全网流媒体结果 (${searchState.onlineResults.size})"
-                    }
                     Text(
-                        text = headerText,
+                        text = "${searchState.selectedPlatform.displayName} 结果 (${searchState.onlineResults.size})",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
@@ -630,10 +606,7 @@ fun SearchScreen(
                         }
                     }
                 }
-            } else if (searchState.hasSearched && !searchState.isSearching &&
-                (searchState.localOnly && searchState.localResults.isEmpty() ||
-                    !searchState.localOnly && searchState.onlineResults.isEmpty() && searchState.localResults.isEmpty())
-            ) {
+            } else if (searchState.hasSearched && !searchState.isSearching && searchState.onlineResults.isEmpty()) {
                 item {
                     Box(
                         modifier = Modifier
@@ -642,7 +615,7 @@ fun SearchScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = "当前筛选下未找到相关曲目，可切换音乐平台或更换关键词重试。",
+                            text = "未找到相关曲目",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -749,3 +722,127 @@ private fun ChartSquareGridRow(
         }
     }
 }
+
+@Composable
+private fun PlatformLiveChartCard(
+    board: PlatformQuickPlaylist,
+    onOpenBoard: () -> Unit,
+    onPlayTrack: (OnlineTrackItem) -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, board.platform.accentColor.copy(alpha = 0.28f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("platform_chart_${board.id}"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onOpenBoard)
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = board.platform.accentColor.copy(alpha = 0.18f),
+                    ) {
+                        Text(
+                            text = board.platform.shortName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = board.platform.accentColor,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        )
+                    }
+                    Text(
+                        text = board.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "${board.tracks.size}首",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BlushPink,
+                    )
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "查看${board.title}",
+                        tint = BlushPink,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            board.tracks.take(3).forEachIndexed { idx, track ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onPlayTrack(track) }
+                        .padding(horizontal = 4.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "${idx + 1}",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (idx == 0) BlushPink else board.platform.accentColor,
+                        modifier = Modifier.width(16.dp),
+                    )
+                    DsfArtwork(
+                        artworkPath = track.coverUrl,
+                        modifier = Modifier.size(38.dp),
+                        cornerRadius = 8.dp,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = track.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = track.artist,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = "播放${track.title}",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+

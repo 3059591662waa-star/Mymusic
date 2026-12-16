@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -186,11 +187,12 @@ fun OnlinePlaylistScreen(
                                     PlatformBrandIcon(platform = it, size = 18.dp)
                                 }
                             }
+                            val countSuffix = if (playlistState.tracks.isNotEmpty()) " · ${playlistState.tracks.size} 首" else ""
                             Text(
-                                text = "${playlistState.badge} · ${playlistState.subtitle}",
+                                text = "${playlistState.badge}$countSuffix",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = BlushPink,
-                                maxLines = 2,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
@@ -434,7 +436,7 @@ fun PlatformQuickPlaylistsScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "${pl.trackCount} 首 · ${pl.subtitle}",
+                                    text = "${pl.trackCount} 首",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -594,7 +596,7 @@ fun TrackPickerScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "暂无可选歌曲，请先在首页/搜索点击红心或导入本地音乐。",
+                    text = "暂无可选歌曲",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -748,7 +750,7 @@ fun AddTrackToPlaylistScreen(
             if (customPlaylists.isEmpty()) {
                 item {
                     Text(
-                        text = "还没有自建歌单，可在下方新建一个歌单：",
+                        text = "暂无自建歌单",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -888,81 +890,131 @@ fun LyricsSearchScreen(
             }
         },
     ) { innerPadding ->
-        Column(
+        LyricsSearchContent(
+            title = title,
+            onTitleChange = { title = it },
+            artist = artist,
+            onArtistChange = { artist = it },
+            candidates = candidates,
+            isSearching = isSearching,
+            onSearchCandidates = { onSearchCandidates(title, artist) },
+            onSelectCandidate = onSelectCandidate,
+            showInlineApplyButton = false,
+            onDirectMatch = { onDirectMatch(title, artist) },
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            OutlinedTextField(
-                value = title,
-                onValueChange = { title = it },
-                label = { Text("歌曲名称") },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = artist,
-                onValueChange = { artist = it },
-                label = { Text("艺术家 / 歌手 (选填)") },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedButton(
-                onClick = { onSearchCandidates(title, artist) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .minimumInteractiveComponentSize(),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.7f)),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = BlushPink),
-            ) {
-                if (isSearching) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = BlushPink)
-                    Spacer(Modifier.width(8.dp))
-                } else {
-                    Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                }
-                Text("检索候选歌词列表")
-            }
+        )
+    }
+}
 
-            if (candidates.isNotEmpty()) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(candidates.take(20)) { cand ->
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelectCandidate(cand) },
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = cand.trackName,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = "${cand.artistName} · [${cand.sourceName}] ${if (!cand.syncedLyrics.isNullOrBlank()) "逐行 LRC" else "纯文本"}",
-                                    style = MonoBadgeStyle,
-                                    color = BlushPink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+@Composable
+fun LyricsSearchContent(
+    title: String,
+    onTitleChange: (String) -> Unit,
+    artist: String,
+    onArtistChange: (String) -> Unit,
+    candidates: List<OnlineLyricsCandidate>,
+    isSearching: Boolean,
+    onSearchCandidates: () -> Unit,
+    onSelectCandidate: (OnlineLyricsCandidate) -> Unit,
+    showInlineApplyButton: Boolean = true,
+    onDirectMatch: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        OutlinedTextField(
+            value = title,
+            onValueChange = onTitleChange,
+            label = { Text("歌曲名称") },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = artist,
+            onValueChange = onArtistChange,
+            label = { Text("艺术家 / 歌手 (选填)") },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedButton(
+            onClick = onSearchCandidates,
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize(),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.7f)),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = BlushPink),
+        ) {
+            if (isSearching) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = BlushPink)
+                Spacer(Modifier.width(8.dp))
+            } else {
+                Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+            }
+            Text("检索候选歌词列表")
+        }
+
+        if (candidates.isNotEmpty()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            LazyColumn(
+                modifier = if (showInlineApplyButton) {
+                    Modifier.heightIn(max = 220.dp)
+                } else {
+                    Modifier.weight(1f)
+                },
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(candidates.take(20)) { cand ->
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectCandidate(cand) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = cand.trackName,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${cand.artistName} · [${cand.sourceName}] ${if (!cand.syncedLyrics.isNullOrBlank()) "逐行 LRC" else "纯文本"}",
+                                style = MonoBadgeStyle,
+                                color = BlushPink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
+            }
+        }
+
+        if (showInlineApplyButton) {
+            Button(
+                onClick = onDirectMatch,
+                enabled = title.trim().isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BlushPink,
+                    contentColor = Color(0xFF3E101D),
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+            ) {
+                Text("自动联网匹配并应用", fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -978,9 +1030,6 @@ fun ShareTrackScreen(
     onBack: () -> Unit,
 ) {
     BackHandler { onBack() }
-    val context = LocalContext.current
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -1008,160 +1057,181 @@ fun ShareTrackScreen(
             )
         },
     ) { innerPadding ->
-        if (track == null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("暂无可分享的歌曲", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            return@Scaffold
-        }
-
-        val activeLyricExcerpt = remember(lyricsState, positionMs) {
-            if (lyricsState is LyricsUiState.Loaded && lyricsState.syncedLines.isNotEmpty()) {
-                val idx = LrcParser.findActiveLineIndex(lyricsState.syncedLines, positionMs)
-                lyricsState.syncedLines.getOrNull(idx.coerceAtLeast(0))?.text
-            } else {
-                null
-            }
-        }
-        val shareText = remember(track, qualityLabel, activeLyricExcerpt) {
-            buildShareLinkText(track, qualityLabel, activeLyricExcerpt)
-        }
-
-        fun launchShare(targetPackage: String?, appDisplayName: String) {
-            val baseIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "分享歌曲：${track.title}")
-                putExtra(Intent.EXTRA_TEXT, shareText)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            if (targetPackage != null) {
-                val directIntent = Intent(baseIntent).setPackage(targetPackage)
-                val launched = runCatching { context.startActivity(directIntent) }.isSuccess
-                if (!launched) {
-                    Toast.makeText(context, "未检测到${appDisplayName}，已打开系统分享面板", Toast.LENGTH_SHORT).show()
-                    runCatching {
-                        context.startActivity(Intent.createChooser(baseIntent, "分享「${track.title}」到社交软件"))
-                    }
-                }
-            } else {
-                runCatching {
-                    context.startActivity(Intent.createChooser(baseIntent, "分享「${track.title}」到社交软件"))
-                }
-            }
-        }
-
-        Column(
+        ShareTrackContent(
+            track = track,
+            qualityLabel = qualityLabel,
+            lyricsState = lyricsState,
+            positionMs = positionMs,
+            onClose = onBack,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
+        )
+    }
+}
+
+@Composable
+fun ShareTrackContent(
+    track: DsfTrackEntity?,
+    qualityLabel: String,
+    lyricsState: LyricsUiState,
+    positionMs: Long,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+
+    if (track == null) {
+        Box(
+            modifier = modifier,
+            contentAlignment = Alignment.Center,
         ) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.25f)),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    DsfArtwork(
-                        artworkPath = track.artworkPath,
-                        modifier = Modifier.size(64.dp),
-                        cornerRadius = 12.dp,
-                    )
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = track.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "${track.artist} · ${track.album}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = qualityLabel,
-                            style = MonoBadgeStyle,
-                            color = BlushPink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+            Text("暂无可分享的歌曲", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        return
+    }
+
+    val activeLyricExcerpt = remember(lyricsState, positionMs) {
+        if (lyricsState is LyricsUiState.Loaded && lyricsState.syncedLines.isNotEmpty()) {
+            val idx = LrcParser.findActiveLineIndex(lyricsState.syncedLines, positionMs)
+            lyricsState.syncedLines.getOrNull(idx.coerceAtLeast(0))?.text
+        } else {
+            null
+        }
+    }
+    val shareText = remember(track, qualityLabel, activeLyricExcerpt) {
+        buildShareLinkText(track, qualityLabel, activeLyricExcerpt)
+    }
+
+    fun launchShare(targetPackage: String?, appDisplayName: String) {
+        val baseIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "分享歌曲：${track.title}")
+            putExtra(Intent.EXTRA_TEXT, shareText)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (targetPackage != null) {
+            val directIntent = Intent(baseIntent).setPackage(targetPackage)
+            val launched = runCatching { context.startActivity(directIntent) }.isSuccess
+            if (!launched) {
+                Toast.makeText(context, "未检测到${appDisplayName}，已打开系统分享面板", Toast.LENGTH_SHORT).show()
+                runCatching {
+                    context.startActivity(Intent.createChooser(baseIntent, "分享「${track.title}」到社交软件"))
                 }
             }
-
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            ) {
-                Text(
-                    text = shareText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(14.dp),
-                )
+        } else {
+            runCatching {
+                context.startActivity(Intent.createChooser(baseIntent, "分享「${track.title}」到社交软件"))
             }
+        }
+    }
 
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.25f)),
+        ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                ShareTargetItem(
-                    label = "微信",
-                    icon = AppIcons.ChatBubbleOutline,
-                    tint = Color(0xFF07C160),
-                    testTag = "share_wechat",
-                    onClick = { launchShare("com.tencent.mm", "微信") },
+                DsfArtwork(
+                    artworkPath = track.artworkPath,
+                    modifier = Modifier.size(64.dp),
+                    cornerRadius = 12.dp,
                 )
-                ShareTargetItem(
-                    label = "QQ",
-                    icon = AppIcons.Forum,
-                    tint = Color(0xFF12B7F5),
-                    testTag = "share_qq",
-                    onClick = { launchShare("com.tencent.mobileqq", "QQ") },
-                )
-                ShareTargetItem(
-                    label = "微博",
-                    icon = AppIcons.PublicGlobe,
-                    tint = Color(0xFFE6162D),
-                    testTag = "share_weibo",
-                    onClick = { launchShare("com.sina.weibo", "新浪微博") },
-                )
-                ShareTargetItem(
-                    label = "复制文案",
-                    icon = AppIcons.ContentCopy,
-                    tint = BlushPink,
-                    testTag = "share_copy",
-                    onClick = {
-                        clipboard.setText(AnnotatedString(shareText))
-                        Toast.makeText(context, "已复制歌曲与链接分享文案", Toast.LENGTH_SHORT).show()
-                        onBack()
-                    },
-                )
-                ShareTargetItem(
-                    label = "更多应用",
-                    icon = Icons.Filled.Share,
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    testTag = "share_system",
-                    onClick = { launchShare(null, "更多社交软件") },
-                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = track.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${track.artist} · ${track.album}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = qualityLabel,
+                        style = MonoBadgeStyle,
+                        color = BlushPink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            Text(
+                text = shareText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(14.dp),
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            ShareTargetItem(
+                label = "微信",
+                icon = AppIcons.ChatBubbleOutline,
+                tint = Color(0xFF07C160),
+                testTag = "share_wechat",
+                onClick = { launchShare("com.tencent.mm", "微信") },
+            )
+            ShareTargetItem(
+                label = "QQ",
+                icon = AppIcons.Forum,
+                tint = Color(0xFF12B7F5),
+                testTag = "share_qq",
+                onClick = { launchShare("com.tencent.mobileqq", "QQ") },
+            )
+            ShareTargetItem(
+                label = "微博",
+                icon = AppIcons.PublicGlobe,
+                tint = Color(0xFFE6162D),
+                testTag = "share_weibo",
+                onClick = { launchShare("com.sina.weibo", "新浪微博") },
+            )
+            ShareTargetItem(
+                label = "复制文案",
+                icon = AppIcons.ContentCopy,
+                tint = BlushPink,
+                testTag = "share_copy",
+                onClick = {
+                    clipboard.setText(AnnotatedString(shareText))
+                    Toast.makeText(context, "已复制歌曲与链接分享文案", Toast.LENGTH_SHORT).show()
+                    onClose()
+                },
+            )
+            ShareTargetItem(
+                label = "更多应用",
+                icon = Icons.Filled.Share,
+                tint = MaterialTheme.colorScheme.onSurface,
+                testTag = "share_system",
+                onClick = { launchShare(null, "更多社交软件") },
+            )
         }
     }
 }

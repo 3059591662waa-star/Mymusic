@@ -2,22 +2,22 @@ package com.example.ui.components
 
 import android.annotation.SuppressLint
 import android.graphics.BitmapFactory
-import android.os.Message
 import android.util.Base64
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -71,47 +71,28 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
-import com.example.BuildConfig
 import com.example.data.MusicPlatform
 import com.example.data.StreamingPlatformRepository
 import com.example.ui.QishuiLoginUiState
 import com.example.ui.theme.BlushPink
 import com.example.ui.theme.MonoTimeStyle
 import com.example.ui.theme.SignalTeal
+import org.json.JSONArray
 
 private const val DESKTOP_CHROME_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 private const val MOBILE_CHROME_UA =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-
-private class MusicKitJsBridge(
-    private val onAuthorized: (String) -> Unit,
-    private val onStatus: (String) -> Unit,
-    private val onError: (String) -> Unit,
-) {
-    @JavascriptInterface
-    fun onMusicUserToken(userToken: String) {
-        onAuthorized(userToken)
-    }
-
-    @JavascriptInterface
-    fun onMusicKitStatus(message: String) {
-        onStatus(message)
-    }
-
-    @JavascriptInterface
-    fun onMusicKitError(err: String) {
-        onError(err)
-    }
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
@@ -131,7 +112,6 @@ fun PlatformLoginScreen(
     var currentUrl by remember(platform) { mutableStateOf(platform.loginUrl) }
     var canGoBack by remember(platform) { mutableStateOf(false) }
     var webViewRef by remember(platform) { mutableStateOf<WebView?>(null) }
-    var popupWebView by remember(platform) { mutableStateOf<WebView?>(null) }
 
     // Default to Desktop Chrome UA for QQ/Kugou/NetEase/Apple so desktop login buttons & QR views show
     var useDesktopMode by remember(platform) { mutableStateOf(true) }
@@ -140,21 +120,6 @@ fun PlatformLoginScreen(
     var sodaUseApiMode by remember(platform) { mutableStateOf(true) }
     var sodaServerUrl by remember(platform) { mutableStateOf(qishuiLoginState.serverUrl) }
 
-    // Apple Music MusicKit JS developer token & status
-    val initialDevToken = remember {
-        BuildConfig.APPLE_MUSIC_DEVELOPER_TOKEN
-            .takeIf { it.isNotBlank() && !it.contains("PLACEHOLDER") }
-            .orEmpty()
-    }
-    var appleDevTokenInput by remember(platform) { mutableStateOf(initialDevToken) }
-    var appleMusicUserToken by remember(platform) { mutableStateOf("") }
-    var appleKitStatus by remember(platform) {
-        mutableStateOf(
-            if (initialDevToken.isNotBlank()) "点击下方按钮启动 MusicKit JS 授权"
-            else "请先配置或在下方粘贴 Apple Music Developer Token",
-        )
-    }
-
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
         containerColor = MaterialTheme.colorScheme.background,
@@ -162,14 +127,7 @@ fun PlatformLoginScreen(
             TopAppBar(
                 navigationIcon = {
                     IconButton(
-                        onClick = {
-                            if (popupWebView != null) {
-                                popupWebView?.destroy()
-                                popupWebView = null
-                            } else {
-                                onBack()
-                            }
-                        },
+                        onClick = onBack,
                         modifier = Modifier.minimumInteractiveComponentSize(),
                     ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
@@ -191,11 +149,11 @@ fun PlatformLoginScreen(
                             )
                             Text(
                                 text = when (platform) {
-                                    MusicPlatform.APPLE_MUSIC -> "MusicKit JS 授权 (Music-User-Token)"
+                                    MusicPlatform.APPLE_MUSIC -> "网页端临时凭证自动同步"
                                     MusicPlatform.SODA -> if (sodaUseApiMode) "qishui-api (Node.js) 扫码同步" else "桌面浏览器模式"
                                     else -> if (useDesktopMode) "桌面浏览器模式（已显示完整登录入口）" else "手机浏览器模式"
                                 },
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -204,7 +162,7 @@ fun PlatformLoginScreen(
                     }
                 },
                 actions = {
-                    if (platform != MusicPlatform.APPLE_MUSIC && !(platform == MusicPlatform.SODA && sodaUseApiMode)) {
+                    if (!(platform == MusicPlatform.SODA && sodaUseApiMode)) {
                         if (canGoBack) {
                             IconButton(
                                 onClick = { webViewRef?.goBack() },
@@ -246,11 +204,8 @@ fun PlatformLoginScreen(
                 ) {
                     Text(
                         text = when (platform) {
-                            MusicPlatform.APPLE_MUSIC ->
-                                if (appleMusicUserToken.isNotBlank()) "已捕获 Music User Token"
-                                else "授权完成后点击右侧「完成同步」"
-                            MusicPlatform.SODA ->
-                                if (sodaUseApiMode) "扫码确认后点击完成同步" else "网页登录后点击「完成同步」"
+                            MusicPlatform.APPLE_MUSIC -> "网页登录 Apple ID 后点击「完成同步」提取临时凭证"
+                            MusicPlatform.SODA -> if (sodaUseApiMode) "扫码确认后点击完成同步" else "网页登录后点击「完成同步」"
                             else -> "登录后点击右侧「完成同步」"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -264,22 +219,15 @@ fun PlatformLoginScreen(
                         onClick = {
                             when (platform) {
                                 MusicPlatform.APPLE_MUSIC -> {
-                                    val devTok = appleDevTokenInput.trim()
-                                    if (appleMusicUserToken.isNotBlank()) {
-                                        onCompleteWithCookies(
-                                            platform,
-                                            "MUSICKIT_AUTH:::$devTok:::$appleMusicUserToken",
-                                        )
-                                    } else {
-                                        val cm = CookieManager.getInstance()
-                                        cm.flush()
-                                        val cookies = listOfNotNull(
-                                            cm.getCookie(currentUrl),
-                                            cm.getCookie(platform.loginUrl),
-                                            cm.getCookie("https://${platform.cookieDomainHint}"),
-                                        ).filter { it.isNotBlank() }.joinToString("; ")
-                                        onCompleteWithCookies(platform, cookies)
-                                    }
+                                    extractAppleTempTokensAndComplete(
+                                        webView = webViewRef,
+                                        currentUrl = currentUrl,
+                                        loginUrl = platform.loginUrl,
+                                        cookieDomainHint = platform.cookieDomainHint,
+                                        onResult = { payload ->
+                                            onCompleteWithCookies(MusicPlatform.APPLE_MUSIC, payload)
+                                        },
+                                    )
                                 }
 
                                 MusicPlatform.SODA -> {
@@ -337,88 +285,40 @@ fun PlatformLoginScreen(
         ) {
             when (platform) {
                 MusicPlatform.APPLE_MUSIC -> {
-                    AppleMusicKitContent(
-                        devTokenInput = appleDevTokenInput,
-                        onDevTokenChange = { appleDevTokenInput = it },
-                        statusMessage = appleKitStatus,
-                        capturedUserToken = appleMusicUserToken,
-                        onLaunchAuthorize = { devToken ->
-                            if (devToken.isBlank()) {
-                                appleKitStatus = "请输入有效的 Apple Music Developer Token (JWT)"
-                            } else {
-                                appleKitStatus = "正在初始化 MusicKit JS..."
-                                webViewRef?.loadDataWithBaseURL(
-                                    "https://music.apple.com",
-                                    buildMusicKitHtml(devToken),
-                                    "text/html",
-                                    "UTF-8",
-                                    null,
-                                )
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, platform.accentColor.copy(alpha = 0.35f)),
+                    ) {
+                        Text(
+                            text = "登录说明：本页面直接访问 Apple Music 官方网页端，登录后点击下方「完成同步」自动提取临时网页凭证（无需固定 Developer Token），并在凭证失效时自动提醒重新登录。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                    DesktopAwareWebViewSection(
+                        platform = platform,
+                        useDesktopMode = useDesktopMode,
+                        onToggleDesktopMode = { desktop ->
+                            useDesktopMode = desktop
+                            webViewRef?.apply {
+                                settings.userAgentString = if (desktop) DESKTOP_CHROME_UA else MOBILE_CHROME_UA
+                                settings.useWideViewPort = desktop
+                                settings.loadWithOverviewMode = desktop
+                                reload()
                             }
                         },
-                        popupWebView = popupWebView,
-                        onClosePopup = {
-                            popupWebView?.destroy()
-                            popupWebView = null
+                        loadProgress = loadProgress,
+                        onProgressChange = { loadProgress = it },
+                        onPageStateChange = { url, back ->
+                            currentUrl = url
+                            canGoBack = back
                         },
-                        onWebViewCreated = { wv ->
-                            wv.addJavascriptInterface(
-                                MusicKitJsBridge(
-                                    onAuthorized = { userToken ->
-                                        wv.post {
-                                            appleMusicUserToken = userToken
-                                            appleKitStatus = "MusicKit 授权成功！正在保存 Music-User-Token..."
-                                            onCompleteWithCookies(
-                                                MusicPlatform.APPLE_MUSIC,
-                                                "MUSICKIT_AUTH:::${appleDevTokenInput.trim()}:::$userToken",
-                                            )
-                                        }
-                                    },
-                                    onStatus = { msg ->
-                                        wv.post { appleKitStatus = msg }
-                                    },
-                                    onError = { err ->
-                                        wv.post { appleKitStatus = "MusicKit 提示：$err" }
-                                    },
-                                ),
-                                "AndroidMusicKitBridge",
-                            )
-                            webViewRef = wv
-                            if (appleDevTokenInput.isNotBlank()) {
-                                wv.loadDataWithBaseURL(
-                                    "https://music.apple.com",
-                                    buildMusicKitHtml(appleDevTokenInput.trim()),
-                                    "text/html",
-                                    "UTF-8",
-                                    null,
-                                )
-                            }
-                        },
-                        onCreatePopup = { msg ->
-                            val transport = msg?.obj as? WebView.WebViewTransport ?: return@AppleMusicKitContent false
-                            val child = WebView(context).apply {
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                settings.userAgentString = MOBILE_CHROME_UA
-                                settings.setSupportMultipleWindows(true)
-                                webChromeClient = object : WebChromeClient() {
-                                    override fun onCloseWindow(window: WebView?) {
-                                        popupWebView?.destroy()
-                                        popupWebView = null
-                                    }
-                                }
-                                webViewClient = object : WebViewClient() {
-                                    override fun shouldOverrideUrlLoading(
-                                        view: WebView?,
-                                        request: WebResourceRequest?,
-                                    ): Boolean = false
-                                }
-                            }
-                            popupWebView = child
-                            transport.webView = child
-                            msg.sendToTarget()
-                            true
-                        },
+                        onWebViewReady = { webViewRef = it },
                     )
                 }
 
@@ -531,16 +431,18 @@ private fun QishuiApiLoginContent(
     ) {
         Surface(
             shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(1.dp, MusicPlatform.SODA.accentColor.copy(alpha = 0.35f)),
         ) {
             Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = "通过 qishui-api (Node.js) 登录汽水音乐",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
+                    color = BlushPink,
                 )
                 Text(
                     text = "连接自部署或局域网内的 qishui-api 服务，生成登录二维码并通过汽水音乐 / 抖音 App 扫码同步账号与自定义歌单。",
@@ -603,6 +505,122 @@ private fun QishuiApiLoginContent(
         state.qrSession?.let { qr ->
             QishuiQrPreview(qr = qr)
         }
+
+        QishuiDesktopDeploymentGuideCard()
+    }
+}
+
+@Composable
+private fun QishuiDesktopDeploymentGuideCard() {
+    val clipboard = LocalClipboardManager.current
+    var expanded by remember { mutableStateOf(true) }
+    var copiedTip by remember { mutableStateOf(false) }
+
+    val deployCommands = remember {
+        """
+        git clone https://github.com/Qishui-API/qishui-api.git
+        cd qishui-api
+        npm install
+        node app.js
+        # USB调试直连手机: adb reverse tcp:3000 tcp:3000
+        """.trimIndent()
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = AppIcons.Computer,
+                        contentDescription = null,
+                        tint = SignalTeal,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "电脑桌面端 qishui-api (Node.js) 部署教程",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) AppIcons.ExpandLess else AppIcons.ExpandMore,
+                    contentDescription = if (expanded) "收起教程" else "展开教程",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "1. 在 Windows / macOS / Linux 电脑安装 Node.js (v18+) 并拉取启动 qishui-api（默认监听 3000 端口）：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = deployCommands,
+                                style = MonoTimeStyle,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                    Text(
+                        text = "2. 连接方式二选一：\n" +
+                            "• USB 直连调试：电脑执行 adb reverse tcp:3000 tcp:3000 后，上方填写 http://127.0.0.1:3000\n" +
+                            "• 同 Wi-Fi 局域网：确认电脑防火墙放行 TCP 3000 端口，上方填写 http://电脑局域网IP:3000（如 http://192.168.1.10:3000）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(deployCommands))
+                            copiedTip = true
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = if (copiedTip) AppIcons.Check else AppIcons.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = if (copiedTip) SignalTeal else BlushPink,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (copiedTip) "已复制部署命令到剪贴板" else "复制桌面端部署命令",
+                            color = if (copiedTip) SignalTeal else BlushPink,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -662,135 +680,7 @@ private fun QishuiQrPreview(qr: StreamingPlatformRepository.QishuiQrSession) {
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-@Composable
-private fun AppleMusicKitContent(
-    devTokenInput: String,
-    onDevTokenChange: (String) -> Unit,
-    statusMessage: String,
-    capturedUserToken: String,
-    onLaunchAuthorize: (String) -> Unit,
-    popupWebView: WebView?,
-    onClosePopup: () -> Unit,
-    onWebViewCreated: (WebView) -> Unit,
-    onCreatePopup: (Message?) -> Boolean,
-) {
-    Column(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedTextField(
-                value = devTokenInput,
-                onValueChange = onDevTokenChange,
-                singleLine = true,
-                label = { Text("Apple Music Developer Token (JWT)") },
-                placeholder = { Text("配置 Secrets 或粘贴 Developer Token") },
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Button(
-                    onClick = { onLaunchAuthorize(devTokenInput.trim()) },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = BlushPink,
-                        contentColor = Color(0xFF3E101D),
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Text("启动 MusicKit 授权")
-                }
-                Text(
-                    text = if (capturedUserToken.isNotBlank()) "已获取 Token" else statusMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (capturedUserToken.isNotBlank()) SignalTeal else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    val cm = CookieManager.getInstance()
-                    cm.setAcceptCookie(true)
-                    WebView(ctx).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        cm.setAcceptThirdPartyCookies(this, true)
-                        settings.apply {
-                            javaScriptEnabled = true
-                            domStorageEnabled = true
-                            userAgentString = MOBILE_CHROME_UA
-                            setSupportMultipleWindows(true)
-                            javaScriptCanOpenWindowsAutomatically = true
-                            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                        }
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onCreateWindow(
-                                view: WebView?,
-                                isDialog: Boolean,
-                                isUserGesture: Boolean,
-                                resultMsg: Message?,
-                            ): Boolean = onCreatePopup(resultMsg)
-                        }
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?,
-                            ): Boolean {
-                                val u = request?.url?.toString().orEmpty()
-                                return !(u.startsWith("http://") || u.startsWith("https://"))
-                            }
-                        }
-                        onWebViewCreated(this)
-                    }
-                },
-            )
-
-            if (popupWebView != null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background),
-                ) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { popupWebView },
-                    )
-                    Surface(
-                        onClick = onClosePopup,
-                        shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(12.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(Icons.Filled.Close, contentDescription = "关闭授权窗口", modifier = Modifier.size(16.dp))
-                            Text("关闭弹窗", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
@@ -916,82 +806,78 @@ private fun DesktopAwareWebViewSection(
     }
 }
 
-private fun buildMusicKitHtml(developerToken: String): String {
-    val safeToken = developerToken.replace("'", "").replace("\"", "").trim()
-    return """
-        <!DOCTYPE html>
-        <html lang="zh-CN">
-        <head>
-          <meta charset="utf-8" />
-          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-          <script src="https://js-cdn.music.apple.com/musickit/v3/musickit.js"></script>
-          <style>
-            body {
-              margin: 0; padding: 24px; background: #101218; color: #f5f5f7;
-              font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-              display: flex; flex-direction: column; align-items: center; justify-content: center;
-              min-height: 75vh; text-align: center;
+private fun extractAppleTempTokensAndComplete(
+    webView: WebView?,
+    currentUrl: String,
+    loginUrl: String,
+    cookieDomainHint: String,
+    onResult: (String) -> Unit,
+) {
+    val cm = CookieManager.getInstance()
+    cm.flush()
+    val cookies = listOfNotNull(
+        cm.getCookie(currentUrl),
+        cm.getCookie(loginUrl),
+        cm.getCookie("https://music.apple.com"),
+        cm.getCookie("https://$cookieDomainHint"),
+    ).filter { it.isNotBlank() }.joinToString("; ")
+
+    if (webView == null) {
+        onResult("APPLE_WEB_TEMP::::::$cookies")
+        return
+    }
+
+    val js = """
+        (function() {
+          try {
+            var dev = "";
+            var usr = "";
+            if (window.MusicKit && typeof window.MusicKit.getInstance === "function") {
+              var inst = window.MusicKit.getInstance();
+              if (inst) {
+                if (inst.developerToken) dev = String(inst.developerToken);
+                if (inst.musicUserToken) usr = String(inst.musicUserToken);
+              }
             }
-            .card {
-              background: #1a1d26; border: 1px solid rgba(255,255,255,0.1);
-              border-radius: 18px; padding: 24px; max-width: 360px; width: 100%;
+            if (!dev) {
+              var meta = document.querySelector('meta[name="desktop-music-app/config/environment"]');
+              if (meta && meta.content) {
+                var cfg = JSON.parse(decodeURIComponent(meta.content));
+                if (cfg && cfg.MEDIA_API && cfg.MEDIA_API.token) dev = String(cfg.MEDIA_API.token);
+              }
             }
-            button {
-              background: #fa243c; color: #fff; border: none; border-radius: 12px;
-              padding: 14px 24px; font-size: 16px; font-weight: 600; margin-top: 16px; width: 100%;
-            }
-            p { color: #b0b3bd; font-size: 14px; line-height: 1.5; }
-          </style>
-        </head>
-        <body>
-          <div class="card">
-            <h2>Apple Music MusicKit 授权</h2>
-            <p id="status">正在加载 MusicKit JS 实例...</p>
-            <button id="authBtn" onclick="startAuth()">使用 Apple ID 授权连接</button>
-          </div>
-          <script>
-            async function initAndStatus() {
-              try {
-                if (typeof MusicKit === 'undefined') {
-                  document.getElementById('status').innerText = 'MusicKit JS 正在加载或网络受限';
-                  return;
-                }
-                await MusicKit.configure({
-                  developerToken: '$safeToken',
-                  app: { name: '我的音乐', build: '1.0' }
-                });
-                document.getElementById('status').innerText = 'MusicKit 已就绪，点击下方按钮完成 Apple ID 授权';
-                if (window.AndroidMusicKitBridge) {
-                  window.AndroidMusicKitBridge.onMusicKitStatus('MusicKit 已就绪，请点击页面中的授权按钮');
-                }
-              } catch (e) {
-                document.getElementById('status').innerText = '配置失败: ' + (e.message || e);
-                if (window.AndroidMusicKitBridge) {
-                  window.AndroidMusicKitBridge.onMusicKitError(String(e));
+            if (!usr && window.localStorage) {
+              for (var i = 0; i < window.localStorage.length; i++) {
+                var k = window.localStorage.key(i) || "";
+                var kl = k.toLowerCase();
+                if (kl.indexOf("user-token") >= 0 || kl.indexOf("musickit") >= 0) {
+                  var v = window.localStorage.getItem(k) || "";
+                  if (v && v.length > 20 && v.charAt(0) !== "{") { usr = v; break; }
                 }
               }
             }
-            async function startAuth() {
-              try {
-                const music = MusicKit.getInstance();
-                const userToken = await music.authorize();
-                if (userToken) {
-                  document.getElementById('status').innerText = '授权成功，正在同步资料库...';
-                  if (window.AndroidMusicKitBridge) {
-                    window.AndroidMusicKitBridge.onMusicUserToken(userToken);
-                  }
-                }
-              } catch (e) {
-                document.getElementById('status').innerText = '授权取消或失败: ' + (e.message || e);
-                if (window.AndroidMusicKitBridge) {
-                  window.AndroidMusicKitBridge.onMusicKitError(String(e));
-                }
-              }
-            }
-            document.addEventListener('musickitloaded', initAndStatus);
-            setTimeout(initAndStatus, 1200);
-          </script>
-        </body>
-        </html>
+            return JSON.stringify([dev, usr]);
+          } catch (e) {
+            return JSON.stringify(["", ""]);
+          }
+        })();
     """.trimIndent()
+
+    webView.evaluateJavascript(js) { rawJson ->
+        var devTok = ""
+        var userTok = ""
+        if (!rawJson.isNullOrBlank() && rawJson != "null") {
+            runCatching {
+                val unwrapped = if (rawJson.startsWith("\"") && rawJson.endsWith("\"")) {
+                    org.json.JSONTokener(rawJson).nextValue() as? String ?: rawJson
+                } else {
+                    rawJson
+                }
+                val arr = JSONArray(unwrapped)
+                devTok = arr.optString(0).orEmpty().trim()
+                userTok = arr.optString(1).orEmpty().trim()
+            }
+        }
+        onResult("APPLE_WEB_TEMP:::$devTok:::$userTok:::$cookies")
+    }
 }
