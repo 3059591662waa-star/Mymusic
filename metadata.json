@@ -1,0 +1,8 @@
+{
+  "name": "Remix DSF Music Player",
+  "description": "High-resolution audio player designed specifically for seamless playback of DSF format music files.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

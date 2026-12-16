@@ -1,0 +1,1267 @@
+package com.example.ui
+
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.AppContainer
+import com.example.data.ChartGridItem
+import com.example.data.DsfLibraryRepository
+import com.example.data.DsfTrackEntity
+import com.example.data.DspPreferencesRepository
+import com.example.data.FavoritePlaylistCard
+import com.example.data.HomeFeedUiState
+import com.example.data.HomePlaylistCard
+import com.example.data.LyricsRepository
+import com.example.data.LyricsUiState
+import com.example.data.MusicPlatform
+import com.example.data.OnlineLyricsCandidate
+import com.example.data.OnlineTrackItem
+import com.example.data.PlatformAccountSession
+import com.example.data.PlatformFavoriteEntity
+import com.example.data.PlatformQuickPlaylist
+import com.example.data.SearchDiscoverState
+import com.example.data.StreamingPlatformRepository
+import com.example.data.UserCustomPlaylist
+import com.example.data.UserPlaylistStore
+import com.example.dsf.AudioBufferMode
+import com.example.dsf.AudioFormatSupport
+import com.example.dsf.DspSettings
+import com.example.dsf.EqualizerSettings
+import com.example.dsf.FirWindowType
+import com.example.dsf.LpfCutoffSetting
+import com.example.dsf.OutputBitFormat
+import com.example.dsf.PlaybackQualityPreference
+import com.example.dsf.SoundEffectPreset
+import com.example.dsf.StereoOutputMode
+import com.example.dsf.TargetSampleRateSetting
+import com.example.player.DsfPlayerEngine
+import com.example.player.PlayerUiState
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class LibraryFilter(val label: String) {
+    ALL("全部"),
+    LOSSLESS("无损 FLAC/WAV"),
+    DSD("DSD 无损"),
+    LOSSY("流行 MP3/AAC"),
+    FAVORITES("我的收藏"),
+}
+
+enum class LibraryViewMode {
+    TRACKS,
+    ALBUMS,
+}
+
+data class AlbumGroup(
+    val albumName: String,
+    val artistName: String,
+    val artworkPath: String?,
+    val tracks: List<DsfTrackEntity>,
+    val dsdBadge: String,
+)
+
+data class LibraryUiState(
+    val allTracks: List<DsfTrackEntity> = emptyList(),
+    val filteredTracks: List<DsfTrackEntity> = emptyList(),
+    val albumGroups: List<AlbumGroup> = emptyList(),
+    val searchQuery: String = "",
+    val activeFilter: LibraryFilter = LibraryFilter.ALL,
+    val viewMode: LibraryViewMode = LibraryViewMode.TRACKS,
+    val isImporting: Boolean = false,
+    val statusMessage: String? = null,
+    val useDarkTheme: Boolean = true,
+)
+
+data class OnlineSearchUiState(
+    val query: String = "",
+    val selectedPlatform: MusicPlatform? = null, // null = 全平台
+    val localOnly: Boolean = false,
+    val isSearching: Boolean = false,
+    val onlineResults: List<OnlineTrackItem> = emptyList(),
+    val localResults: List<DsfTrackEntity> = emptyList(),
+    val recentQueries: List<String> = emptyList(),
+    val hasSearched: Boolean = false,
+)
+
+data class OnlinePlaylistViewState(
+    val id: String = "",
+    val title: String = "",
+    val subtitle: String = "",
+    val coverUrl: String? = null,
+    val badge: String = "",
+    val platform: MusicPlatform? = null,
+    val tracks: List<OnlineTrackItem> = emptyList(),
+    val isLoading: Boolean = false,
+)
+
+data class QishuiLoginUiState(
+    val serverUrl: String = "http://127.0.0.1:3000",
+    val qrSession: StreamingPlatformRepository.QishuiQrSession? = null,
+    val isLoadingQr: Boolean = false,
+    val isPolling: Boolean = false,
+    val statusMessage: String? = null,
+)
+
+private data class LibraryControlsState(
+    val searchQuery: String = "",
+    val activeFilter: LibraryFilter = LibraryFilter.ALL,
+    val viewMode: LibraryViewMode = LibraryViewMode.TRACKS,
+    val isImporting: Boolean = false,
+    val statusMessage: String? = null,
+    val useDarkTheme: Boolean = true,
+)
+
+class PureDsfViewModel(
+    private val libraryRepository: DsfLibraryRepository,
+    private val dspPreferences: DspPreferencesRepository,
+    private val lyricsRepository: LyricsRepository,
+    private val streamingRepository: StreamingPlatformRepository,
+    private val userPlaylistStore: UserPlaylistStore,
+    private val playerEngine: DsfPlayerEngine,
+) : ViewModel() {
+
+    private val controls = MutableStateFlow(LibraryControlsState())
+
+    private val _lyricsState = MutableStateFlow<LyricsUiState>(LyricsUiState.Idle)
+    val lyricsState: StateFlow<LyricsUiState> = _lyricsState.asStateFlow()
+
+    private val _lyricsSearchCandidates = MutableStateFlow<List<OnlineLyricsCandidate>>(emptyList())
+    val lyricsSearchCandidates: StateFlow<List<OnlineLyricsCandidate>> = _lyricsSearchCandidates.asStateFlow()
+
+    private val _isSearchingLyricsCandidates = MutableStateFlow(false)
+    val isSearchingLyricsCandidates: StateFlow<Boolean> = _isSearchingLyricsCandidates.asStateFlow()
+
+    private val _homeFeedState = MutableStateFlow(HomeFeedUiState(isLoading = true))
+    val homeFeedState: StateFlow<HomeFeedUiState> = _homeFeedState.asStateFlow()
+
+    private val _onlineSearchState = MutableStateFlow(OnlineSearchUiState())
+    val onlineSearchState: StateFlow<OnlineSearchUiState> = _onlineSearchState.asStateFlow()
+
+    private val _searchDiscoverState = MutableStateFlow(SearchDiscoverState(isLoading = true))
+    val searchDiscoverState: StateFlow<SearchDiscoverState> = _searchDiscoverState.asStateFlow()
+
+    private val _activeOnlinePlaylist = MutableStateFlow<OnlinePlaylistViewState?>(null)
+    val activeOnlinePlaylist: StateFlow<OnlinePlaylistViewState?> = _activeOnlinePlaylist.asStateFlow()
+
+    private val _selectedQuickPlatform = MutableStateFlow<MusicPlatform?>(null)
+    val selectedQuickPlatform: StateFlow<MusicPlatform?> = _selectedQuickPlatform.asStateFlow()
+
+    private val _platformQuickPlaylists = MutableStateFlow<List<PlatformQuickPlaylist>>(emptyList())
+    val platformQuickPlaylists: StateFlow<List<PlatformQuickPlaylist>> = _platformQuickPlaylists.asStateFlow()
+
+    private val _isLoadingPlatformPlaylists = MutableStateFlow(false)
+    val isLoadingPlatformPlaylists: StateFlow<Boolean> = _isLoadingPlatformPlaylists.asStateFlow()
+
+    private val _downloadingTrackIds = MutableStateFlow<Set<String>>(emptySet())
+    val downloadingTrackIds: StateFlow<Set<String>> = _downloadingTrackIds.asStateFlow()
+
+    private val _syncedPlaylistTracksCache = MutableStateFlow<Map<String, List<DsfTrackEntity>>>(emptyMap())
+    private val _loadingPlaylistId = MutableStateFlow<String?>(null)
+    val loadingPlaylistId: StateFlow<String?> = _loadingPlaylistId.asStateFlow()
+
+    // Full-screen selection contexts
+    private val _activeLoginPlatform = MutableStateFlow(MusicPlatform.NETEASE)
+    val activeLoginPlatform: StateFlow<MusicPlatform> = _activeLoginPlatform.asStateFlow()
+
+    private val _qishuiLoginState = MutableStateFlow(QishuiLoginUiState())
+    val qishuiLoginState: StateFlow<QishuiLoginUiState> = _qishuiLoginState.asStateFlow()
+
+    private val _activePlaylistId = MutableStateFlow<String?>(null)
+    val activePlaylistId: StateFlow<String?> = _activePlaylistId.asStateFlow()
+
+    private val _trackPendingAddToPlaylist = MutableStateFlow<DsfTrackEntity?>(null)
+    val trackPendingAddToPlaylist: StateFlow<DsfTrackEntity?> = _trackPendingAddToPlaylist.asStateFlow()
+
+    private val _inspectedTrack = MutableStateFlow<DsfTrackEntity?>(null)
+    val inspectedTrack: StateFlow<DsfTrackEntity?> = _inspectedTrack.asStateFlow()
+
+    private var homeRefreshSeed = 0
+    private var lyricsFetchJob: Job? = null
+    private var homeFetchJob: Job? = null
+    private var searchJob: Job? = null
+    private var discoverFetchJob: Job? = null
+
+    val accountSessions: StateFlow<Map<MusicPlatform, PlatformAccountSession>> =
+        streamingRepository.accountSessions.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = MusicPlatform.entries.associateWith { PlatformAccountSession(it) },
+        )
+
+    val allPlatformFavorites: StateFlow<List<PlatformFavoriteEntity>> =
+        streamingRepository.allPlatformFavorites.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList(),
+        )
+
+    val customPlaylists: StateFlow<List<UserCustomPlaylist>> =
+        userPlaylistStore.customPlaylists.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList(),
+        )
+
+    val platformSyncedPlaylists: StateFlow<List<PlatformQuickPlaylist>> =
+        userPlaylistStore.platformSyncedPlaylists.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList(),
+        )
+
+    val downloadedTrackKeys: StateFlow<Set<String>> = libraryRepository.allTracks
+        .map { tracks ->
+            buildSet {
+                tracks.forEach { t ->
+                    add(t.uriString)
+                    val p = t.platformSource
+                    val id = t.platformTrackId
+                    if (!p.isNullOrBlank() && !id.isNullOrBlank()) {
+                        add("$p:$id")
+                    }
+                }
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptySet(),
+        )
+
+    val favoritePlaylists: StateFlow<List<FavoritePlaylistCard>> = combine(
+        allPlatformFavorites,
+        libraryRepository.allTracks,
+        customPlaylists,
+        platformSyncedPlaylists,
+        _syncedPlaylistTracksCache,
+    ) { platformFavs, localTracks, customPls, syncedPlatformPls, cachedMap ->
+        val platformTrackMap = platformFavs.associate { fav ->
+            fav.idKey to fav.toOnlineTrackItem().toPlayableTrackEntity().copy(isFavorite = true)
+        }
+        val localTrackMap = localTracks.associateBy { it.uriString }
+        val localFavTracks = localTracks.filter { it.isFavorite }
+        val allFavTracks = (platformTrackMap.values.toList() + localFavTracks)
+            .distinctBy { it.uriString }
+
+        buildList {
+            // 1. 本地音乐 (Placed FIRST above 我喜欢的音乐)
+            add(
+                FavoritePlaylistCard(
+                    id = LOCAL_MUSIC_CARD_ID,
+                    title = "本地音乐",
+                    subtitle = "本地曲库与已下载歌曲 · ${localTracks.size} 首",
+                    coverUrl = localTracks.firstNotNullOfOrNull { it.artworkPath },
+                    trackCount = localTracks.size,
+                    isCustom = false,
+                    tracks = localTracks,
+                ),
+            )
+
+            // 2. 我喜欢的音乐 (Decoupled from auto-syncing platform likes; only user-starred songs)
+            add(
+                FavoritePlaylistCard(
+                    id = LIKED_MUSIC_CARD_ID,
+                    title = "我喜欢的音乐",
+                    subtitle = "仅展示主动红心收藏的曲目 · ${allFavTracks.size} 首",
+                    coverUrl = allFavTracks.firstNotNullOfOrNull { it.artworkPath },
+                    trackCount = allFavTracks.size,
+                    isCustom = false,
+                    tracks = allFavTracks,
+                ),
+            )
+
+            // 3. 应用内自建歌单
+            customPls.forEach { custom ->
+                val resolvedTracks = custom.trackKeys.mapNotNull { key ->
+                    platformTrackMap[key] ?: localTrackMap[key]
+                }
+                add(
+                    FavoritePlaylistCard(
+                        id = custom.id,
+                        title = custom.title,
+                        subtitle = custom.description.ifBlank { "自建收藏歌单 · ${resolvedTracks.size} 首" },
+                        coverUrl = resolvedTracks.firstNotNullOfOrNull { it.artworkPath },
+                        trackCount = resolvedTracks.size,
+                        isCustom = true,
+                        customPlaylistId = custom.id,
+                        tracks = resolvedTracks,
+                    ),
+                )
+            }
+
+            // 4. 来自已登录音乐平台的自定义歌单
+            syncedPlatformPls.forEach { pl ->
+                val cardId = "synced_${pl.platform.name}_${pl.id}"
+                val cachedTracks = cachedMap[cardId] ?: pl.tracks.map { it.toPlayableTrackEntity() }
+                add(
+                    FavoritePlaylistCard(
+                        id = cardId,
+                        title = pl.title,
+                        subtitle = "${pl.platform.displayName} · ${pl.subtitle}",
+                        coverUrl = pl.coverUrl ?: cachedTracks.firstNotNullOfOrNull { it.artworkPath },
+                        trackCount = maxOf(pl.trackCount, cachedTracks.size),
+                        isCustom = false,
+                        customPlaylistId = pl.id,
+                        platform = pl.platform,
+                        isPlatformSynced = true,
+                        tracks = cachedTracks,
+                    ),
+                )
+            }
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList(),
+    )
+
+    val libraryState: StateFlow<LibraryUiState> = combine(
+        libraryRepository.allTracks,
+        controls,
+    ) { tracks, ctrl ->
+        val query = ctrl.searchQuery.trim().lowercase()
+        val filtered = tracks.filter { track ->
+            val matchesFilter = when (ctrl.activeFilter) {
+                LibraryFilter.ALL -> true
+                LibraryFilter.LOSSLESS ->
+                    !track.isDsd && track.containerFormat in AudioFormatSupport.LOSSLESS_CONTAINERS
+                LibraryFilter.DSD -> track.isDsd
+                LibraryFilter.LOSSY ->
+                    !track.isDsd && track.containerFormat !in AudioFormatSupport.LOSSLESS_CONTAINERS
+                LibraryFilter.FAVORITES -> track.isFavorite
+            }
+            val matchesQuery = if (query.isEmpty()) {
+                true
+            } else {
+                track.title.lowercase().contains(query) ||
+                    track.artist.lowercase().contains(query) ||
+                    track.album.lowercase().contains(query) ||
+                    track.dsdRateLabel.lowercase().contains(query) ||
+                    track.containerFormat.lowercase().contains(query) ||
+                    track.fileName.lowercase().contains(query)
+            }
+            matchesFilter && matchesQuery
+        }
+
+        val albums = filtered.groupBy { it.album }.map { (album, albumTracks) ->
+            AlbumGroup(
+                albumName = album,
+                artistName = albumTracks.firstOrNull()?.artist ?: "未知艺术家",
+                artworkPath = albumTracks.firstNotNullOfOrNull { it.artworkPath },
+                tracks = albumTracks,
+                dsdBadge = albumTracks.firstOrNull()?.dsdRateLabel ?: "音频",
+            )
+        }.sortedBy { it.albumName.lowercase() }
+
+        LibraryUiState(
+            allTracks = tracks,
+            filteredTracks = filtered,
+            albumGroups = albums,
+            searchQuery = ctrl.searchQuery,
+            activeFilter = ctrl.activeFilter,
+            viewMode = ctrl.viewMode,
+            isImporting = ctrl.isImporting,
+            statusMessage = ctrl.statusMessage,
+            useDarkTheme = ctrl.useDarkTheme,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = LibraryUiState(),
+    )
+
+    val playerState: StateFlow<PlayerUiState> = playerEngine.state
+
+    val dspSettings: StateFlow<DspSettings> = dspPreferences.dspSettings.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = DspSettings(),
+    )
+
+    val playbackQuality: StateFlow<PlaybackQualityPreference> = dspPreferences.playbackQuality.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = PlaybackQualityPreference.AUTO,
+    )
+
+    val equalizerSettings: StateFlow<EqualizerSettings> = dspPreferences.equalizerSettings.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = EqualizerSettings(),
+    )
+
+    init {
+        refreshHomeFeed(null, advanceSeed = false)
+        refreshSearchDiscoverBoards()
+        viewModelScope.launch {
+            playerEngine.state
+                .distinctUntilChangedBy { it.currentTrack?.uriString }
+                .collect { state ->
+                    val track = state.currentTrack
+                    _lyricsSearchCandidates.value = emptyList()
+                    if (track == null) {
+                        lyricsFetchJob?.cancel()
+                        _lyricsState.value = LyricsUiState.Idle
+                    } else {
+                        matchLyricsForTrack(track, forceRefresh = false)
+                    }
+                }
+        }
+    }
+
+    fun matchLyricsForCurrentTrack(forceRefresh: Boolean = true) {
+        val track = playerState.value.currentTrack ?: return
+        matchLyricsForTrack(track, forceRefresh = forceRefresh)
+    }
+
+    fun matchLyricsWithCustomQuery(title: String, artist: String) {
+        val track = playerState.value.currentTrack ?: return
+        lyricsFetchJob?.cancel()
+        lyricsFetchJob = viewModelScope.launch {
+            _lyricsState.value = LyricsUiState.Loading
+            _lyricsState.value = lyricsRepository.matchLyricsForTrack(
+                track = track,
+                customTitle = title,
+                customArtist = artist,
+                forceRefresh = true,
+            )
+        }
+    }
+
+    fun searchLyricsCandidates(title: String, artist: String) {
+        viewModelScope.launch {
+            _isSearchingLyricsCandidates.value = true
+            val res = lyricsRepository.searchCandidateList(title, artist)
+            _lyricsSearchCandidates.value = res.getOrDefault(emptyList())
+            _isSearchingLyricsCandidates.value = false
+        }
+    }
+
+    fun applyLyricsCandidate(candidate: OnlineLyricsCandidate) {
+        val track = playerState.value.currentTrack ?: return
+        viewModelScope.launch {
+            _lyricsState.value = lyricsRepository.applyCandidate(track.uriString, candidate)
+        }
+    }
+
+    private fun matchLyricsForTrack(track: DsfTrackEntity, forceRefresh: Boolean) {
+        lyricsFetchJob?.cancel()
+        lyricsFetchJob = viewModelScope.launch {
+            _lyricsState.value = LyricsUiState.Loading
+            _lyricsState.value = lyricsRepository.matchLyricsForTrack(
+                track = track,
+                forceRefresh = forceRefresh,
+            )
+        }
+    }
+
+    fun updateSearchQuery(query: String) {
+        controls.update { it.copy(searchQuery = query) }
+    }
+
+    fun selectFilter(filter: LibraryFilter) {
+        controls.update { it.copy(activeFilter = filter) }
+    }
+
+    fun setViewMode(mode: LibraryViewMode) {
+        controls.update { it.copy(viewMode = mode) }
+    }
+
+    fun setDarkTheme(enabled: Boolean) {
+        controls.update { it.copy(useDarkTheme = enabled) }
+    }
+
+    fun clearStatusMessage() {
+        controls.update { it.copy(statusMessage = null) }
+    }
+
+    fun showStatusMessage(message: String) {
+        controls.update { it.copy(statusMessage = message) }
+    }
+
+    fun importFiles(uris: List<Uri>, autoPlayFirst: Boolean = false) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            controls.update { it.copy(isImporting = true) }
+            val result = libraryRepository.importDocumentUris(uris)
+            val msg = when {
+                result.importedCount > 0 && result.skippedCount > 0 ->
+                    "成功导入 ${result.importedCount} 首音频曲目，跳过 ${result.skippedCount} 个非音频文件。"
+                result.importedCount > 0 ->
+                    "成功导入 ${result.importedCount} 首音频曲目。"
+                else ->
+                    "所选文件中未包含有效音频（支持 MP3/FLAC/WAV/AAC/OGG/DSF/DFF 等）。"
+            }
+            controls.update { it.copy(isImporting = false, statusMessage = msg) }
+            if (autoPlayFirst && result.firstImportedTrack != null) {
+                playerEngine.playQueue(listOf(result.firstImportedTrack), 0)
+            }
+        }
+    }
+
+    fun importFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            controls.update { it.copy(isImporting = true) }
+            val result = libraryRepository.importFolderTree(treeUri)
+            val msg = if (result.importedCount > 0) {
+                "文件夹扫描完成：已添加 ${result.importedCount} 首音频曲目。"
+            } else {
+                "所选文件夹中未找到支持的音频文件。"
+            }
+            controls.update { it.copy(isImporting = false, statusMessage = msg) }
+        }
+    }
+
+    fun playTrackFromList(track: DsfTrackEntity, list: List<DsfTrackEntity>) {
+        val index = list.indexOfFirst { it.uriString == track.uriString }.coerceAtLeast(0)
+        playerEngine.playQueue(list, index)
+    }
+
+    fun playAlbum(album: AlbumGroup) {
+        if (album.tracks.isNotEmpty()) {
+            playerEngine.playQueue(album.tracks, 0)
+        }
+    }
+
+    fun addToQueue(track: DsfTrackEntity) {
+        playerEngine.addToQueue(track)
+        controls.update { it.copy(statusMessage = "已将「${track.title}」加入播放队列。") }
+    }
+
+    fun toggleFavorite(track: DsfTrackEntity) {
+        viewModelScope.launch {
+            val platform = track.platformSource?.let { runCatching { MusicPlatform.valueOf(it) }.getOrNull() }
+            val trackId = track.platformTrackId
+            if (platform != null && !trackId.isNullOrBlank() && !track.uriString.startsWith("file://")) {
+                val key = "${platform.name}:$trackId"
+                val exists = allPlatformFavorites.value.any { it.idKey == key }
+                if (exists) {
+                    streamingRepository.removePlatformFavorite(key)
+                    controls.update { it.copy(statusMessage = "已取消收藏「${track.title}」。") }
+                } else {
+                    val item = OnlineTrackItem(
+                        id = trackId,
+                        platform = platform,
+                        title = track.title,
+                        artist = track.artist,
+                        album = track.album,
+                        coverUrl = track.artworkPath,
+                        durationMs = track.durationMs,
+                        streamUrl = track.uriString,
+                        platformUri = "platform://${platform.name.lowercase()}/$trackId",
+                        tagLabel = track.dsdRateLabel,
+                        extraId = track.platformExtraId.orEmpty(),
+                    )
+                    streamingRepository.bookmarkTrackToPlatformFavorites(item)
+                    controls.update { it.copy(statusMessage = "已红心收藏「${track.title}」。") }
+                }
+            } else {
+                libraryRepository.setFavorite(track.uriString, !track.isFavorite)
+            }
+        }
+    }
+
+    fun removeTrack(track: DsfTrackEntity) {
+        viewModelScope.launch {
+            libraryRepository.removeTrack(track.uriString)
+            val queueIdx = playerState.value.queue.indexOfFirst { it.uriString == track.uriString }
+            if (queueIdx >= 0) {
+                playerEngine.removeFromQueue(queueIdx)
+            }
+        }
+    }
+
+    // ==================== 歌曲下载 (下载后自动加入本地音乐) ====================
+
+    fun downloadOnlineTrack(item: OnlineTrackItem) {
+        downloadTrack(item.toPlayableTrackEntity())
+    }
+
+    fun downloadTrack(track: DsfTrackEntity) {
+        if (track.uriString.startsWith("file://") || track.uriString.startsWith("content://")) {
+            controls.update { it.copy(statusMessage = "「${track.title}」已在本地音乐中。") }
+            return
+        }
+        val trackKey = trackDownloadKey(track)
+        if (_downloadingTrackIds.value.contains(trackKey)) return
+
+        viewModelScope.launch {
+            _downloadingTrackIds.update { it + trackKey }
+            controls.update { it.copy(statusMessage = "正在缓存下载「${track.title}」...") }
+            runCatching {
+                val resolved = streamingRepository.resolvePlayableStream(track, playbackQuality.value)
+                libraryRepository.downloadOnlineTrack(
+                    track = track,
+                    resolved = resolved,
+                    httpClient = streamingRepository.sharedHttpClient,
+                )
+            }.onSuccess {
+                controls.update { it.copy(statusMessage = "「${track.title}」下载完成，已加入「本地音乐」。") }
+            }.onFailure { err ->
+                controls.update {
+                    it.copy(statusMessage = "下载失败：${err.message ?: "无法获取可下载音源"}")
+                }
+            }
+            _downloadingTrackIds.update { it - trackKey }
+        }
+    }
+
+    fun trackDownloadKey(track: DsfTrackEntity): String {
+        val p = track.platformSource
+        val id = track.platformTrackId
+        return if (!p.isNullOrBlank() && !id.isNullOrBlank()) "$p:$id" else track.uriString
+    }
+
+    fun togglePlayPause() = playerEngine.togglePlayPause()
+    fun seekTo(positionMs: Long) = playerEngine.seekTo(positionMs)
+    fun skipNext() = playerEngine.skipNext()
+    fun skipPrevious() = playerEngine.skipPrevious()
+    fun playQueueIndex(index: Int) = playerEngine.playIndex(index)
+    fun removeQueueIndex(index: Int) = playerEngine.removeFromQueue(index)
+    fun clearQueue() = playerEngine.clearQueue()
+    fun toggleShuffle() = playerEngine.toggleShuffle()
+    fun cycleRepeatMode() = playerEngine.cycleRepeatMode()
+    fun refreshOutputDevices() = playerEngine.refreshOutputDeviceInfo()
+
+    fun setTargetSampleRate(setting: TargetSampleRateSetting) {
+        viewModelScope.launch { dspPreferences.setTargetSampleRate(setting) }
+    }
+
+    fun setLpfCutoff(setting: LpfCutoffSetting) {
+        viewModelScope.launch { dspPreferences.setLpfCutoff(setting) }
+    }
+
+    fun setFirWindowType(window: FirWindowType) {
+        viewModelScope.launch { dspPreferences.setFirWindowType(window) }
+    }
+
+    fun setOutputBitFormat(format: OutputBitFormat) {
+        viewModelScope.launch { dspPreferences.setOutputBitFormat(format) }
+    }
+
+    fun setStereoOutputMode(mode: StereoOutputMode) {
+        viewModelScope.launch { dspPreferences.setStereoOutputMode(mode) }
+    }
+
+    fun setAudioBufferMode(mode: AudioBufferMode) {
+        viewModelScope.launch { dspPreferences.setAudioBufferMode(mode) }
+    }
+
+    fun setSacdGainBoost(enabled: Boolean) {
+        viewModelScope.launch { dspPreferences.setSacdGainBoost(enabled) }
+    }
+
+    fun setPreampGainDb(db: Float) {
+        viewModelScope.launch { dspPreferences.setPreampGainDb(db) }
+    }
+
+    fun setChannelBalance(balance: Float) {
+        viewModelScope.launch { dspPreferences.setChannelBalance(balance) }
+    }
+
+    fun setSoftLimiter(enabled: Boolean) {
+        viewModelScope.launch { dspPreferences.setSoftLimiter(enabled) }
+    }
+
+    fun setUsbExclusiveMode(enabled: Boolean) {
+        viewModelScope.launch { dspPreferences.setUsbExclusiveMode(enabled) }
+    }
+
+    fun setAntiStutterBuffer(enabled: Boolean) {
+        viewModelScope.launch { dspPreferences.setAntiStutterBuffer(enabled) }
+    }
+
+    fun setBackgroundThreadBoost(enabled: Boolean) {
+        viewModelScope.launch { dspPreferences.setBackgroundThreadBoost(enabled) }
+    }
+
+    fun setPlaybackQuality(quality: PlaybackQualityPreference) {
+        viewModelScope.launch {
+            dspPreferences.setPlaybackQuality(quality)
+            controls.update { it.copy(statusMessage = "播放音质已切换为「${quality.label}」。") }
+        }
+    }
+
+    fun setEqualizerEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            dspPreferences.setEqualizerSettings(equalizerSettings.value.copy(enabled = enabled))
+        }
+    }
+
+    fun selectEqualizerPreset(preset: SoundEffectPreset) {
+        viewModelScope.launch {
+            dspPreferences.setEqualizerSettings(
+                equalizerSettings.value.copy(
+                    enabled = preset != SoundEffectPreset.ORIGINAL || equalizerSettings.value.enabled,
+                    preset = preset,
+                    bandGainsDb = preset.bandGainsDb,
+                    spatialWidening = preset.spatialWidening,
+                ),
+            )
+        }
+    }
+
+    fun setEqualizerBandGain(bandIndex: Int, gainDb: Float) {
+        viewModelScope.launch {
+            val current = equalizerSettings.value
+            val updatedBands = current.bandGainsDb.toMutableList()
+            if (bandIndex in updatedBands.indices) {
+                updatedBands[bandIndex] = gainDb.coerceIn(-12f, 12f)
+            }
+            dspPreferences.setEqualizerSettings(
+                current.copy(
+                    enabled = true,
+                    preset = SoundEffectPreset.CUSTOM,
+                    bandGainsDb = updatedBands,
+                ),
+            )
+        }
+    }
+
+    fun setEqualizerSpatialWidening(widening: Float) {
+        viewModelScope.launch {
+            val current = equalizerSettings.value
+            dspPreferences.setEqualizerSettings(
+                current.copy(
+                    enabled = true,
+                    spatialWidening = widening.coerceIn(0f, 0.7f),
+                ),
+            )
+        }
+    }
+
+    fun resetEqualizer() {
+        viewModelScope.launch {
+            dspPreferences.setEqualizerSettings(EqualizerSettings())
+            controls.update { it.copy(statusMessage = "已恢复默认原声直通均衡器。") }
+        }
+    }
+
+    fun resetDspDefaults() {
+        viewModelScope.launch {
+            dspPreferences.setTargetSampleRate(TargetSampleRateSetting.AUTO)
+            dspPreferences.setLpfCutoff(LpfCutoffSetting.CUTOFF_30K)
+            dspPreferences.setFirWindowType(FirWindowType.BLACKMAN_HARRIS)
+            dspPreferences.setOutputBitFormat(OutputBitFormat.FLOAT_32)
+            dspPreferences.setStereoOutputMode(StereoOutputMode.STEREO)
+            dspPreferences.setAudioBufferMode(AudioBufferMode.LOW_LATENCY)
+            dspPreferences.setSacdGainBoost(true)
+            dspPreferences.setPreampGainDb(0.0f)
+            dspPreferences.setChannelBalance(0.0f)
+            dspPreferences.setSoftLimiter(false)
+            dspPreferences.setUsbExclusiveMode(false)
+            dspPreferences.setAntiStutterBuffer(true)
+            dspPreferences.setBackgroundThreadBoost(true)
+            controls.update { it.copy(statusMessage = "已恢复默认参考级音频参数。") }
+        }
+    }
+
+    // ==================== 多平台流媒体、账号登录与首页/搜索 ====================
+
+    fun refreshHomeFeed(
+        platform: MusicPlatform? = _homeFeedState.value.activeFeedPlatform,
+        advanceSeed: Boolean = true,
+    ) {
+        if (advanceSeed) {
+            homeRefreshSeed++
+        }
+        val seed = homeRefreshSeed
+        homeFetchJob?.cancel()
+        homeFetchJob = viewModelScope.launch {
+            _homeFeedState.update {
+                it.copy(
+                    isLoading = true,
+                    activeFeedPlatform = platform,
+                    errorMessage = null,
+                )
+            }
+            val feed = streamingRepository.fetchHomeFeed(platform, refreshSeed = seed)
+            _homeFeedState.value = feed
+        }
+    }
+
+    fun selectLoginPlatform(platform: MusicPlatform) {
+        _activeLoginPlatform.value = platform
+        if (platform == MusicPlatform.SODA) {
+            _qishuiLoginState.update { it.copy(qrSession = null, statusMessage = null) }
+        }
+    }
+
+    fun hasAppleDeveloperTokenConfigured(): Boolean =
+        streamingRepository.hasAppleDeveloperTokenConfigured()
+
+    fun completeWebLogin(platform: MusicPlatform, cookiesOrToken: String) {
+        viewModelScope.launch {
+            controls.update { it.copy(statusMessage = "正在验证 ${platform.displayName} 登录并同步自定义歌单...") }
+            streamingRepository.completeWebLogin(platform, cookiesOrToken)
+                .onSuccess { session ->
+                    controls.update {
+                        it.copy(
+                            statusMessage = "已登录 ${session.displayName}，已同步 ${session.syncedFavoriteCount} 个平台歌单。",
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    controls.update {
+                        it.copy(
+                            statusMessage = "${platform.displayName} 登录同步提示：${err.message ?: "未获取到登录凭证"}",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun requestQishuiQr(serverBaseUrl: String) {
+        viewModelScope.launch {
+            _qishuiLoginState.update {
+                it.copy(
+                    serverUrl = serverBaseUrl,
+                    isLoadingQr = true,
+                    statusMessage = "正在向 qishui-api 请求登录二维码...",
+                )
+            }
+            streamingRepository.requestQishuiQrCode(serverBaseUrl)
+                .onSuccess { qr ->
+                    _qishuiLoginState.update {
+                        it.copy(
+                            qrSession = qr,
+                            isLoadingQr = false,
+                            statusMessage = "请使用汽水音乐 / 抖音 App 扫描下方二维码",
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _qishuiLoginState.update {
+                        it.copy(
+                            qrSession = null,
+                            isLoadingQr = false,
+                            statusMessage = err.message ?: "无法请求二维码",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun checkQishuiQrAndLogin(onSuccessNavigateBack: () -> Unit) {
+        val qr = _qishuiLoginState.value.qrSession ?: return
+        viewModelScope.launch {
+            _qishuiLoginState.update { it.copy(isPolling = true, statusMessage = "正在确认扫码结果...") }
+            streamingRepository.checkQishuiQrStatus(qr)
+                .onSuccess { session ->
+                    if (session != null) {
+                        _qishuiLoginState.update {
+                            it.copy(
+                                isPolling = false,
+                                statusMessage = "已成功登录 ${session.displayName}",
+                            )
+                        }
+                        controls.update {
+                            it.copy(statusMessage = "已登录汽水音乐：${session.displayName}")
+                        }
+                        onSuccessNavigateBack()
+                    } else {
+                        _qishuiLoginState.update {
+                            it.copy(
+                                isPolling = false,
+                                statusMessage = "尚未在手机端确认扫码，请在汽水/抖音确认后再点一次检查",
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _qishuiLoginState.update {
+                        it.copy(
+                            isPolling = false,
+                            statusMessage = err.message ?: "扫码确认失败",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun syncPlatformFavorites(platform: MusicPlatform) {
+        viewModelScope.launch {
+            streamingRepository.syncPlatformFavorites(platform)
+                .onSuccess { count ->
+                    controls.update {
+                        it.copy(statusMessage = "${platform.displayName} 已同步 $count 个自定义歌单。")
+                    }
+                }
+                .onFailure { err ->
+                    controls.update {
+                        it.copy(statusMessage = "同步失败：${err.message ?: "请重新登录"}")
+                    }
+                }
+        }
+    }
+
+    fun logoutPlatform(platform: MusicPlatform) {
+        viewModelScope.launch {
+            streamingRepository.logoutPlatform(platform)
+            controls.update { it.copy(statusMessage = "已退出 ${platform.displayName} 账号。") }
+        }
+    }
+
+    fun playOnlineTrack(item: OnlineTrackItem, queueList: List<OnlineTrackItem> = listOf(item)) {
+        val list = if (queueList.isEmpty()) listOf(item) else queueList
+        val entities = list.map { it.toPlayableTrackEntity() }
+        val idx = list.indexOfFirst { it.id == item.id && it.platform == item.platform }.coerceAtLeast(0)
+        playerEngine.playQueue(entities, idx)
+    }
+
+    fun addOnlineTrackToQueue(item: OnlineTrackItem) {
+        playerEngine.addToQueue(item.toPlayableTrackEntity())
+        controls.update { it.copy(statusMessage = "已将「${item.title}」加入播放队列。") }
+    }
+
+    fun bookmarkOnlineTrack(item: OnlineTrackItem) {
+        viewModelScope.launch {
+            val key = "${item.platform.name}:${item.id}"
+            val exists = allPlatformFavorites.value.any { it.idKey == key }
+            if (exists) {
+                streamingRepository.removePlatformFavorite(key)
+                controls.update { it.copy(statusMessage = "已取消红心收藏「${item.title}」。") }
+            } else {
+                streamingRepository.bookmarkTrackToPlatformFavorites(item)
+                controls.update { it.copy(statusMessage = "已红心收藏「${item.title}」。") }
+            }
+        }
+    }
+
+    fun playPlaylistTracks(tracks: List<DsfTrackEntity>, startIndex: Int = 0) {
+        if (tracks.isEmpty()) {
+            controls.update { it.copy(statusMessage = "该歌单暂无歌曲，可先从曲库或首页添加。") }
+            return
+        }
+        playerEngine.playQueue(tracks, startIndex.coerceIn(0, tracks.lastIndex))
+    }
+
+    fun createCustomPlaylist(title: String, description: String = "") {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isBlank()) return
+        viewModelScope.launch {
+            userPlaylistStore.createPlaylist(cleanTitle, description)
+            controls.update { it.copy(statusMessage = "已创建歌单「$cleanTitle」。") }
+        }
+    }
+
+    fun deleteCustomPlaylist(playlistId: String) {
+        viewModelScope.launch {
+            userPlaylistStore.deletePlaylist(playlistId)
+            controls.update { it.copy(statusMessage = "已删除自建歌单。") }
+        }
+    }
+
+    fun selectPlaylistForDetail(playlistId: String) {
+        _activePlaylistId.value = playlistId
+        val card = favoritePlaylists.value.firstOrNull { it.id == playlistId }
+        if (card != null && card.isPlatformSynced && card.tracks.isEmpty()) {
+            loadSyncedPlaylistTracks(card)
+        }
+    }
+
+    fun loadSyncedPlaylistTracks(card: FavoritePlaylistCard) {
+        val platform = card.platform ?: return
+        val remoteId = card.customPlaylistId ?: return
+        viewModelScope.launch {
+            _loadingPlaylistId.value = card.id
+            val quick = PlatformQuickPlaylist(
+                id = remoteId,
+                title = card.title,
+                subtitle = card.subtitle,
+                coverUrl = card.coverUrl,
+                trackCount = card.trackCount,
+                platform = platform,
+            )
+            val loaded = runCatching {
+                streamingRepository.fetchQuickPlaylistTracks(quick)
+            }.getOrDefault(emptyList()).map { it.toPlayableTrackEntity() }
+            _syncedPlaylistTracksCache.update { it + (card.id to loaded) }
+            _loadingPlaylistId.value = null
+        }
+    }
+
+    fun prepareTrackAddToPlaylist(track: DsfTrackEntity) {
+        _trackPendingAddToPlaylist.value = track
+    }
+
+    fun clearPendingAddToPlaylist() {
+        _trackPendingAddToPlaylist.value = null
+    }
+
+    fun inspectTrack(track: DsfTrackEntity) {
+        _inspectedTrack.value = track
+    }
+
+    fun addTrackToCustomPlaylist(playlistId: String, track: DsfTrackEntity) {
+        viewModelScope.launch {
+            val platform = track.platformSource?.let { runCatching { MusicPlatform.valueOf(it) }.getOrNull() }
+            val trackId = track.platformTrackId
+            val trackKey = if (platform != null && !trackId.isNullOrBlank() && !track.uriString.startsWith("file://")) {
+                val key = "${platform.name}:$trackId"
+                if (allPlatformFavorites.value.none { it.idKey == key }) {
+                    streamingRepository.bookmarkTrackToPlatformFavorites(
+                        OnlineTrackItem(
+                            id = trackId,
+                            platform = platform,
+                            title = track.title,
+                            artist = track.artist,
+                            album = track.album,
+                            coverUrl = track.artworkPath,
+                            durationMs = track.durationMs,
+                            streamUrl = track.uriString,
+                            platformUri = "platform://${platform.name.lowercase()}/$trackId",
+                            tagLabel = track.dsdRateLabel,
+                            extraId = track.platformExtraId.orEmpty(),
+                        ),
+                    )
+                }
+                key
+            } else {
+                track.uriString
+            }
+            userPlaylistStore.addTrackToPlaylist(playlistId, trackKey)
+            controls.update { it.copy(statusMessage = "已将「${track.title}」加入歌单。") }
+        }
+    }
+
+    fun removeTrackFromPlaylist(playlist: FavoritePlaylistCard, track: DsfTrackEntity) {
+        viewModelScope.launch {
+            if (playlist.isCustom && playlist.customPlaylistId != null) {
+                val platform = track.platformSource?.let { runCatching { MusicPlatform.valueOf(it) }.getOrNull() }
+                val key = if (platform != null && !track.platformTrackId.isNullOrBlank() && !track.uriString.startsWith("file://")) {
+                    "${platform.name}:${track.platformTrackId}"
+                } else {
+                    track.uriString
+                }
+                userPlaylistStore.removeTrackFromPlaylist(playlist.customPlaylistId, key)
+            } else {
+                val platform = track.platformSource?.let { runCatching { MusicPlatform.valueOf(it) }.getOrNull() }
+                if (platform != null && !track.platformTrackId.isNullOrBlank() && !track.uriString.startsWith("file://")) {
+                    streamingRepository.removePlatformFavorite("${platform.name}:${track.platformTrackId}")
+                } else {
+                    libraryRepository.setFavorite(track.uriString, false)
+                }
+            }
+        }
+    }
+
+    fun playHeartbeatMix() {
+        val platformFavs = allPlatformFavorites.value.map { it.toOnlineTrackItem().toPlayableTrackEntity() }
+        val localFavs = libraryState.value.allTracks.filter { it.isFavorite }
+        val recPool = _homeFeedState.value.recommendedTracks.map { it.toPlayableTrackEntity() }
+        val combined = (platformFavs + localFavs + recPool.shuffled()).distinctBy { it.uriString }
+        if (combined.isEmpty()) {
+            refreshHomeFeed(null)
+            controls.update { it.copy(statusMessage = "正在为你加载心动推荐曲库...") }
+            return
+        }
+        playerEngine.playQueue(combined, 0)
+    }
+
+    fun playRoamingMix() {
+        val pool = (_homeFeedState.value.recommendedTracks + _homeFeedState.value.dailyTracks)
+            .distinctBy { "${it.platform.name}:${it.id}" }
+            .shuffled()
+            .map { it.toPlayableTrackEntity() }
+        val fallbackLocal = libraryState.value.allTracks.shuffled()
+        val finalQueue = (pool + fallbackLocal).distinctBy { it.uriString }
+        if (finalQueue.isEmpty()) {
+            refreshHomeFeed(null)
+            return
+        }
+        playerEngine.playQueue(finalQueue, 0)
+    }
+
+    fun updateSearchQueryOnline(query: String) {
+        val localMatches = if (query.isBlank()) emptyList() else filterLocalTracks(query)
+        _onlineSearchState.update {
+            it.copy(
+                query = query,
+                localResults = localMatches,
+                hasSearched = if (query.isBlank()) false else it.hasSearched,
+                onlineResults = if (query.isBlank()) emptyList() else it.onlineResults,
+            )
+        }
+    }
+
+    fun selectSearchPlatform(platform: MusicPlatform?, localOnly: Boolean = false) {
+        _onlineSearchState.update {
+            it.copy(
+                selectedPlatform = platform,
+                localOnly = localOnly,
+            )
+        }
+        val currentQuery = _onlineSearchState.value.query.trim()
+        if (currentQuery.isNotBlank()) {
+            executeUnifiedSearch(currentQuery)
+        }
+    }
+
+    fun executeUnifiedSearch(query: String = _onlineSearchState.value.query) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return
+
+        val currentState = _onlineSearchState.value
+        val updatedRecent = (listOf(trimmed) + currentState.recentQueries.filterNot { it == trimmed }).take(10)
+        val localMatches = filterLocalTracks(trimmed)
+
+        if (currentState.localOnly) {
+            searchJob?.cancel()
+            _onlineSearchState.update {
+                it.copy(
+                    query = trimmed,
+                    recentQueries = updatedRecent,
+                    localResults = localMatches,
+                    onlineResults = emptyList(),
+                    isSearching = false,
+                    hasSearched = true,
+                )
+            }
+            return
+        }
+
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            _onlineSearchState.update {
+                it.copy(
+                    query = trimmed,
+                    recentQueries = updatedRecent,
+                    localResults = localMatches,
+                    isSearching = true,
+                    hasSearched = true,
+                )
+            }
+            val online = streamingRepository.search(trimmed, currentState.selectedPlatform)
+            _onlineSearchState.update {
+                it.copy(
+                    onlineResults = online,
+                    localResults = filterLocalTracks(trimmed),
+                    isSearching = false,
+                    hasSearched = true,
+                )
+            }
+        }
+    }
+
+    fun clearRecentSearchQueries() {
+        _onlineSearchState.update { it.copy(recentQueries = emptyList()) }
+    }
+
+    fun refreshSearchDiscoverBoards() {
+        discoverFetchJob?.cancel()
+        discoverFetchJob = viewModelScope.launch {
+            _searchDiscoverState.update { it.copy(isLoading = true, errorMessage = null) }
+            _searchDiscoverState.value = streamingRepository.fetchSearchDiscoverBoards()
+        }
+    }
+
+    fun openRadarPlaylist(card: HomePlaylistCard) {
+        _activeOnlinePlaylist.value = OnlinePlaylistViewState(
+            id = card.id,
+            title = card.title.replace("\n", " "),
+            subtitle = card.subtitle,
+            coverUrl = card.coverUrl,
+            badge = card.platform.shortName,
+            platform = card.platform,
+            tracks = card.tracks,
+            isLoading = false,
+        )
+    }
+
+    fun openChartBoard(chart: ChartGridItem) {
+        viewModelScope.launch {
+            _activeOnlinePlaylist.value = OnlinePlaylistViewState(
+                id = chart.id,
+                title = chart.title,
+                subtitle = chart.subtitle,
+                coverUrl = chart.coverUrl,
+                badge = chart.badge,
+                platform = chart.platform,
+                tracks = emptyList(),
+                isLoading = true,
+            )
+            val tracks = runCatching {
+                streamingRepository.fetchNeteasePlaylistTracks(chart.playlistId, 40)
+            }.getOrDefault(emptyList())
+            _activeOnlinePlaylist.update { cur ->
+                if (cur?.id == chart.id) cur.copy(tracks = tracks, isLoading = false) else cur
+            }
+        }
+    }
+
+    fun openPlatformQuickPlaylists(platform: MusicPlatform) {
+        viewModelScope.launch {
+            _selectedQuickPlatform.value = platform
+            _isLoadingPlatformPlaylists.value = true
+            _platformQuickPlaylists.value = runCatching {
+                streamingRepository.fetchPlatformQuickPlaylists(platform)
+            }.getOrDefault(emptyList())
+            _isLoadingPlatformPlaylists.value = false
+        }
+    }
+
+    fun openQuickPlaylistDetail(playlist: PlatformQuickPlaylist) {
+        viewModelScope.launch {
+            _activeOnlinePlaylist.value = OnlinePlaylistViewState(
+                id = playlist.id,
+                title = playlist.title,
+                subtitle = playlist.subtitle,
+                coverUrl = playlist.coverUrl,
+                badge = playlist.platform.displayName,
+                platform = playlist.platform,
+                tracks = playlist.tracks,
+                isLoading = playlist.tracks.isEmpty(),
+            )
+            if (playlist.tracks.isEmpty()) {
+                val loaded = runCatching {
+                    streamingRepository.fetchQuickPlaylistTracks(playlist)
+                }.getOrDefault(emptyList())
+                _activeOnlinePlaylist.update { cur ->
+                    if (cur?.id == playlist.id) cur.copy(tracks = loaded, isLoading = false) else cur
+                }
+            }
+        }
+    }
+
+    private fun filterLocalTracks(query: String): List<DsfTrackEntity> {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) return emptyList()
+        return libraryState.value.allTracks.filter { track ->
+            track.title.lowercase().contains(q) ||
+                track.artist.lowercase().contains(q) ||
+                track.album.lowercase().contains(q) ||
+                track.containerFormat.lowercase().contains(q)
+        }
+    }
+
+    companion object {
+        const val LOCAL_MUSIC_CARD_ID = "local_music_all"
+        const val LIKED_MUSIC_CARD_ID = "fav_all_liked"
+
+        fun factory(container: AppContainer): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return PureDsfViewModel(
+                        libraryRepository = container.libraryRepository,
+                        dspPreferences = container.dspPreferences,
+                        lyricsRepository = container.lyricsRepository,
+                        streamingRepository = container.streamingRepository,
+                        userPlaylistStore = container.userPlaylistStore,
+                        playerEngine = container.playerEngine,
+                    ) as T
+                }
+            }
+    }
+}

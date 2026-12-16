@@ -1,0 +1,1789 @@
+package com.example.player
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaPlayer
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.PowerManager
+import android.os.Process
+import com.example.data.DsfLibraryRepository
+import com.example.data.DsfTrackEntity
+import com.example.data.DspPreferencesRepository
+import com.example.data.RepeatMode
+import com.example.data.StreamingPlatformRepository
+import com.example.dsf.DsdToPcmConverter
+import com.example.dsf.DsfByteSource
+import com.example.dsf.DspSettings
+import com.example.dsf.EqualizerSettings
+import com.example.dsf.OutputBitFormat
+import com.example.dsf.PcmPostProcessor
+import com.example.dsf.PlaybackQualityPreference
+import com.example.dsf.RealTimeEqualizerProcessor
+import com.example.dsf.TargetSampleRateSetting
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import kotlinx.coroutines.runBlocking
+import okhttp3.Request
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.log10
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class PlayerUiState(
+    val queue: List<DsfTrackEntity> = emptyList(),
+    val currentIndex: Int = -1,
+    val currentTrack: DsfTrackEntity? = null,
+    val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val outputPcmSampleRateHz: Int = 0,
+    val outputBitFormat: OutputBitFormat = OutputBitFormat.FLOAT_32,
+    val decimationRatio: Int = 0,
+    val lpfCutoffHz: Int = 30_000,
+    val sacdGainBoost6Db: Boolean = true,
+    val repeatMode: RepeatMode = RepeatMode.OFF,
+    val shuffleEnabled: Boolean = false,
+    val waveformLevels: List<Float> = List(28) { 0.04f },
+    val peakDbLeft: Float = -60f,
+    val peakDbRight: Float = -60f,
+    val outputDeviceSummary: String = "系统默认音频输出",
+    val usbDacConnected: Boolean = false,
+    val usbExclusiveActive: Boolean = false,
+    val activeStreamQualityLabel: String? = null,
+    val actualSourceBitrateBps: Int = 0,
+    val actualSourceSampleRateHz: Int = 0,
+    val actualSourceMime: String? = null,
+    val errorMessage: String? = null,
+)
+
+class DsfPlayerEngine(
+    private val context: Context,
+    private val libraryRepository: DsfLibraryRepository,
+    private val dspPreferencesRepository: DspPreferencesRepository,
+    private val streamingRepository: StreamingPlatformRepository,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val audioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "MyMusic-AudioDecode").apply {
+            priority = Thread.MAX_PRIORITY
+        }
+    }
+
+    private val _state = MutableStateFlow(PlayerUiState())
+    val state: StateFlow<PlayerUiState> = _state.asStateFlow()
+
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private val isStopRequested = AtomicBoolean(false)
+    private val isPausedFlag = AtomicBoolean(false)
+    private val pendingSeekMs = AtomicLong(-1L)
+
+    @Volatile
+    private var activeDspSettings: DspSettings = DspSettings()
+
+    @Volatile
+    private var activePlaybackQuality: PlaybackQualityPreference = PlaybackQualityPreference.AUTO
+
+    @Volatile
+    private var activeEqualizerSettings: EqualizerSettings = EqualizerSettings()
+
+    @Volatile
+    private var activeTrackTaskId = 0L
+
+    @Volatile
+    private var activeAudioTrack: AudioTrack? = null
+
+    @Volatile
+    private var activeMediaPlayer: MediaPlayer? = null
+
+    init {
+        refreshOutputDeviceInfo()
+        scope.launch {
+            dspPreferencesRepository.dspSettings.collect { settings ->
+                val prev = activeDspSettings
+                val track = _state.value.currentTrack
+                val pcmStructuralChanged =
+                    prev.outputBitFormat != settings.outputBitFormat ||
+                        prev.bufferMode != settings.bufferMode ||
+                        prev.usbExclusiveMode != settings.usbExclusiveMode ||
+                        prev.antiStutterBufferEnabled != settings.antiStutterBufferEnabled
+                val dsdStructuralChanged =
+                    prev.targetSampleRate != settings.targetSampleRate ||
+                        prev.lpfCutoff != settings.lpfCutoff ||
+                        prev.firWindowType != settings.firWindowType ||
+                        prev.sacdGainBoost6Db != settings.sacdGainBoost6Db ||
+                        prev.softLimiterEnabled != settings.softLimiterEnabled
+
+                activeDspSettings = settings
+                refreshOutputDeviceInfo()
+                _state.update {
+                    it.copy(
+                        lpfCutoffHz = settings.lpfCutoff.hz,
+                        sacdGainBoost6Db = settings.sacdGainBoost6Db,
+                        outputBitFormat = settings.outputBitFormat,
+                    )
+                }
+                if (track != null && (pcmStructuralChanged || (track.isDsd && dsdStructuralChanged))) {
+                    reloadCurrentTrackAtCurrentPosition()
+                }
+            }
+        }
+        scope.launch {
+            dspPreferencesRepository.playbackQuality.collect { quality ->
+                val prev = activePlaybackQuality
+                activePlaybackQuality = quality
+                val track = _state.value.currentTrack
+                if (prev != quality && track != null) {
+                    reloadCurrentTrackAtCurrentPosition()
+                }
+            }
+        }
+        scope.launch {
+            dspPreferencesRepository.equalizerSettings.collect { eq ->
+                activeEqualizerSettings = eq
+            }
+        }
+        scope.launch {
+            dspPreferencesRepository.repeatMode.collect { mode ->
+                _state.update { it.copy(repeatMode = mode) }
+            }
+        }
+        scope.launch {
+            dspPreferencesRepository.shuffleEnabled.collect { enabled ->
+                _state.update { it.copy(shuffleEnabled = enabled) }
+            }
+        }
+    }
+
+    private fun findPreferredUsbDevice(): AudioDeviceInfo? {
+        return runCatching {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
+        }.getOrNull()
+    }
+
+    fun refreshOutputDeviceInfo() {
+        val usbDevice = findPreferredUsbDevice()
+        val usbExclusiveActive = usbDevice != null && activeDspSettings.usbExclusiveMode
+        val summary = runCatching {
+            val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val preferred = usbDevice ?: devices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            } ?: devices.firstOrNull()
+
+            if (preferred == null) {
+                "系统默认音频输出"
+            } else {
+                val typeLabel = when (preferred.type) {
+                    AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET ->
+                        if (usbExclusiveActive) "USB DAC 独占直通" else "USB DAC 外接声卡"
+                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "有线耳机 / Line-Out"
+                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "蓝牙 A2DP 音频"
+                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "内置扬声器"
+                    else -> preferred.productName?.toString()?.ifBlank { null } ?: "音频输出设备"
+                }
+                val rates = preferred.sampleRates
+                if (rates.isNotEmpty()) {
+                    val maxK = rates.maxOrNull()?.div(1000) ?: 48
+                    "$typeLabel（硬件最高支持 ${maxK} kHz）"
+                } else {
+                    typeLabel
+                }
+            }
+        }.getOrDefault("系统默认音频输出")
+
+        _state.update {
+            it.copy(
+                outputDeviceSummary = summary,
+                usbDacConnected = usbDevice != null,
+                usbExclusiveActive = usbExclusiveActive,
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquirePlaybackLocks() {
+        if (!activeDspSettings.backgroundThreadBoost) return
+        runCatching {
+            val wl = wakeLock ?: powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "MyMusic:AudioEngineWakeLock",
+            ).apply { setReferenceCounted(false) }.also { wakeLock = it }
+            if (!wl.isHeld) wl.acquire(60 * 60 * 1000L)
+        }
+        runCatching {
+            val wfl = wifiLock ?: wifiManager?.createWifiLock(
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                "MyMusic:AudioStreamWifiLock",
+            )?.apply { setReferenceCounted(false) }?.also { wifiLock = it }
+            if (wfl != null && !wfl.isHeld) wfl.acquire()
+        }
+    }
+
+    private fun releasePlaybackLocks() {
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+    }
+
+    fun playQueue(tracks: List<DsfTrackEntity>, startIndex: Int) {
+        if (tracks.isEmpty() || startIndex !in tracks.indices) return
+        refreshOutputDeviceInfo()
+        _state.update {
+            it.copy(
+                queue = tracks,
+                currentIndex = startIndex,
+                currentTrack = tracks[startIndex],
+                errorMessage = null,
+            )
+        }
+        startPlaybackOfTrack(tracks[startIndex], startPositionMs = 0L, autoPlay = true)
+    }
+
+    fun addToQueue(track: DsfTrackEntity) {
+        val currentQueue = _state.value.queue.toMutableList()
+        if (currentQueue.isEmpty()) {
+            playQueue(listOf(track), 0)
+            return
+        }
+        if (currentQueue.none { it.uriString == track.uriString }) {
+            currentQueue.add(track)
+            _state.update { it.copy(queue = currentQueue) }
+        }
+    }
+
+    fun removeFromQueue(index: Int) {
+        val current = _state.value
+        val queue = current.queue.toMutableList()
+        if (index !in queue.indices) return
+
+        val removedCurrent = index == current.currentIndex
+        queue.removeAt(index)
+
+        if (queue.isEmpty()) {
+            stopAndClear()
+            return
+        }
+
+        val newIndex = when {
+            removedCurrent -> index.coerceAtMost(queue.lastIndex)
+            index < current.currentIndex -> current.currentIndex - 1
+            else -> current.currentIndex
+        }
+        _state.update {
+            it.copy(
+                queue = queue,
+                currentIndex = newIndex,
+                currentTrack = queue[newIndex],
+            )
+        }
+        if (removedCurrent) {
+            startPlaybackOfTrack(queue[newIndex], 0L, autoPlay = current.isPlaying)
+        }
+    }
+
+    fun clearQueue() {
+        stopAndClear()
+    }
+
+    fun togglePlayPause() {
+        val track = _state.value.currentTrack ?: return
+        if (_state.value.isPlaying) {
+            pause()
+        } else {
+            if (activeAudioTrack == null && activeMediaPlayer == null) {
+                startPlaybackOfTrack(track, _state.value.positionMs, autoPlay = true)
+            } else {
+                resume()
+            }
+        }
+    }
+
+    fun pause() {
+        isPausedFlag.set(true)
+        releasePlaybackLocks()
+        runCatching { activeAudioTrack?.pause() }
+        runCatching {
+            activeMediaPlayer?.let { mp ->
+                if (mp.isPlaying) mp.pause()
+            }
+        }
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                waveformLevels = List(28) { 0.04f },
+                peakDbLeft = -60f,
+                peakDbRight = -60f,
+            )
+        }
+        DsfPlaybackService.sync(context, _state.value)
+    }
+
+    fun resume() {
+        if (!requestAudioFocus()) return
+        refreshOutputDeviceInfo()
+        acquirePlaybackLocks()
+        isPausedFlag.set(false)
+        runCatching { activeAudioTrack?.play() }
+        runCatching {
+            activeMediaPlayer?.let { mp ->
+                if (!mp.isPlaying) mp.start()
+            }
+        }
+        _state.update { it.copy(isPlaying = true, errorMessage = null) }
+        DsfPlaybackService.sync(context, _state.value)
+    }
+
+    fun seekTo(positionMs: Long) {
+        val current = _state.value
+        val track = current.currentTrack ?: return
+        val maxDur = current.durationMs.coerceAtLeast(track.durationMs)
+        val clamped = positionMs.coerceIn(0L, maxDur)
+        pendingSeekMs.set(clamped)
+        _state.update { it.copy(positionMs = clamped) }
+        if (activeAudioTrack == null && activeMediaPlayer == null) {
+            startPlaybackOfTrack(track, clamped, autoPlay = current.isPlaying)
+        }
+    }
+
+    fun skipNext() {
+        val current = _state.value
+        val queue = current.queue
+        if (queue.isEmpty()) return
+
+        val nextIdx = if (current.shuffleEnabled && queue.size > 1) {
+            val candidates = queue.indices.filter { it != current.currentIndex }
+            candidates.random()
+        } else if (current.currentIndex + 1 < queue.size) {
+            current.currentIndex + 1
+        } else if (current.repeatMode == RepeatMode.ALL) {
+            0
+        } else {
+            return
+        }
+        playIndex(nextIdx)
+    }
+
+    fun skipPrevious() {
+        val current = _state.value
+        val queue = current.queue
+        if (queue.isEmpty()) return
+
+        if (current.positionMs > 3000L) {
+            seekTo(0L)
+            return
+        }
+
+        val prevIdx = if (current.currentIndex - 1 >= 0) {
+            current.currentIndex - 1
+        } else if (current.repeatMode == RepeatMode.ALL) {
+            queue.lastIndex
+        } else {
+            0
+        }
+        playIndex(prevIdx)
+    }
+
+    fun playIndex(index: Int) {
+        val queue = _state.value.queue
+        if (index !in queue.indices) return
+        val track = queue[index]
+        _state.update {
+            it.copy(
+                currentIndex = index,
+                currentTrack = track,
+                positionMs = 0L,
+                durationMs = track.durationMs,
+                errorMessage = null,
+            )
+        }
+        startPlaybackOfTrack(track, 0L, autoPlay = true)
+    }
+
+    fun toggleShuffle() {
+        scope.launch {
+            val next = !_state.value.shuffleEnabled
+            dspPreferencesRepository.setShuffleEnabled(next)
+        }
+    }
+
+    fun cycleRepeatMode() {
+        scope.launch {
+            val next = when (_state.value.repeatMode) {
+                RepeatMode.OFF -> RepeatMode.ALL
+                RepeatMode.ALL -> RepeatMode.ONE
+                RepeatMode.ONE -> RepeatMode.OFF
+            }
+            dspPreferencesRepository.setRepeatMode(next)
+        }
+    }
+
+    fun stopAndClear() {
+        activeTrackTaskId++
+        isStopRequested.set(true)
+        isPausedFlag.set(false)
+        releasePlaybackLocks()
+        releaseActiveOutputs()
+        abandonAudioFocus()
+        _state.update {
+            it.copy(
+                queue = emptyList(),
+                currentIndex = -1,
+                currentTrack = null,
+                isPlaying = false,
+                isBuffering = false,
+                positionMs = 0L,
+                durationMs = 0L,
+                waveformLevels = List(28) { 0.04f },
+                peakDbLeft = -60f,
+                peakDbRight = -60f,
+                activeStreamQualityLabel = null,
+                actualSourceBitrateBps = 0,
+                actualSourceSampleRateHz = 0,
+                actualSourceMime = null,
+            )
+        }
+        DsfPlaybackService.stop(context)
+    }
+
+    private fun reloadCurrentTrackAtCurrentPosition() {
+        val current = _state.value
+        val track = current.currentTrack ?: return
+        startPlaybackOfTrack(track, current.positionMs, autoPlay = current.isPlaying)
+    }
+
+    private fun startPlaybackOfTrack(track: DsfTrackEntity, startPositionMs: Long, autoPlay: Boolean) {
+        if (autoPlay && !requestAudioFocus()) {
+            _state.update { it.copy(errorMessage = "无法获取系统音频焦点") }
+            return
+        }
+
+        val taskId = ++activeTrackTaskId
+        isStopRequested.set(true)
+        isPausedFlag.set(!autoPlay)
+        pendingSeekMs.set(-1L)
+        releaseActiveOutputs()
+
+        _state.update {
+            it.copy(
+                currentTrack = track,
+                isBuffering = true,
+                isPlaying = autoPlay,
+                positionMs = startPositionMs,
+                durationMs = track.durationMs,
+                activeStreamQualityLabel = null,
+                actualSourceBitrateBps = track.bitrateBps,
+                actualSourceSampleRateHz = track.samplingFrequencyHz,
+                actualSourceMime = track.mimeType,
+                errorMessage = null,
+            )
+        }
+        DsfPlaybackService.sync(context, _state.value)
+
+        audioExecutor.execute {
+            if (taskId != activeTrackTaskId) return@execute
+            if (activeDspSettings.backgroundThreadBoost) {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+            }
+            if (autoPlay) acquirePlaybackLocks() else releasePlaybackLocks()
+            isStopRequested.set(false)
+            if (track.isDsd) {
+                runDsdPlaybackLoop(taskId, track, startPositionMs, autoPlay)
+            } else {
+                val isRemoteTrack = track.platformSource != null ||
+                    track.uriString.startsWith("http://", ignoreCase = true) ||
+                    track.uriString.startsWith("https://", ignoreCase = true) ||
+                    track.uriString.startsWith("platform://", ignoreCase = true)
+
+                var resolvedUrl: String? = null
+                var headers: Map<String, String> = emptyMap()
+                if (isRemoteTrack && !track.uriString.startsWith("file://")) {
+                    val qualityPref = activePlaybackQuality
+                    val resolved = runCatching {
+                        runBlocking { streamingRepository.resolvePlayableStream(track, qualityPref) }
+                    }
+                    if (resolved.isFailure) {
+                        if (taskId == activeTrackTaskId && !isStopRequested.get()) {
+                            releasePlaybackLocks()
+                            _state.update {
+                                it.copy(
+                                    isPlaying = false,
+                                    isBuffering = false,
+                                    errorMessage = resolved.exceptionOrNull()?.message ?: "无法解析在线音源",
+                                )
+                            }
+                            DsfPlaybackService.sync(context, _state.value)
+                        }
+                        return@execute
+                    }
+                    val streamInfo = resolved.getOrNull()
+                    resolvedUrl = streamInfo?.url
+                    headers = streamInfo?.headers ?: emptyMap()
+                    if (streamInfo != null && taskId == activeTrackTaskId) {
+                        _state.update {
+                            it.copy(
+                                activeStreamQualityLabel = streamInfo.qualityLabel.ifBlank { null },
+                                actualSourceBitrateBps = streamInfo.bitrateBps,
+                                actualSourceMime = streamInfo.codecFormat.ifBlank { null },
+                            )
+                        }
+                    }
+                }
+
+                val handledByCodec = runStandardCodecPlaybackLoop(
+                    taskId = taskId,
+                    track = track,
+                    startPositionMs = startPositionMs,
+                    autoPlay = autoPlay,
+                    remoteUrl = resolvedUrl,
+                    remoteHeaders = headers,
+                )
+                if (!handledByCodec && taskId == activeTrackTaskId && !isStopRequested.get()) {
+                    runMediaPlayerFallbackLoop(
+                        taskId = taskId,
+                        track = track,
+                        startPositionMs = startPositionMs,
+                        autoPlay = autoPlay,
+                        remoteUrl = resolvedUrl,
+                        remoteHeaders = headers,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun runDsdPlaybackLoop(
+        taskId: Long,
+        track: DsfTrackEntity,
+        startPositionMs: Long,
+        autoPlay: Boolean,
+    ) {
+        var byteSource: DsfByteSource? = null
+        var audioTrack: AudioTrack? = null
+
+        try {
+            byteSource = libraryRepository.openByteSource(track.uriString)
+            val initSettings = activeDspSettings
+            val qualityOverride = activePlaybackQuality
+            val effectiveSettings = if (qualityOverride != PlaybackQualityPreference.AUTO) {
+                initSettings.copy(targetSampleRate = qualityOverride.targetDsdRate)
+            } else {
+                initSettings
+            }
+            val outputChannels = if (track.channelCount == 1) 1 else 2
+
+            val (converter, createdTrack, actualBitFormat) = createConverterAndAudioTrack(
+                dsdSampleRateHz = track.samplingFrequencyHz,
+                sourceChannelCount = track.channelCount,
+                outputChannels = outputChannels,
+                isLsbFirst = track.bitsPerSample == 1,
+                settings = effectiveSettings,
+            )
+            audioTrack = createdTrack
+            activeAudioTrack = createdTrack
+            val eqProcessor = RealTimeEqualizerProcessor(converter.outputSampleRateHz)
+
+            val decimationRatio = track.samplingFrequencyHz / converter.outputSampleRateHz
+            _state.update {
+                it.copy(
+                    isBuffering = false,
+                    outputPcmSampleRateHz = converter.outputSampleRateHz,
+                    outputBitFormat = actualBitFormat,
+                    decimationRatio = decimationRatio,
+                    lpfCutoffHz = initSettings.lpfCutoff.hz,
+                    sacdGainBoost6Db = initSettings.sacdGainBoost6Db,
+                    activeStreamQualityLabel = "${track.dsdRateLabel} · 1-Bit DSD 无损",
+                    actualSourceSampleRateHz = track.samplingFrequencyHz,
+                    actualSourceMime = "audio/dsd",
+                )
+            }
+            DsfPlaybackService.sync(context, _state.value)
+
+            if (autoPlay && !isPausedFlag.get()) {
+                createdTrack.play()
+            }
+
+            val isByteInterleavedDff = track.containerFormat == "DFF" || track.blockSizePerChannel <= 1
+            val blockSize = if (isByteInterleavedDff) 2048 else track.blockSizePerChannel.coerceAtLeast(1)
+            val bytesPerChunkTotal = blockSize.toLong() * track.channelCount
+            val totalBlocks = ((track.dataByteSize + bytesPerChunkTotal - 1L) / bytesPerChunkTotal).coerceAtLeast(1L)
+            val samplesPerBlock = blockSize.toLong() * 8L
+
+            var currentBlock = ((startPositionMs * track.samplingFrequencyHz) / (1000L * samplesPerBlock))
+                .coerceIn(0L, totalBlocks - 1L)
+
+            val rawFrameBuffer = ByteArray(blockSize * track.channelCount)
+            val channelBlocks = Array(track.channelCount) { ByteArray(blockSize) }
+            val maxSamplesPerBlock = (blockSize / converter.bytesPerStep) + 1
+            val pcmSourceInterleaved = FloatArray(maxSamplesPerBlock * track.channelCount)
+            val pcmOutputBuffer = FloatArray(maxSamplesPerBlock * outputChannels)
+            val pcm16OutputBuffer = ShortArray(maxSamplesPerBlock * outputChannels)
+
+            var lastUiUpdateMs = 0L
+            var completedNaturally = false
+
+            while (taskId == activeTrackTaskId && !isStopRequested.get()) {
+                val seekTarget = pendingSeekMs.getAndSet(-1L)
+                if (seekTarget >= 0L) {
+                    currentBlock = ((seekTarget * track.samplingFrequencyHz) / (1000L * samplesPerBlock))
+                        .coerceIn(0L, totalBlocks - 1L)
+                    converter.reset()
+                    eqProcessor.reset()
+                    runCatching {
+                        createdTrack.pause()
+                        createdTrack.flush()
+                        if (!isPausedFlag.get()) createdTrack.play()
+                    }
+                }
+
+                if (isPausedFlag.get()) {
+                    Thread.sleep(25)
+                    continue
+                }
+
+                if (currentBlock >= totalBlocks) {
+                    completedNaturally = true
+                    break
+                }
+
+                val fileOffset = track.dataOffset + currentBlock * bytesPerChunkTotal
+                val remainingDataBytes = (track.dataByteSize - currentBlock * bytesPerChunkTotal).coerceAtLeast(0L)
+                val toRead = rawFrameBuffer.size.toLong().coerceAtMost(remainingDataBytes).toInt()
+                if (toRead < track.channelCount * converter.bytesPerStep) {
+                    completedNaturally = true
+                    break
+                }
+
+                val bytesRead = byteSource.readFully(fileOffset, rawFrameBuffer, 0, toRead)
+                if (bytesRead < track.channelCount * converter.bytesPerStep) {
+                    completedNaturally = true
+                    break
+                }
+
+                val actualBytesPerChannel = bytesRead / track.channelCount
+                if (isByteInterleavedDff) {
+                    val chCount = track.channelCount
+                    for (b in 0 until actualBytesPerChannel) {
+                        val base = b * chCount
+                        for (ch in 0 until chCount) {
+                            channelBlocks[ch][b] = rawFrameBuffer[base + ch]
+                        }
+                    }
+                } else {
+                    for (ch in 0 until track.channelCount) {
+                        System.arraycopy(
+                            rawFrameBuffer,
+                            ch * blockSize,
+                            channelBlocks[ch],
+                            0,
+                            actualBytesPerChannel.coerceAtMost(blockSize),
+                        )
+                    }
+                }
+
+                val samplesBeforeBlock = currentBlock * samplesPerBlock
+                val remainingSamples = (track.sampleCountPerChannel - samplesBeforeBlock).coerceAtLeast(0L)
+                val validBytes = ((remainingSamples + 7L) / 8L).toInt()
+                    .coerceIn(0, actualBytesPerChannel)
+
+                if (validBytes < converter.bytesPerStep) {
+                    completedNaturally = true
+                    break
+                }
+
+                val liveSettings = activeDspSettings
+                val decodedFloats = converter.convertInterleavedBlock(
+                    channelBlocks = channelBlocks,
+                    validBytesPerChannel = validBytes,
+                    outPcm = pcmSourceInterleaved,
+                    preampGainDb = liveSettings.preampGainDb,
+                )
+
+                val outFloatsCount = if (track.channelCount <= 2) {
+                    System.arraycopy(pcmSourceInterleaved, 0, pcmOutputBuffer, 0, decodedFloats)
+                    decodedFloats
+                } else {
+                    downmixToStereo(
+                        src = pcmSourceInterleaved,
+                        srcChannels = track.channelCount,
+                        srcFloatCount = decodedFloats,
+                        dst = pcmOutputBuffer,
+                    )
+                }
+
+                converter.applyStereoPostProcessing(
+                    stereoBuffer = pcmOutputBuffer,
+                    floatCount = outFloatsCount,
+                    outputChannels = outputChannels,
+                    stereoMode = liveSettings.stereoMode,
+                    channelBalance = liveSettings.channelBalance,
+                )
+
+                eqProcessor.process(
+                    buffer = pcmOutputBuffer,
+                    floatCount = outFloatsCount,
+                    channels = outputChannels,
+                    settings = activeEqualizerSettings,
+                )
+
+                if (outFloatsCount > 0) {
+                    if (actualBitFormat == OutputBitFormat.PCM_16_TPDF) {
+                        converter.quantizeTo16BitTpdf(pcmOutputBuffer, outFloatsCount, pcm16OutputBuffer)
+                        createdTrack.write(pcm16OutputBuffer, 0, outFloatsCount, AudioTrack.WRITE_BLOCKING)
+                    } else {
+                        createdTrack.write(pcmOutputBuffer, 0, outFloatsCount, AudioTrack.WRITE_BLOCKING)
+                    }
+                }
+
+                currentBlock++
+
+                val now = System.currentTimeMillis()
+                if (now - lastUiUpdateMs >= 40L) {
+                    lastUiUpdateMs = now
+                    val posMs = ((currentBlock * samplesPerBlock * 1000L) / track.samplingFrequencyHz)
+                        .coerceIn(0L, track.durationMs)
+                    val (bars, dbL, dbR) = computeTelemetry(pcmOutputBuffer, outFloatsCount, outputChannels)
+                    _state.update {
+                        it.copy(
+                            positionMs = posMs,
+                            waveformLevels = bars,
+                            peakDbLeft = dbL,
+                            peakDbRight = dbR,
+                        )
+                    }
+                }
+            }
+
+            if (completedNaturally && taskId == activeTrackTaskId && !isStopRequested.get()) {
+                scope.launch { handleTrackCompleted(taskId) }
+            }
+        } catch (e: Exception) {
+            if (taskId == activeTrackTaskId && !isStopRequested.get()) {
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        errorMessage = e.message ?: "DSD 音频流解码失败",
+                    )
+                }
+                DsfPlaybackService.sync(context, _state.value)
+            }
+        } finally {
+            if (taskId == activeTrackTaskId) {
+                releasePlaybackLocks()
+            }
+            runCatching { byteSource?.close() }
+            if (activeAudioTrack === audioTrack) {
+                activeAudioTrack = null
+            }
+            runCatching {
+                audioTrack?.pause()
+                audioTrack?.flush()
+                audioTrack?.release()
+            }
+        }
+    }
+
+    /**
+     * Decodes standard PCM & compressed audio (FLAC, MP3, WAV, AAC, M4A, ALAC, OGG, OPUS, AIFF,
+     * AMR, WEBM, MKA, etc.) via MediaExtractor + MediaCodec and routes PCM frames through the
+     * shared audiophile post-processor (gain, soft limiter, crossfeed, balance, 16-bit TPDF / 32f).
+     * Returns false if the format needs MediaPlayer fallback (e.g. MIDI).
+     */
+    private fun runStandardCodecPlaybackLoop(
+        taskId: Long,
+        track: DsfTrackEntity,
+        startPositionMs: Long,
+        autoPlay: Boolean,
+        remoteUrl: String?,
+        remoteHeaders: Map<String, String>,
+    ): Boolean {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        var audioTrack: AudioTrack? = null
+
+        try {
+            val uri = Uri.parse(remoteUrl ?: track.uriString)
+            var activeExtractor = extractor
+            var audioTrackIndex = -1
+            var inputFormat: MediaFormat? = null
+            var mime = ""
+
+            val directOk = runCatching {
+                if (remoteUrl != null) {
+                    activeExtractor.setDataSource(remoteUrl, remoteHeaders)
+                } else if (uri.scheme == "file" && uri.path != null) {
+                    activeExtractor.setDataSource(uri.path!!)
+                } else {
+                    activeExtractor.setDataSource(context, uri, null)
+                }
+                true
+            }.getOrDefault(false)
+
+            if (directOk) {
+                for (i in 0 until activeExtractor.trackCount) {
+                    val fmt = activeExtractor.getTrackFormat(i)
+                    val m = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                    if (m.startsWith("audio/")) {
+                        audioTrackIndex = i
+                        inputFormat = fmt
+                        mime = m
+                        break
+                    }
+                }
+            }
+
+            // Fallback: download stream into cache via OkHttp if direct MediaExtractor HTTP fails
+            if ((audioTrackIndex < 0 || inputFormat == null) && remoteUrl != null) {
+                val cached = downloadRemoteStreamToCache(remoteUrl, remoteHeaders)
+                if (cached != null && cached.exists() && cached.length() > 4096L) {
+                    runCatching { activeExtractor.release() }
+                    val cacheExtractor = MediaExtractor()
+                    val cacheOk = runCatching {
+                        cacheExtractor.setDataSource(cached.absolutePath)
+                        true
+                    }.getOrDefault(false)
+                    if (cacheOk) {
+                        for (i in 0 until cacheExtractor.trackCount) {
+                            val fmt = cacheExtractor.getTrackFormat(i)
+                            val m = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                            if (m.startsWith("audio/")) {
+                                activeExtractor = cacheExtractor
+                                audioTrackIndex = i
+                                inputFormat = fmt
+                                mime = m
+                                break
+                            }
+                        }
+                    } else {
+                        runCatching { cacheExtractor.release() }
+                    }
+                }
+            }
+
+            if (audioTrackIndex < 0 || inputFormat == null) {
+                runCatching { activeExtractor.release() }
+                return false
+            }
+            return runCodecWithPreparedExtractor(
+                taskId = taskId,
+                track = track,
+                startPositionMs = startPositionMs,
+                autoPlay = autoPlay,
+                extractor = activeExtractor,
+                audioTrackIndex = audioTrackIndex,
+                inputFormat = inputFormat,
+                mime = mime,
+            )
+        } catch (_: Throwable) {
+            runCatching { extractor.release() }
+            return false
+        }
+    }
+
+    private fun runCodecWithPreparedExtractor(
+        taskId: Long,
+        track: DsfTrackEntity,
+        startPositionMs: Long,
+        autoPlay: Boolean,
+        extractor: MediaExtractor,
+        audioTrackIndex: Int,
+        inputFormat: MediaFormat,
+        mime: String,
+    ): Boolean {
+        var codec: MediaCodec? = null
+        var audioTrack: AudioTrack? = null
+        try {
+
+            extractor.selectTrack(audioTrackIndex)
+            if (startPositionMs > 0L) {
+                extractor.seekTo(startPositionMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            }
+
+            var sampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else {
+                track.samplingFrequencyHz.coerceAtLeast(44_100)
+            }
+            var sourceChannels = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+            } else {
+                track.channelCount.coerceAtLeast(2)
+            }
+            var outputChannels = if (sourceChannels == 1) 1 else 2
+            var pcmEncoding = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                inputFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)
+            ) {
+                inputFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
+            val durationUs = if (inputFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                inputFormat.getLong(MediaFormat.KEY_DURATION)
+            } else {
+                track.durationMs * 1000L
+            }
+            val resolvedDurationMs = (durationUs / 1000L).coerceAtLeast(track.durationMs)
+
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(inputFormat, null, null, 0)
+            codec.start()
+
+            val initSettings = activeDspSettings
+            var (createdTrack, actualBitFormat) = createPcmAudioTrack(sampleRate, outputChannels, initSettings)
+            audioTrack = createdTrack
+            activeAudioTrack = createdTrack
+            var processor = PcmPostProcessor(sampleRate)
+            var eqProcessor = RealTimeEqualizerProcessor(sampleRate)
+
+            val extractedBitrate = if (inputFormat.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                inputFormat.getInteger(MediaFormat.KEY_BIT_RATE)
+            } else {
+                0
+            }
+
+            _state.update {
+                it.copy(
+                    isBuffering = false,
+                    durationMs = resolvedDurationMs,
+                    outputPcmSampleRateHz = sampleRate,
+                    outputBitFormat = actualBitFormat,
+                    decimationRatio = 1,
+                    actualSourceSampleRateHz = sampleRate,
+                    actualSourceBitrateBps = if (extractedBitrate > 0) extractedBitrate else it.actualSourceBitrateBps,
+                    actualSourceMime = mime,
+                )
+            }
+            DsfPlaybackService.sync(context, _state.value)
+
+            if (autoPlay && !isPausedFlag.get()) {
+                createdTrack.play()
+            }
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            var inputEos = false
+            var outputEos = false
+            var completedNaturally = false
+            var lastUiUpdateMs = 0L
+
+            var floatScratch = FloatArray(16384)
+            var outStereoBuffer = FloatArray(16384)
+            var outShortBuffer = ShortArray(16384)
+
+            while (taskId == activeTrackTaskId && !isStopRequested.get() && !outputEos) {
+                val seekTarget = pendingSeekMs.getAndSet(-1L)
+                if (seekTarget >= 0L) {
+                    extractor.seekTo(seekTarget * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                    codec.flush()
+                    processor.reset()
+                    eqProcessor.reset()
+                    inputEos = false
+                    outputEos = false
+                    runCatching {
+                        audioTrack?.pause()
+                        audioTrack?.flush()
+                        if (!isPausedFlag.get()) audioTrack?.play()
+                    }
+                }
+
+                if (isPausedFlag.get()) {
+                    Thread.sleep(25)
+                    continue
+                }
+
+                if (!inputEos) {
+                    val inIdx = codec.dequeueInputBuffer(5000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                                )
+                                inputEos = true
+                            } else {
+                                val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 5000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val newFmt = codec.outputFormat
+                        val newRate = if (newFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            newFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        } else {
+                            sampleRate
+                        }
+                        val newCh = if (newFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            newFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                        } else {
+                            sourceChannels
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                            newFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)
+                        ) {
+                            pcmEncoding = newFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        }
+                        val newOutCh = if (newCh == 1) 1 else 2
+                        if (newRate != sampleRate || newOutCh != outputChannels) {
+                            sampleRate = newRate
+                            sourceChannels = newCh
+                            outputChannels = newOutCh
+                            runCatching {
+                                audioTrack?.pause()
+                                audioTrack?.flush()
+                                audioTrack?.release()
+                            }
+                            val pair = createPcmAudioTrack(sampleRate, outputChannels, activeDspSettings)
+                            audioTrack = pair.first
+                            actualBitFormat = pair.second
+                            activeAudioTrack = pair.first
+                            processor = PcmPostProcessor(sampleRate)
+                            eqProcessor = RealTimeEqualizerProcessor(sampleRate)
+                            if (!isPausedFlag.get()) pair.first.play()
+                            _state.update {
+                                it.copy(
+                                    outputPcmSampleRateHz = sampleRate,
+                                    outputBitFormat = actualBitFormat,
+                                )
+                            }
+                            DsfPlaybackService.sync(context, _state.value)
+                        } else {
+                            sourceChannels = newCh
+                        }
+                    }
+
+                    outIdx >= 0 -> {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && bufferInfo.size > 0) {
+                            outBuf.position(bufferInfo.offset)
+                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                            val sampleCount = extractNormalizedPcm(
+                                buf = outBuf,
+                                byteCount = bufferInfo.size,
+                                pcmEncoding = pcmEncoding,
+                                ensureCapacity = { needed ->
+                                    if (floatScratch.size < needed) {
+                                        floatScratch = FloatArray(needed)
+                                        outStereoBuffer = FloatArray(needed)
+                                        outShortBuffer = ShortArray(needed)
+                                    }
+                                    floatScratch
+                                },
+                            )
+
+                            if (sampleCount > 0) {
+                                val liveSettings = activeDspSettings
+                                processor.applyGainAndLimiter(
+                                    buffer = floatScratch,
+                                    floatCount = sampleCount,
+                                    preampGainDb = liveSettings.preampGainDb,
+                                    softLimiterEnabled = liveSettings.softLimiterEnabled,
+                                )
+
+                                val outFloatsCount = if (sourceChannels <= 2) {
+                                    System.arraycopy(floatScratch, 0, outStereoBuffer, 0, sampleCount)
+                                    sampleCount
+                                } else {
+                                    downmixToStereo(
+                                        src = floatScratch,
+                                        srcChannels = sourceChannels,
+                                        srcFloatCount = sampleCount,
+                                        dst = outStereoBuffer,
+                                    )
+                                }
+
+                                processor.applyStereoPostProcessing(
+                                    stereoBuffer = outStereoBuffer,
+                                    floatCount = outFloatsCount,
+                                    outputChannels = outputChannels,
+                                    stereoMode = liveSettings.stereoMode,
+                                    channelBalance = liveSettings.channelBalance,
+                                )
+
+                                eqProcessor.process(
+                                    buffer = outStereoBuffer,
+                                    floatCount = outFloatsCount,
+                                    channels = outputChannels,
+                                    settings = activeEqualizerSettings,
+                                )
+
+                                val targetTrack = audioTrack
+                                if (targetTrack != null && outFloatsCount > 0) {
+                                    if (actualBitFormat == OutputBitFormat.PCM_16_TPDF) {
+                                        processor.quantizeTo16BitTpdf(outStereoBuffer, outFloatsCount, outShortBuffer)
+                                        targetTrack.write(outShortBuffer, 0, outFloatsCount, AudioTrack.WRITE_BLOCKING)
+                                    } else {
+                                        targetTrack.write(outStereoBuffer, 0, outFloatsCount, AudioTrack.WRITE_BLOCKING)
+                                    }
+                                }
+
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiUpdateMs >= 40L) {
+                                    lastUiUpdateMs = now
+                                    val posMs = (bufferInfo.presentationTimeUs / 1000L).coerceIn(0L, resolvedDurationMs)
+                                    val (bars, dbL, dbR) = computeTelemetry(outStereoBuffer, outFloatsCount, outputChannels)
+                                    _state.update {
+                                        it.copy(
+                                            positionMs = posMs,
+                                            waveformLevels = bars,
+                                            peakDbLeft = dbL,
+                                            peakDbRight = dbR,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputEos = true
+                            completedNaturally = true
+                        }
+                    }
+                }
+            }
+
+            if (completedNaturally && taskId == activeTrackTaskId && !isStopRequested.get()) {
+                scope.launch { handleTrackCompleted(taskId) }
+            }
+            return true
+        } catch (_: Throwable) {
+            return false
+        } finally {
+            if (taskId == activeTrackTaskId) {
+                releasePlaybackLocks()
+            }
+            runCatching {
+                codec?.stop()
+                codec?.release()
+            }
+            runCatching { extractor.release() }
+            if (activeAudioTrack === audioTrack) {
+                activeAudioTrack = null
+            }
+            runCatching {
+                audioTrack?.pause()
+                audioTrack?.flush()
+                audioTrack?.release()
+            }
+        }
+    }
+
+    private fun runMediaPlayerFallbackLoop(
+        taskId: Long,
+        track: DsfTrackEntity,
+        startPositionMs: Long,
+        autoPlay: Boolean,
+        remoteUrl: String?,
+        remoteHeaders: Map<String, String>,
+    ) {
+        var mp: MediaPlayer? = null
+        val completed = AtomicBoolean(false)
+
+        try {
+            val player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                val uri = Uri.parse(remoteUrl ?: track.uriString)
+                val preparedDirect = runCatching {
+                    if (remoteUrl != null) {
+                        setDataSource(context, uri, remoteHeaders)
+                    } else if (uri.scheme == "file" && uri.path != null) {
+                        setDataSource(uri.path!!)
+                    } else {
+                        setDataSource(context, uri)
+                    }
+                    setOnCompletionListener { completed.set(true) }
+                    prepare()
+                    true
+                }.getOrDefault(false)
+
+                if (!preparedDirect) {
+                    if (remoteUrl != null) {
+                        val cached = downloadRemoteStreamToCache(remoteUrl, remoteHeaders)
+                        if (cached != null && cached.exists() && cached.length() > 4096L) {
+                            reset()
+                            setAudioAttributes(
+                                AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                    .build(),
+                            )
+                            setDataSource(cached.absolutePath)
+                            setOnCompletionListener { completed.set(true) }
+                            prepare()
+                        } else {
+                            error("远程流拉取失败或格式不受支持")
+                        }
+                    } else {
+                        error("Prepare failed: 无法解码该音频源文件")
+                    }
+                }
+                if (startPositionMs > 0L) {
+                    seekTo(startPositionMs.toInt())
+                }
+            }
+            mp = player
+            activeMediaPlayer = player
+
+            val duration = player.duration.toLong().coerceAtLeast(track.durationMs)
+            _state.update {
+                it.copy(
+                    isBuffering = false,
+                    durationMs = duration,
+                    outputPcmSampleRateHz = track.samplingFrequencyHz.coerceAtLeast(44_100),
+                    decimationRatio = 1,
+                )
+            }
+            DsfPlaybackService.sync(context, _state.value)
+
+            if (autoPlay && !isPausedFlag.get()) {
+                player.start()
+            }
+
+            var tick = 0L
+            while (taskId == activeTrackTaskId && !isStopRequested.get() && !completed.get()) {
+                val seekTarget = pendingSeekMs.getAndSet(-1L)
+                if (seekTarget >= 0L) {
+                    runCatching { player.seekTo(seekTarget.toInt()) }
+                }
+
+                if (isPausedFlag.get()) {
+                    if (player.isPlaying) runCatching { player.pause() }
+                    Thread.sleep(50)
+                    continue
+                } else if (!player.isPlaying) {
+                    runCatching { player.start() }
+                }
+
+                val posMs = runCatching { player.currentPosition.toLong() }.getOrDefault(0L)
+                    .coerceIn(0L, duration)
+                val phase = tick * 0.25
+                val bars = List(28) { i ->
+                    (0.28f + 0.45f * abs(sin(phase + i * 0.37)).toFloat()).coerceIn(0.08f, 0.92f)
+                }
+                _state.update {
+                    it.copy(
+                        positionMs = posMs,
+                        waveformLevels = bars,
+                        peakDbLeft = -9f,
+                        peakDbRight = -9f,
+                    )
+                }
+                tick++
+                Thread.sleep(60)
+            }
+
+            if (completed.get() && taskId == activeTrackTaskId && !isStopRequested.get()) {
+                scope.launch { handleTrackCompleted(taskId) }
+            }
+        } catch (e: Exception) {
+            if (taskId == activeTrackTaskId && !isStopRequested.get()) {
+                _state.update {
+                    it.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        errorMessage = "当前设备不支持播放 ${track.containerFormat} 格式：${e.message ?: "解码失败"}",
+                    )
+                }
+                DsfPlaybackService.sync(context, _state.value)
+            }
+        } finally {
+            if (taskId == activeTrackTaskId) {
+                releasePlaybackLocks()
+            }
+            if (activeMediaPlayer === mp) {
+                activeMediaPlayer = null
+            }
+            runCatching {
+                mp?.stop()
+                mp?.release()
+            }
+        }
+    }
+
+    private fun downloadRemoteStreamToCache(
+        url: String,
+        headers: Map<String, String>,
+    ): File? {
+        return runCatching {
+            val cacheDir = File(context.cacheDir, "stream_cache").apply { mkdirs() }
+            val digest = MessageDigest.getInstance("SHA-1").digest(url.toByteArray())
+            val key = digest.joinToString("") { "%02x".format(it) }
+            val outFile = File(cacheDir, "$key.tmp")
+            if (outFile.exists() && outFile.length() > 16 * 1024L) {
+                return@runCatching outFile
+            }
+            val reqBuilder = Request.Builder().url(url)
+            headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+            streamingRepository.sharedHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val ct = resp.header("Content-Type").orEmpty().lowercase()
+                if (ct.contains("text/html") || ct.contains("application/json")) return@runCatching null
+                val body = resp.body ?: return@runCatching null
+                FileOutputStream(outFile).use { fos ->
+                    body.byteStream().copyTo(fos, bufferSize = 16 * 1024)
+                }
+            }
+            // Purge oldest cached tracks if cache exceeds 80 MB
+            val all = cacheDir.listFiles()?.sortedBy { it.lastModified() }.orEmpty()
+            var total = all.sumOf { it.length() }
+            for (old in all) {
+                if (total <= 80L * 1024L * 1024L) break
+                if (old != outFile) {
+                    total -= old.length()
+                    old.delete()
+                }
+            }
+            outFile
+        }.getOrNull()
+    }
+
+    private fun extractNormalizedPcm(
+        buf: java.nio.ByteBuffer,
+        byteCount: Int,
+        pcmEncoding: Int,
+        ensureCapacity: (Int) -> FloatArray,
+    ): Int {
+        val dup = buf.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+        return when (pcmEncoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                val floatCount = byteCount / 4
+                val out = ensureCapacity(floatCount)
+                val fb = dup.asFloatBuffer()
+                fb.get(out, 0, floatCount)
+                floatCount
+            }
+            21 -> {
+                // ENCODING_PCM_24BIT_PACKED (3 bytes per sample, little-endian signed)
+                val sampleCount = byteCount / 3
+                val out = ensureCapacity(sampleCount)
+                val invScale = 1.0f / 8388608.0f
+                for (i in 0 until sampleCount) {
+                    val b0 = dup.get().toInt() and 0xFF
+                    val b1 = dup.get().toInt() and 0xFF
+                    val b2 = dup.get().toInt()
+                    val signed = (b2 shl 16) or (b1 shl 8) or b0
+                    out[i] = signed * invScale
+                }
+                sampleCount
+            }
+            22 -> {
+                // ENCODING_PCM_32BIT (4 bytes per sample, little-endian signed)
+                val sampleCount = byteCount / 4
+                val out = ensureCapacity(sampleCount)
+                val ib = dup.asIntBuffer()
+                val invScale = 1.0f / 2147483648.0f
+                for (i in 0 until sampleCount) {
+                    out[i] = ib.get() * invScale
+                }
+                sampleCount
+            }
+            AudioFormat.ENCODING_PCM_8BIT -> {
+                val out = ensureCapacity(byteCount)
+                for (i in 0 until byteCount) {
+                    val unsigned = dup.get().toInt() and 0xFF
+                    out[i] = (unsigned - 128) / 128.0f
+                }
+                byteCount
+            }
+            else -> {
+                // ENCODING_PCM_16BIT (default)
+                val sampleCount = byteCount / 2
+                val out = ensureCapacity(sampleCount)
+                val sb = dup.asShortBuffer()
+                val invScale = 1.0f / 32768.0f
+                for (i in 0 until sampleCount) {
+                    out[i] = sb.get() * invScale
+                }
+                sampleCount
+            }
+        }
+    }
+
+    private fun handleTrackCompleted(taskId: Long) {
+        if (taskId != activeTrackTaskId) return
+        val current = _state.value
+        val queue = current.queue
+        if (queue.isEmpty()) return
+
+        when (current.repeatMode) {
+            RepeatMode.ONE -> {
+                current.currentTrack?.let { startPlaybackOfTrack(it, 0L, autoPlay = true) }
+            }
+            RepeatMode.ALL -> {
+                skipNext()
+            }
+            RepeatMode.OFF -> {
+                if (current.shuffleEnabled || current.currentIndex + 1 < queue.size) {
+                    skipNext()
+                } else {
+                    _state.update {
+                        it.copy(
+                            isPlaying = false,
+                            positionMs = it.durationMs,
+                            waveformLevels = List(28) { 0.04f },
+                            peakDbLeft = -60f,
+                            peakDbRight = -60f,
+                        )
+                    }
+                    DsfPlaybackService.sync(context, _state.value)
+                }
+            }
+        }
+    }
+
+    private fun createPcmAudioTrack(
+        sampleRateHz: Int,
+        outputChannels: Int,
+        settings: DspSettings,
+    ): Pair<AudioTrack, OutputBitFormat> {
+        val candidateFormats = if (settings.outputBitFormat == OutputBitFormat.FLOAT_32) {
+            listOf(OutputBitFormat.FLOAT_32, OutputBitFormat.PCM_16_TPDF)
+        } else {
+            listOf(OutputBitFormat.PCM_16_TPDF, OutputBitFormat.FLOAT_32)
+        }
+        val channelMask = if (outputChannels == 1) {
+            AudioFormat.CHANNEL_OUT_MONO
+        } else {
+            AudioFormat.CHANNEL_OUT_STEREO
+        }
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+
+        val usbDevice = if (settings.usbExclusiveMode) findPreferredUsbDevice() else null
+        val usbSupportedRates = usbDevice?.sampleRates?.toSet().orEmpty()
+        val baseRates = listOf(sampleRateHz, 48_000, 44_100).distinct()
+        val candidateRates = if (usbSupportedRates.isNotEmpty()) {
+            (baseRates.filter { it in usbSupportedRates } + baseRates).distinct()
+        } else {
+            baseRates
+        }
+        var lastError: Throwable? = null
+
+        for (bitFmt in candidateFormats) {
+            val encoding = if (bitFmt == OutputBitFormat.FLOAT_32) {
+                AudioFormat.ENCODING_PCM_FLOAT
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
+            val bytesPerSample = if (bitFmt == OutputBitFormat.FLOAT_32) 4 else 2
+            for (rate in candidateRates) {
+                try {
+                    val minBuf = AudioTrack.getMinBufferSize(rate, channelMask, encoding)
+                    if (minBuf <= 0) continue
+                    val mult = maxOf(
+                        settings.bufferMode.multiplier,
+                        if (settings.antiStutterBufferEnabled) 6 else 2,
+                    )
+                    val bufferSize = maxOf(
+                        minBuf * mult,
+                        (rate / 10) * outputChannels * bytesPerSample * (mult / 2),
+                    )
+                    val format = AudioFormat.Builder()
+                        .setEncoding(encoding)
+                        .setSampleRate(rate)
+                        .setChannelMask(channelMask)
+                        .build()
+                    val track = AudioTrack.Builder()
+                        .setAudioAttributes(attrs)
+                        .setAudioFormat(format)
+                        .setBufferSizeInBytes(bufferSize)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                    if (track.state == AudioTrack.STATE_INITIALIZED) {
+                        if (usbDevice != null) {
+                            runCatching { track.preferredDevice = usbDevice }
+                        }
+                        return track to bitFmt
+                    } else {
+                        track.release()
+                    }
+                } catch (t: Throwable) {
+                    lastError = t
+                }
+            }
+        }
+        throw IllegalStateException("未找到设备兼容的 PCM 输出轨", lastError)
+    }
+
+    private fun createConverterAndAudioTrack(
+        dsdSampleRateHz: Int,
+        sourceChannelCount: Int,
+        outputChannels: Int,
+        isLsbFirst: Boolean,
+        settings: DspSettings,
+    ): Triple<DsdToPcmConverter, AudioTrack, OutputBitFormat> {
+        val candidateSettings = listOf(
+            settings.targetSampleRate,
+            TargetSampleRateSetting.PCM_88_2,
+            TargetSampleRateSetting.PCM_44_1,
+        ).distinct()
+
+        val candidateFormats = if (settings.outputBitFormat == OutputBitFormat.FLOAT_32) {
+            listOf(OutputBitFormat.FLOAT_32, OutputBitFormat.PCM_16_TPDF)
+        } else {
+            listOf(OutputBitFormat.PCM_16_TPDF, OutputBitFormat.FLOAT_32)
+        }
+
+        val channelMask = if (outputChannels == 1) {
+            AudioFormat.CHANNEL_OUT_MONO
+        } else {
+            AudioFormat.CHANNEL_OUT_STEREO
+        }
+
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+
+        val usbDevice = if (settings.usbExclusiveMode) findPreferredUsbDevice() else null
+        var lastError: Throwable? = null
+        for (bitFmt in candidateFormats) {
+            val encoding = if (bitFmt == OutputBitFormat.FLOAT_32) {
+                AudioFormat.ENCODING_PCM_FLOAT
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
+            val bytesPerSample = if (bitFmt == OutputBitFormat.FLOAT_32) 4 else 2
+
+            for (rateSetting in candidateSettings) {
+                val converter = DsdToPcmConverter(
+                    dsdSampleRateHz = dsdSampleRateHz,
+                    channelCount = sourceChannelCount,
+                    isLsbFirst = isLsbFirst,
+                    targetRateSetting = rateSetting,
+                    lpfCutoffHz = settings.lpfCutoff.hz,
+                    firWindowType = settings.firWindowType,
+                    sacdGainBoost6Db = settings.sacdGainBoost6Db,
+                    softLimiterEnabled = settings.softLimiterEnabled,
+                )
+
+                try {
+                    val minBuf = AudioTrack.getMinBufferSize(
+                        converter.outputSampleRateHz,
+                        channelMask,
+                        encoding,
+                    )
+                    if (minBuf <= 0) continue
+
+                    val mult = maxOf(
+                        settings.bufferMode.multiplier,
+                        if (settings.antiStutterBufferEnabled) 6 else 2,
+                    )
+                    val bufferSize = maxOf(
+                        minBuf * mult,
+                        (converter.outputSampleRateHz / 10) * outputChannels * bytesPerSample * (mult / 2),
+                    )
+                    val format = AudioFormat.Builder()
+                        .setEncoding(encoding)
+                        .setSampleRate(converter.outputSampleRateHz)
+                        .setChannelMask(channelMask)
+                        .build()
+
+                    val track = AudioTrack.Builder()
+                        .setAudioAttributes(attrs)
+                        .setAudioFormat(format)
+                        .setBufferSizeInBytes(bufferSize)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+
+                    if (track.state == AudioTrack.STATE_INITIALIZED) {
+                        if (usbDevice != null) {
+                            runCatching { track.preferredDevice = usbDevice }
+                        }
+                        return Triple(converter, track, bitFmt)
+                    } else {
+                        track.release()
+                    }
+                } catch (t: Throwable) {
+                    lastError = t
+                }
+            }
+        }
+        throw IllegalStateException("未找到设备兼容的 PCM 输出采样率", lastError)
+    }
+
+    private fun downmixToStereo(
+        src: FloatArray,
+        srcChannels: Int,
+        srcFloatCount: Int,
+        dst: FloatArray,
+    ): Int {
+        val frames = srcFloatCount / srcChannels
+        var outIdx = 0
+        for (f in 0 until frames) {
+            val base = f * srcChannels
+            val fl = src[base]
+            val fr = src[base + 1]
+            val fc = if (srcChannels >= 3) src[base + 2] * 0.707f else 0f
+            val sl = if (srcChannels >= 5) src[base + srcChannels - 2] * 0.707f else 0f
+            val sr = if (srcChannels >= 5) src[base + srcChannels - 1] * 0.707f else 0f
+            dst[outIdx++] = ((fl + fc + sl) * 0.7f).coerceIn(-1.0f, 1.0f)
+            dst[outIdx++] = ((fr + fc + sr) * 0.7f).coerceIn(-1.0f, 1.0f)
+        }
+        return outIdx
+    }
+
+    private fun computeTelemetry(
+        pcm: FloatArray,
+        count: Int,
+        channels: Int,
+    ): Triple<List<Float>, Float, Float> {
+        if (count <= 0) return Triple(List(28) { 0.04f }, -60f, -60f)
+
+        var peakL = 0f
+        var peakR = 0f
+        var idx = 0
+        while (idx < count) {
+            val l = abs(pcm[idx])
+            if (l > peakL) peakL = l
+            if (channels > 1 && idx + 1 < count) {
+                val r = abs(pcm[idx + 1])
+                if (r > peakR) peakR = r
+            } else {
+                peakR = peakL
+            }
+            idx += channels
+        }
+
+        val dbL = if (peakL > 1e-4f) (20f * log10(peakL)).coerceIn(-60f, 0f) else -60f
+        val dbR = if (peakR > 1e-4f) (20f * log10(peakR)).coerceIn(-60f, 0f) else -60f
+
+        val barCount = 28
+        val chunkSize = (count / barCount).coerceAtLeast(1)
+        val bars = List(barCount) { b ->
+            val start = b * chunkSize
+            val end = ((b + 1) * chunkSize).coerceAtMost(count)
+            var sumSq = 0f
+            var n = 0
+            for (i in start until end) {
+                val s = pcm[i]
+                sumSq += s * s
+                n++
+            }
+            val rms = if (n > 0) sqrt(sumSq / n) else 0f
+            (rms * 2.8f).coerceIn(0.05f, 1.0f)
+        }
+        return Triple(bars, dbL, dbR)
+    }
+
+    private fun releaseActiveOutputs() {
+        val track = activeAudioTrack
+        activeAudioTrack = null
+        if (track != null) {
+            runCatching {
+                track.pause()
+                track.flush()
+                track.release()
+            }
+        }
+        val mp = activeMediaPlayer
+        activeMediaPlayer = null
+        if (mp != null) {
+            runCatching {
+                mp.stop()
+                mp.release()
+            }
+        }
+    }
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            -> {
+                if (_state.value.isPlaying) pause()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                runCatching { activeAudioTrack?.setVolume(0.3f) }
+                runCatching { activeMediaPlayer?.setVolume(0.3f, 0.3f) }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                runCatching { activeAudioTrack?.setVolume(1.0f) }
+                runCatching { activeMediaPlayer?.setVolume(1.0f, 1.0f) }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun requestAudioFocus(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                .setOnAudioFocusChangeListener(audioFocusListener)
+                .build()
+                .also { audioFocusRequest = it }
+            audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } else {
+            audioManager.requestAudioFocus(
+                audioFocusListener,
+                AudioManager.STREAM_MUSIC,
+                AudioAudioManagerGainFallback(),
+            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+    }
+
+    private fun AudioAudioManagerGainFallback(): Int = AudioManager.AUDIOFOCUS_GAIN
+
+    @Suppress("DEPRECATION")
+    private fun abandonAudioFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        } else {
+            audioManager.abandonAudioFocus(audioFocusListener)
+        }
+    }
+}
