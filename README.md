@@ -1,4 +1,4 @@
-# Mymusic / Remix DSF Music Player
+# Mymusic
 
 一个面向 Android 的本地与多音源音乐播放器，支持常见音频格式、DSD 音频播放、在线音源聚合与可配置 DSP 音效。
 
