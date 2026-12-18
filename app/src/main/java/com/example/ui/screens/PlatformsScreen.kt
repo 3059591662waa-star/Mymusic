@@ -72,6 +72,9 @@ fun PlatformsScreen(
     val loggedInSessions = remember(accountSessions) {
         MusicPlatform.entries.mapNotNull { accountSessions[it]?.takeIf { s -> s.isLoggedIn } }
     }
+    val vipSessions = remember(loggedInSessions) {
+        loggedInSessions.filter { !it.isSessionExpired && it.isVip }
+    }
     val primarySession = remember(loggedInSessions) {
         loggedInSessions.firstOrNull { !it.avatarUrl.isNullOrBlank() } ?: loggedInSessions.firstOrNull()
     }
@@ -115,7 +118,7 @@ fun PlatformsScreen(
                             )
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                text = "已连接 ${loggedInSessions.size}/${MusicPlatform.entries.size} · 已启用 ${enabledPlatforms.size}/${MusicPlatform.entries.size} 音源",
+                                text = "已连接 ${loggedInSessions.size}/${MusicPlatform.entries.size} · 会员 ${vipSessions.size} · 启用 ${enabledPlatforms.size}/${MusicPlatform.entries.size} 音源",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (loggedInSessions.isNotEmpty()) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -330,7 +333,10 @@ private fun CompactPlatformRow(
                 }
             }
 
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -370,6 +376,41 @@ private fun CompactPlatformRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (session.isLoggedIn && !isExpired) {
+                    val vipBadge = session.formatVipBadgeText()
+                    val isVipActive = vipBadge != null
+                    Surface(
+                        shape = RectangleShape,
+                        color = if (isVipActive) {
+                            Color(0xFFFFC107).copy(alpha = 0.16f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        border = BorderStroke(
+                            width = 0.8.dp,
+                            color = if (isVipActive) {
+                                Color(0xFFFFB300).copy(alpha = 0.65f)
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                            },
+                        ),
+                        modifier = Modifier.testTag("platform_vip_badge_${platform.name.lowercase()}"),
+                    ) {
+                        Text(
+                            text = vipBadge ?: "未开通会员",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (isVipActive) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isVipActive) {
+                                Color(0xFFD98200)
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                }
             }
 
             if (session.isLoggedIn) {

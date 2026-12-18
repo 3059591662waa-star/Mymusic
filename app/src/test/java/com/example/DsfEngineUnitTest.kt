@@ -756,5 +756,125 @@ class DsfEngineUnitTest {
         val serializedPlain = LrcParser.serializePlainBilingual(pairs)
         assertEquals(pairs, LrcParser.parsePlainBilingual(serializedPlain))
     }
+
+    @Test
+    fun instrumentalDetectionCatchesHintsAndInstrumentalNotices() {
+        assertTrue(LrcParser.isInstrumentalTitleHint("Canon in D (Instrumental)"))
+        assertTrue(LrcParser.isInstrumentalTitleHint("千本樱 (Off Vocal)"))
+        assertTrue(LrcParser.isInstrumentalTitleHint("告白气球 - 伴奏"))
+        assertTrue(LrcParser.isInstrumentalTitleHint("Track 01 [纯音乐].dsf"))
+        assertFalse(LrcParser.isInstrumentalTitleHint("夜空中最亮的星"))
+        assertFalse(LrcParser.isInstrumentalTitleHint("Bohemian Rhapsody"))
+
+        assertTrue(LrcParser.isInstrumentalLyricText("[00:00.00]纯音乐，请欣赏"))
+        assertTrue(
+            LrcParser.isInstrumentalLyricText(
+                "[00:00.00] 作曲 : 久石让\n[00:04.00]此歌曲为没有填词的纯音乐，请您欣赏",
+            ),
+        )
+        assertTrue(LrcParser.isInstrumentalLyricText("Instrumental"))
+        assertFalse(
+            LrcParser.isInstrumentalLyricText(
+                "[00:10.00]夜空中最亮的星\n[00:15.00]能否听清",
+            ),
+        )
+    }
+
+    @Test
+    fun appUpdateVersionComparisonAndGithubHtmlParserPickLatestApk() {
+        assertTrue(com.example.update.AppUpdateVersionUtils.compareVersions("1.2.10", "1.2.2") > 0)
+        assertTrue(com.example.update.AppUpdateVersionUtils.compareVersions("v2.0.0", "1.9.9") > 0)
+        assertEquals(0, com.example.update.AppUpdateVersionUtils.compareVersions("v1.0", "1.0.0"))
+        assertTrue(com.example.update.AppUpdateVersionUtils.compareVersions("1.0", "1.1.0") < 0)
+
+        val releasesHtml = """
+            <html><body>
+            <a href="/3059591662waa-star/Mymusic/releases/download/v1.0.1/MyMusic_1.0.1.apk">MyMusic_1.0.1.apk</a>
+            <a href="/3059591662waa-star/Mymusic/releases/download/v1.3.4/MyMusic_v1.3.4_release.apk">MyMusic_v1.3.4_release.apk</a>
+            <a href="/3059591662waa-star/Mymusic/releases/tag/v1.4.0">v1.4.0</a>
+            </body></html>
+        """.trimIndent()
+        val bestRelease = com.example.update.AppUpdateVersionUtils.parseGithubReleasesHtml(releasesHtml)
+        assertEquals("1.3.4", bestRelease?.versionName)
+        assertEquals("MyMusic_v1.3.4_release.apk", bestRelease?.fileName)
+        assertEquals(
+            "https://github.com/3059591662waa-star/Mymusic/releases/download/v1.3.4/MyMusic_v1.3.4_release.apk",
+            bestRelease?.downloadUrl,
+        )
+        assertEquals(
+            "1.4.0",
+            com.example.update.AppUpdateVersionUtils.extractLatestGithubTagFromHtml(releasesHtml),
+        )
+    }
+
+    @Test
+    fun dsdExtendedDspModesDecodeAndInvertPolarityCleanly() {
+        val tempFile = File.createTempFile("puredsf_ext_dsd_", ".dsf")
+        try {
+            writeSyntheticDsf64File(
+                outputFile = tempFile,
+                durationSeconds = 1,
+                title = "Extended DSD Test",
+                artist = "DSP",
+                album = "Lab",
+            )
+            RandomAccessFileByteSource(tempFile).use { source ->
+                val parsed = DsfParser.parse(source)
+                val blockSize = parsed.header.blockSizePerChannel
+                val raw = ByteArray(blockSize * 2)
+                source.readFully(parsed.header.dataOffset + 4L * blockSize * 2, raw)
+                val ch0 = raw.copyOfRange(0, blockSize)
+                val ch1 = raw.copyOfRange(blockSize, blockSize * 2)
+
+                // Verify 352.8 kHz target rate + Ultra FIR order + DC blocker + De-emphasis
+                val extConv = DsdToPcmConverter(
+                    dsdSampleRateHz = parsed.header.samplingFrequencyHz,
+                    channelCount = parsed.header.channelCount,
+                    isLsbFirst = parsed.header.isLsbFirst,
+                    targetRateSetting = TargetSampleRateSetting.PCM_352_8,
+                    lpfCutoffHz = 50_000,
+                    firWindowType = FirWindowType.BLACKMAN_HARRIS,
+                    sacdGainBoost6Db = true,
+                    softLimiterEnabled = false,
+                    firOrder = com.example.dsf.DsdFirOrder.ULTRA,
+                    dcBlockerEnabled = true,
+                    deEmphasisEnabled = true,
+                    phaseInvert = false,
+                )
+                assertEquals(352_800, extConv.outputSampleRateHz)
+                val outNormal = FloatArray((blockSize / extConv.bytesPerStep) * 2)
+                val countNormal = extConv.convertInterleavedBlock(arrayOf(ch0, ch1), blockSize, outNormal)
+                assertTrue(countNormal > 0)
+                for (i in 0 until countNormal) {
+                    assertFalse(outNormal[i].isNaN())
+                    assertTrue(outNormal[i] in -1.5f..1.5f)
+                }
+
+                // Verify phase inversion flips exact sample sign
+                val invConv = DsdToPcmConverter(
+                    dsdSampleRateHz = parsed.header.samplingFrequencyHz,
+                    channelCount = parsed.header.channelCount,
+                    isLsbFirst = parsed.header.isLsbFirst,
+                    targetRateSetting = TargetSampleRateSetting.PCM_352_8,
+                    lpfCutoffHz = 50_000,
+                    firWindowType = FirWindowType.BLACKMAN_HARRIS,
+                    sacdGainBoost6Db = true,
+                    softLimiterEnabled = false,
+                    firOrder = com.example.dsf.DsdFirOrder.ULTRA,
+                    dcBlockerEnabled = true,
+                    deEmphasisEnabled = true,
+                    phaseInvert = true,
+                )
+                val outInverted = FloatArray(outNormal.size)
+                val countInv = invConv.convertInterleavedBlock(arrayOf(ch0, ch1), blockSize, outInverted)
+                assertEquals(countNormal, countInv)
+                for (i in 0 until countNormal) {
+                    assertEquals(-outNormal[i], outInverted[i], 1e-5f)
+                }
+            }
+        } finally {
+            tempFile.delete()
+        }
+    }
 }
 

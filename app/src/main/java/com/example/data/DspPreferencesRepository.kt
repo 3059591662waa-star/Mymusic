@@ -7,10 +7,12 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.dsf.AudioBufferMode
 import com.example.dsf.AudioFocusMode
+import com.example.dsf.DsdFirOrder
 import com.example.dsf.DspSettings
 import com.example.dsf.EOCO_EQ_CENTER_FREQS_HZ
 import com.example.dsf.EocoEqPreset
@@ -56,10 +58,14 @@ class DspPreferencesRepository(private val context: Context) {
         val TARGET_SAMPLE_RATE = stringPreferencesKey("target_sample_rate")
         val LPF_CUTOFF = stringPreferencesKey("lpf_cutoff")
         val FIR_WINDOW = stringPreferencesKey("fir_window")
+        val DSD_FIR_ORDER = stringPreferencesKey("dsd_fir_order")
         val OUTPUT_BIT_FORMAT = stringPreferencesKey("output_bit_format")
         val STEREO_MODE = stringPreferencesKey("stereo_mode")
         val BUFFER_MODE = stringPreferencesKey("buffer_mode")
         val SACD_GAIN_BOOST = booleanPreferencesKey("sacd_gain_boost")
+        val DSD_DC_BLOCKER = booleanPreferencesKey("dsd_dc_blocker")
+        val DSD_DE_EMPHASIS = booleanPreferencesKey("dsd_de_emphasis")
+        val DSD_PHASE_INVERT = booleanPreferencesKey("dsd_phase_invert")
         val PREAMP_GAIN_DB = floatPreferencesKey("preamp_gain_db")
         val CHANNEL_BALANCE = floatPreferencesKey("channel_balance")
         val SOFT_LIMITER = booleanPreferencesKey("soft_limiter")
@@ -80,8 +86,10 @@ class DspPreferencesRepository(private val context: Context) {
         val SHUFFLE_ENABLED = booleanPreferencesKey("shuffle_enabled")
         val DESKTOP_LYRICS_ENABLED = booleanPreferencesKey("desktop_lyrics_enabled")
         val DESKTOP_LYRICS_LOCKED = booleanPreferencesKey("desktop_lyrics_locked")
+        val DESKTOP_LYRICS_COLOR_ARGB = intPreferencesKey("desktop_lyrics_color_argb")
         val USE_DARK_THEME = booleanPreferencesKey("use_dark_theme")
         val LIGHT_BG_PRESET = stringPreferencesKey("light_bg_preset")
+        val LIGHT_BG_CUSTOM_COLOR_ARGB = intPreferencesKey("light_bg_custom_color_argb")
         val LIGHT_BG_IMAGE_PATH = stringPreferencesKey("light_bg_image_path")
     }
 
@@ -97,6 +105,10 @@ class DspPreferencesRepository(private val context: Context) {
         val window = prefs[Keys.FIR_WINDOW]?.let { name ->
             FirWindowType.entries.find { it.name == name }
         } ?: FirWindowType.BLACKMAN_HARRIS
+
+        val dsdFirOrder = prefs[Keys.DSD_FIR_ORDER]?.let { name ->
+            DsdFirOrder.entries.find { it.name == name }
+        } ?: DsdFirOrder.STANDARD
 
         val bitFormat = prefs[Keys.OUTPUT_BIT_FORMAT]?.let { name ->
             OutputBitFormat.entries.find { it.name == name }
@@ -118,10 +130,14 @@ class DspPreferencesRepository(private val context: Context) {
             targetSampleRate = sampleRate,
             lpfCutoff = lpf,
             firWindowType = window,
+            dsdFirOrder = dsdFirOrder,
             outputBitFormat = bitFormat,
             stereoMode = stereoMode,
             bufferMode = bufferMode,
             sacdGainBoost6Db = prefs[Keys.SACD_GAIN_BOOST] ?: true,
+            dsdDcBlockerEnabled = prefs[Keys.DSD_DC_BLOCKER] ?: true,
+            dsdDeEmphasisEnabled = prefs[Keys.DSD_DE_EMPHASIS] ?: false,
+            dsdPhaseInvert = prefs[Keys.DSD_PHASE_INVERT] ?: false,
             preampGainDb = prefs[Keys.PREAMP_GAIN_DB] ?: 0.0f,
             channelBalance = prefs[Keys.CHANNEL_BALANCE] ?: 0.0f,
             softLimiterEnabled = prefs[Keys.SOFT_LIMITER] ?: false,
@@ -188,6 +204,10 @@ class DspPreferencesRepository(private val context: Context) {
         prefs[Keys.DESKTOP_LYRICS_LOCKED] ?: false
     }
 
+    val desktopLyricsColorArgb: Flow<Int> = context.dataStore.data.map { prefs ->
+        prefs[Keys.DESKTOP_LYRICS_COLOR_ARGB] ?: DEFAULT_DESKTOP_LYRIC_COLOR_ARGB
+    }
+
     val useDarkTheme: Flow<Boolean> = context.dataStore.data.map { prefs ->
         prefs[Keys.USE_DARK_THEME] ?: true
     }
@@ -196,6 +216,10 @@ class DspPreferencesRepository(private val context: Context) {
         prefs[Keys.LIGHT_BG_PRESET]?.let { name ->
             LightBackgroundPreset.entries.find { it.name == name }
         } ?: LightBackgroundPreset.PURE_WHITE
+    }
+
+    val lightBackgroundCustomColorArgb: Flow<Int?> = context.dataStore.data.map { prefs ->
+        prefs[Keys.LIGHT_BG_CUSTOM_COLOR_ARGB]
     }
 
     val lightBackgroundImagePath: Flow<String?> = context.dataStore.data.map { prefs ->
@@ -216,6 +240,10 @@ class DspPreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.FIR_WINDOW] = window.name }
     }
 
+    suspend fun setDsdFirOrder(order: DsdFirOrder) {
+        context.dataStore.edit { it[Keys.DSD_FIR_ORDER] = order.name }
+    }
+
     suspend fun setOutputBitFormat(format: OutputBitFormat) {
         context.dataStore.edit { it[Keys.OUTPUT_BIT_FORMAT] = format.name }
     }
@@ -230,6 +258,18 @@ class DspPreferencesRepository(private val context: Context) {
 
     suspend fun setSacdGainBoost(enabled: Boolean) {
         context.dataStore.edit { it[Keys.SACD_GAIN_BOOST] = enabled }
+    }
+
+    suspend fun setDsdDcBlocker(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.DSD_DC_BLOCKER] = enabled }
+    }
+
+    suspend fun setDsdDeEmphasis(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.DSD_DE_EMPHASIS] = enabled }
+    }
+
+    suspend fun setDsdPhaseInvert(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.DSD_PHASE_INVERT] = enabled }
     }
 
     suspend fun setPreampGainDb(db: Float) {
@@ -303,12 +343,26 @@ class DspPreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.DESKTOP_LYRICS_LOCKED] = locked }
     }
 
+    suspend fun setDesktopLyricsColorArgb(argb: Int) {
+        context.dataStore.edit { it[Keys.DESKTOP_LYRICS_COLOR_ARGB] = argb }
+    }
+
     suspend fun setUseDarkTheme(enabled: Boolean) {
         context.dataStore.edit { it[Keys.USE_DARK_THEME] = enabled }
     }
 
     suspend fun setLightBackgroundPreset(preset: LightBackgroundPreset) {
         context.dataStore.edit { it[Keys.LIGHT_BG_PRESET] = preset.name }
+    }
+
+    suspend fun setLightBackgroundCustomColorArgb(argb: Int?) {
+        context.dataStore.edit { prefs ->
+            if (argb == null) {
+                prefs.remove(Keys.LIGHT_BG_CUSTOM_COLOR_ARGB)
+            } else {
+                prefs[Keys.LIGHT_BG_CUSTOM_COLOR_ARGB] = argb or 0xFF000000.toInt()
+            }
+        }
     }
 
     suspend fun saveLightBackgroundImageFromUri(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
@@ -333,5 +387,9 @@ class DspPreferencesRepository(private val context: Context) {
             dir.listFiles()?.forEach { runCatching { it.delete() } }
         }
         context.dataStore.edit { it.remove(Keys.LIGHT_BG_IMAGE_PATH) }
+    }
+
+    companion object {
+        const val DEFAULT_DESKTOP_LYRIC_COLOR_ARGB: Int = 0xFFFFB6C1.toInt()
     }
 }

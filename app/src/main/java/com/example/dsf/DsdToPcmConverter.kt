@@ -14,6 +14,18 @@ enum class TargetSampleRateSetting(val label: String, val base44kHz: Int?, val b
     PCM_44_1("44.1 / 48 kHz", 44_100, 48_000),
     PCM_88_2("88.2 / 96 kHz", 88_200, 96_000),
     PCM_176_4("176.4 / 192 kHz", 176_400, 192_000),
+    PCM_352_8("352.8 / 384 kHz", 352_800, 384_000),
+}
+
+enum class DsdFirOrder(
+    val label: String,
+    val bytesMultiplier: Int,
+    val minBytes: Int,
+    val maxBytes: Int,
+) {
+    STANDARD("标准阶数 (1x)", 4, 16, 64),
+    HIGH("高阶精度 (2x)", 6, 24, 96),
+    ULTRA("极高阶 (4x)", 8, 32, 128),
 }
 
 enum class LpfCutoffSetting(val hz: Int, val label: String) {
@@ -56,10 +68,14 @@ data class DspSettings(
     val targetSampleRate: TargetSampleRateSetting = TargetSampleRateSetting.AUTO,
     val lpfCutoff: LpfCutoffSetting = LpfCutoffSetting.CUTOFF_30K,
     val firWindowType: FirWindowType = FirWindowType.BLACKMAN_HARRIS,
+    val dsdFirOrder: DsdFirOrder = DsdFirOrder.STANDARD,
     val outputBitFormat: OutputBitFormat = OutputBitFormat.FLOAT_32,
     val stereoMode: StereoOutputMode = StereoOutputMode.STEREO,
     val bufferMode: AudioBufferMode = AudioBufferMode.LOW_LATENCY,
     val sacdGainBoost6Db: Boolean = true,
+    val dsdDcBlockerEnabled: Boolean = true,
+    val dsdDeEmphasisEnabled: Boolean = false,
+    val dsdPhaseInvert: Boolean = false,
     val preampGainDb: Float = 0.0f,
     val channelBalance: Float = 0.0f, // -1.0f (全左) .. 0.0f (居中) .. +1.0f (全右)
     val softLimiterEnabled: Boolean = false,
@@ -83,6 +99,10 @@ class DsdToPcmConverter(
     val firWindowType: FirWindowType = FirWindowType.BLACKMAN_HARRIS,
     val sacdGainBoost6Db: Boolean = true,
     val softLimiterEnabled: Boolean = false,
+    val firOrder: DsdFirOrder = DsdFirOrder.STANDARD,
+    val dcBlockerEnabled: Boolean = true,
+    val deEmphasisEnabled: Boolean = false,
+    val phaseInvert: Boolean = false,
 ) {
     val outputSampleRateHz: Int
     val bytesPerStep: Int
@@ -91,6 +111,18 @@ class DsdToPcmConverter(
     private val ringBuffers: Array<ByteArray>
     private val ringIndices: IntArray
     private val baseSacdGain: Float = if (sacdGainBoost6Db) 10.0.pow(6.0 / 20.0).toFloat() else 1.0f
+
+    // 5 Hz DC blocker state per channel
+    private val dcAlpha: Float
+    private val dcPrevX = FloatArray(channelCount.coerceAtLeast(1))
+    private val dcPrevY = FloatArray(channelCount.coerceAtLeast(1))
+
+    // 50/15 us SACD/CD de-emphasis bilinear IIR filter state per channel
+    private val deEmphB0: Float
+    private val deEmphB1: Float
+    private val deEmphA1: Float
+    private val deEmphPrevX = FloatArray(channelCount.coerceAtLeast(1))
+    private val deEmphPrevY = FloatArray(channelCount.coerceAtLeast(1))
 
     // Crossfeed state (single-pole ~700Hz low-pass for opposite channel bleed)
     private var cfStateL = 0f
@@ -134,9 +166,15 @@ class DsdToPcmConverter(
         outputSampleRateHz = (dsdSampleRateHz / (bytesPerStep * 8)).coerceIn(22_050, 384_000)
 
         cfAlpha = (1.0 - exp(-2.0 * PI * 700.0 / outputSampleRateHz)).toFloat().coerceIn(0.01f, 0.5f)
+        dcAlpha = exp(-2.0 * PI * 5.0 / outputSampleRateHz).toFloat().coerceIn(0.95f, 0.9999f)
+        val kDeEmph = 2.0 * outputSampleRateHz.toDouble()
+        val a0DeEmph = 1.0 + kDeEmph * 50e-6
+        deEmphB0 = ((1.0 + kDeEmph * 15e-6) / a0DeEmph).toFloat()
+        deEmphB1 = ((1.0 - kDeEmph * 15e-6) / a0DeEmph).toFloat()
+        deEmphA1 = ((1.0 - kDeEmph * 50e-6) / a0DeEmph).toFloat()
         peakLimiter = PurePeakLimiter(outputSampleRateHz)
 
-        filterBytes = (bytesPerStep * 4).coerceIn(16, 64)
+        filterBytes = (bytesPerStep * firOrder.bytesMultiplier).coerceIn(firOrder.minBytes, firOrder.maxBytes)
         val numTaps = filterBytes * 8
 
         val nyquistSafeCutoff = outputSampleRateHz * 0.43
@@ -208,6 +246,10 @@ class DsdToPcmConverter(
             ringBuffers[ch].fill(0x69.toByte())
             ringIndices[ch] = 0
         }
+        dcPrevX.fill(0f)
+        dcPrevY.fill(0f)
+        deEmphPrevX.fill(0f)
+        deEmphPrevY.fill(0f)
         cfStateL = 0f
         cfStateR = 0f
         peakLimiter.reset()
@@ -225,7 +267,8 @@ class DsdToPcmConverter(
         val channels = channelCount
         val fBytes = filterBytes
         val stepBytes = bytesPerStep
-        val totalGain = baseSacdGain * 10.0.pow(preampGainDb / 20.0).toFloat()
+        val phaseSign = if (phaseInvert) -1.0f else 1.0f
+        val totalGain = baseSacdGain * 10.0.pow(preampGainDb / 20.0).toFloat() * phaseSign
 
         var outIdx = 0
         for (step in 0 until steps) {
@@ -251,7 +294,21 @@ class DsdToPcmConverter(
                 }
 
                 val scaled = sum * totalGain
-                val sample = if (scaled.isFinite()) scaled else 0f
+                var sample = if (scaled.isFinite()) scaled else 0f
+
+                if (dcBlockerEnabled) {
+                    val dcOut = sample - dcPrevX[ch] + dcAlpha * dcPrevY[ch]
+                    dcPrevX[ch] = sample
+                    dcPrevY[ch] = if (dcOut.isFinite()) dcOut else 0f
+                    sample = dcPrevY[ch]
+                }
+
+                if (deEmphasisEnabled) {
+                    val deOut = deEmphB0 * sample + deEmphB1 * deEmphPrevX[ch] - deEmphA1 * deEmphPrevY[ch]
+                    deEmphPrevX[ch] = sample
+                    deEmphPrevY[ch] = if (deOut.isFinite()) deOut else 0f
+                    sample = deEmphPrevY[ch]
+                }
 
                 if (outIdx < outPcm.size) {
                     outPcm[outIdx++] = sample

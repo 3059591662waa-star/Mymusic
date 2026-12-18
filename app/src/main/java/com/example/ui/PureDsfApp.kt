@@ -9,11 +9,14 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -38,8 +41,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -47,20 +50,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -80,10 +78,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -92,6 +90,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import java.io.File
@@ -105,6 +105,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.R
 import com.example.data.DsfTrackEntity
 import com.example.data.MusicPlatform
+import com.example.data.VipSwitchPromptState
 import com.example.data.downloadQualityOptionsForPlatform
 import com.example.dsf.PlaybackQualityPreference
 import com.example.ui.components.AppIcons
@@ -116,9 +117,15 @@ import com.example.ui.components.PlatformBrandIcon
 import com.example.ui.components.PlatformLoginScreen
 import com.example.ui.components.dsfHeaderInspectorTitle
 import androidx.compose.ui.graphics.RectangleShape
+import com.example.ui.screens.AboutScreen
+import com.example.ui.screens.AppearanceSettingsScreen
 import com.example.ui.screens.AudioSettingsScreen
+import com.example.ui.screens.CacheSettingsScreen
 import com.example.ui.screens.CreatePlaylistScreen
+import com.example.ui.screens.DesktopLyricsSettingsScreen
+import com.example.ui.screens.DsdSettingsScreen
 import com.example.ui.screens.EocoEqScreen
+import com.example.ui.screens.HardwareSettingsScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.LyricsSearchContent
@@ -153,6 +160,12 @@ const val ROUTE_TRACK_PICKER = "track_picker"
 const val ROUTE_HEADER_INSPECTOR = "header_inspector"
 const val ROUTE_EQUALIZER = "equalizer"
 const val ROUTE_AUDIO_SETTINGS = "audio_settings"
+const val ROUTE_DSD_SETTINGS = "dsd_settings"
+const val ROUTE_HARDWARE_SETTINGS = "hardware_settings"
+const val ROUTE_DESKTOP_LYRICS_SETTINGS = "desktop_lyrics_settings"
+const val ROUTE_APPEARANCE_SETTINGS = "appearance_settings"
+const val ROUTE_CACHE_SETTINGS = "cache_settings"
+const val ROUTE_ABOUT = "about"
 const val ROUTE_AUDIO_QUALITY = "audio_quality"
 const val ROUTE_NOW_PLAYING = "now_playing"
 
@@ -165,6 +178,12 @@ private val TOP_LEVEL_ROUTES = setOf(
 private val SECONDARY_MINE_ROUTES = setOf(
     ROUTE_SETTINGS,
     ROUTE_AUDIO_SETTINGS,
+    ROUTE_DSD_SETTINGS,
+    ROUTE_HARDWARE_SETTINGS,
+    ROUTE_DESKTOP_LYRICS_SETTINGS,
+    ROUTE_APPEARANCE_SETTINGS,
+    ROUTE_CACHE_SETTINGS,
+    ROUTE_ABOUT,
     ROUTE_PLATFORMS,
     ROUTE_PLATFORM_PLAYLISTS,
     ROUTE_LIBRARY,
@@ -184,6 +203,12 @@ private val FULL_SCREEN_ROUTES = setOf(
     ROUTE_HEADER_INSPECTOR,
     ROUTE_EQUALIZER,
     ROUTE_AUDIO_SETTINGS,
+    ROUTE_DSD_SETTINGS,
+    ROUTE_HARDWARE_SETTINGS,
+    ROUTE_DESKTOP_LYRICS_SETTINGS,
+    ROUTE_APPEARANCE_SETTINGS,
+    ROUTE_CACHE_SETTINGS,
+    ROUTE_ABOUT,
     ROUTE_AUDIO_QUALITY,
 )
 
@@ -202,8 +227,6 @@ private val MINI_PLAYER_VISIBLE_ROUTES = setOf(
 private data class NavDestinationItem(
     val route: String,
     val labelRes: Int,
-    val selectedIcon: ImageVector,
-    val unselectedIcon: ImageVector,
     val testTag: String,
 )
 
@@ -211,22 +234,16 @@ private val NAV_ITEMS = listOf(
     NavDestinationItem(
         route = ROUTE_HOME,
         labelRes = R.string.nav_home,
-        selectedIcon = Icons.Filled.Home,
-        unselectedIcon = Icons.Outlined.Home,
         testTag = "nav_home",
     ),
     NavDestinationItem(
         route = ROUTE_SEARCH,
         labelRes = R.string.nav_search,
-        selectedIcon = Icons.Filled.Search,
-        unselectedIcon = Icons.Outlined.Search,
         testTag = "nav_search",
     ),
     NavDestinationItem(
         route = ROUTE_MINE,
         labelRes = R.string.nav_mine,
-        selectedIcon = Icons.Filled.Person,
-        unselectedIcon = Icons.Outlined.Person,
         testTag = "nav_mine",
     ),
 )
@@ -270,14 +287,20 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
     val inspectedTrack by viewModel.inspectedTrack.collectAsStateWithLifecycle()
     val desktopLyricsEnabled by viewModel.desktopLyricsEnabled.collectAsStateWithLifecycle()
     val desktopLyricsLocked by viewModel.desktopLyricsLocked.collectAsStateWithLifecycle()
-    val cacheSizeBytes by viewModel.cacheSizeBytes.collectAsStateWithLifecycle()
+    val desktopLyricsColorArgb by viewModel.desktopLyricsColorArgb.collectAsStateWithLifecycle()
+    val cacheBreakdown by viewModel.cacheBreakdown.collectAsStateWithLifecycle()
     val expiredPlatformsPrompt by viewModel.expiredPlatformsPrompt.collectAsStateWithLifecycle()
     val isRefreshingMine by viewModel.isRefreshingMine.collectAsStateWithLifecycle()
     val lightBackgroundPreset by viewModel.lightBackgroundPreset.collectAsStateWithLifecycle()
+    val lightBackgroundCustomColorArgb by viewModel.lightBackgroundCustomColorArgb.collectAsStateWithLifecycle()
     val lightBackgroundImagePath by viewModel.lightBackgroundImagePath.collectAsStateWithLifecycle()
+    val appUpdateState by viewModel.appUpdateState.collectAsStateWithLifecycle()
     val hasCustomLightBackdrop = !libraryState.useDarkTheme &&
         !lightBackgroundImagePath.isNullOrBlank() &&
         File(lightBackgroundImagePath!!).exists()
+    val resolvedLightBgColor = lightBackgroundCustomColorArgb?.let {
+        Color(it or 0xFF000000.toInt())
+    } ?: Color(lightBackgroundPreset.bgHex)
 
     val bookmarkedIds = remember(allPlatformFavorites) {
         allPlatformFavorites.map { it.idKey }.toSet()
@@ -374,6 +397,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
     PureDsfTheme(
         darkTheme = libraryState.useDarkTheme,
         lightBackgroundPreset = lightBackgroundPreset,
+        lightBackgroundCustomColorArgb = lightBackgroundCustomColorArgb,
         hasLightBackgroundImage = hasCustomLightBackdrop,
         forceDarkSystemBars = currentRoute == ROUTE_NOW_PLAYING,
         dynamicColor = false,
@@ -413,7 +437,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                     if (libraryState.useDarkTheme) {
                         MaterialTheme.colorScheme.background
                     } else {
-                        Color(lightBackgroundPreset.bgHex)
+                        resolvedLightBgColor
                     },
                 ),
         ) {
@@ -427,7 +451,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(lightBackgroundPreset.bgHex).copy(alpha = 0.25f)),
+                        .background(resolvedLightBgColor.copy(alpha = 0.25f)),
                 )
             }
 
@@ -437,88 +461,122 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
                     containerColor = MaterialTheme.colorScheme.background,
-                    contentWindowInsets = if (isFullScreenRoute) WindowInsets(0, 0, 0, 0) else WindowInsets.safeDrawing,
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     bottomBar = {
-                        if (!useRail && (!isFullScreenRoute || showMiniPlayer)) {
-                            Column {
-                                AnimatedVisibility(
-                                    visible = showMiniPlayer,
-                                    enter = slideInVertically(tween(220)) { it } + fadeIn(tween(200)),
-                                    exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(160)),
+                        AnimatedVisibility(
+                            visible = !useRail && (!isFullScreenRoute || showMiniPlayer),
+                            enter = expandVertically(
+                                animationSpec = tween(240, easing = FastOutSlowInEasing),
+                                expandFrom = Alignment.Top,
+                            ) + fadeIn(tween(180)),
+                            exit = shrinkVertically(
+                                animationSpec = tween(200, easing = FastOutSlowInEasing),
+                                shrinkTowards = Alignment.Top,
+                            ) + fadeOut(tween(160)),
+                        ) {
+                            val bottomDockColor = MaterialTheme.colorScheme.surfaceContainer
+                            Surface(
+                                color = bottomDockColor,
+                                shape = RectangleShape,
+                                tonalElevation = 0.dp,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .navigationBarsPadding(),
                                 ) {
-                                    MiniPlayerBar(
-                                        playerState = effectivePlayerState,
-                                        onExpand = {
-                                            if (effectivePlayerState.currentTrack != null) {
-                                                openNowPlaying()
-                                            } else {
-                                                ensureNotificationPermission()
-                                                if (viewModel.playFirstAvailableOrQueue()) {
-                                                    openNowPlaying()
-                                                }
-                                            }
-                                        },
-                                        onTogglePlayPause = {
-                                            ensureNotificationPermission()
-                                            if (effectivePlayerState.currentTrack != null) {
-                                                viewModel.togglePlayPause()
-                                            } else {
-                                                viewModel.playFirstAvailableOrQueue()
-                                            }
-                                        },
-                                        onSkipNext = viewModel::skipNext,
-                                        modifier = if (isFullScreenRoute) Modifier.navigationBarsPadding() else Modifier,
-                                    )
-                                }
-                                AnimatedVisibility(
-                                    visible = !isFullScreenRoute,
-                                    enter = fadeIn(tween(180)),
-                                    exit = fadeOut(tween(140)),
-                                ) {
-                                    NavigationBar(
-                                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                        windowInsets = WindowInsets.navigationBars,
+                                    AnimatedVisibility(
+                                        visible = showMiniPlayer,
+                                        enter = expandVertically(
+                                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                            expandFrom = Alignment.Top,
+                                        ) + fadeIn(tween(180)),
+                                        exit = shrinkVertically(
+                                            animationSpec = tween(180, easing = FastOutSlowInEasing),
+                                            shrinkTowards = Alignment.Top,
+                                        ) + fadeOut(tween(140)),
                                     ) {
-                                        NAV_ITEMS.forEach { item ->
-                                            val selected = currentDestination?.hierarchy?.any { it.route == item.route } == true ||
-                                                (item.route == ROUTE_MINE && currentRoute in SECONDARY_MINE_ROUTES)
-                                            val itemColor by animateColorAsState(
-                                                targetValue = if (selected) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                animationSpec = tween(180),
-                                                label = "bottom_tab_color",
-                                            )
-                                            Column(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .defaultMinSize(minHeight = 64.dp)
-                                                    .minimumInteractiveComponentSize()
-                                                    .semantics { this.selected = selected }
-                                                    .clickable(
-                                                        interactionSource = remember { MutableInteractionSource() },
-                                                        indication = null,
-                                                        role = Role.Tab,
-                                                        onClick = { navigateTopLevel(item.route) },
+                                        MiniPlayerBar(
+                                            playerState = effectivePlayerState,
+                                            onExpand = {
+                                                if (effectivePlayerState.currentTrack != null) {
+                                                    openNowPlaying()
+                                                } else {
+                                                    ensureNotificationPermission()
+                                                    if (viewModel.playFirstAvailableOrQueue()) {
+                                                        openNowPlaying()
+                                                    }
+                                                }
+                                            },
+                                            onTogglePlayPause = {
+                                                ensureNotificationPermission()
+                                                if (effectivePlayerState.currentTrack != null) {
+                                                    viewModel.togglePlayPause()
+                                                } else {
+                                                    viewModel.playFirstAvailableOrQueue()
+                                                }
+                                            },
+                                            onSkipNext = viewModel::skipNext,
+                                            containerColor = bottomDockColor,
+                                        )
+                                    }
+                                    AnimatedVisibility(
+                                        visible = !isFullScreenRoute,
+                                        enter = expandVertically(
+                                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                            expandFrom = Alignment.Top,
+                                        ) + fadeIn(tween(180)),
+                                        exit = shrinkVertically(
+                                            animationSpec = tween(180, easing = FastOutSlowInEasing),
+                                            shrinkTowards = Alignment.Top,
+                                        ) + fadeOut(tween(140)),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceEvenly,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            NAV_ITEMS.forEach { item ->
+                                                val selected = currentDestination?.hierarchy?.any { it.route == item.route } == true ||
+                                                    (item.route == ROUTE_MINE && currentRoute in SECONDARY_MINE_ROUTES)
+                                                val itemColor by animateColorAsState(
+                                                    targetValue = if (selected) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                                                    },
+                                                    animationSpec = tween(180),
+                                                    label = "bottom_tab_color",
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .defaultMinSize(minHeight = 72.dp)
+                                                        .minimumInteractiveComponentSize()
+                                                        .semantics { this.selected = selected }
+                                                        .clickable(
+                                                            interactionSource = remember { MutableInteractionSource() },
+                                                            indication = null,
+                                                            role = Role.Tab,
+                                                            onClick = { navigateTopLevel(item.route) },
+                                                        )
+                                                        .padding(top = 14.dp, bottom = 20.dp)
+                                                        .testTag(item.testTag),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(item.labelRes),
+                                                        style = MaterialTheme.typography.headlineSmall.copy(
+                                                            fontSize = 18.sp,
+                                                            lineHeight = 24.sp,
+                                                        ),
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                        color = itemColor,
+                                                        maxLines = 1,
                                                     )
-                                                    .padding(vertical = 8.dp)
-                                                    .testTag(item.testTag),
-                                                horizontalAlignment = Alignment.CenterHorizontally,
-                                                verticalArrangement = Arrangement.Center,
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                                    contentDescription = stringResource(item.labelRes),
-                                                    tint = itemColor,
-                                                    modifier = Modifier.size(22.dp),
-                                                )
-                                                Spacer(modifier = Modifier.height(3.dp))
-                                                Text(
-                                                    text = stringResource(item.labelRes),
-                                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
-                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                                    color = itemColor,
-                                                    maxLines = 1,
-                                                )
+                                                }
                                             }
                                         }
                                     }
@@ -541,14 +599,18 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                 val selected = currentDestination?.hierarchy?.any { it.route == item.route } == true ||
                                     (item.route == ROUTE_MINE && currentRoute in SECONDARY_MINE_ROUTES)
                                 val itemColor by animateColorAsState(
-                                    targetValue = if (selected) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    targetValue = if (selected) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                                    },
                                     animationSpec = tween(180),
                                     label = "rail_tab_color",
                                 )
-                                Column(
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .defaultMinSize(minHeight = 56.dp)
+                                        .defaultMinSize(minHeight = 64.dp)
                                         .minimumInteractiveComponentSize()
                                         .semantics { this.selected = selected }
                                         .clickable(
@@ -557,22 +619,17 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                             role = Role.Tab,
                                             onClick = { navigateTopLevel(item.route) },
                                         )
-                                        .padding(vertical = 8.dp)
+                                        .padding(vertical = 12.dp)
                                         .testTag(item.testTag),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center,
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Icon(
-                                        imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                        contentDescription = stringResource(item.labelRes),
-                                        tint = itemColor,
-                                        modifier = Modifier.size(22.dp),
-                                    )
-                                    Spacer(modifier = Modifier.height(3.dp))
                                     Text(
                                         text = stringResource(item.labelRes),
-                                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        style = MaterialTheme.typography.headlineSmall.copy(
+                                            fontSize = 18.sp,
+                                            lineHeight = 24.sp,
+                                        ),
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                         color = itemColor,
                                         maxLines = 1,
                                     )
@@ -596,21 +653,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeIn(tween(150))
+                                            fadeIn(tween(160, easing = FastOutSlowInEasing))
                                         to == ROUTE_NOW_PLAYING ->
-                                            slideInVertically(
-                                                spring(
-                                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                                    stiffness = Spring.StiffnessMediumLow,
-                                                ),
-                                            ) { it } + fadeIn(tween(220))
+                                            slideInVertically(tween(300, easing = FastOutSlowInEasing)) { it } +
+                                                fadeIn(tween(220))
                                         else ->
-                                            slideInHorizontally(
-                                                spring(
-                                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                                    stiffness = Spring.StiffnessMediumLow,
-                                                ),
-                                            ) { it } + fadeIn(tween(200))
+                                            slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it } +
+                                                fadeIn(tween(200))
                                     }
                                 },
                                 exitTransition = {
@@ -620,9 +669,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
                                             fadeOut(tween(120))
                                         to == ROUTE_NOW_PLAYING ->
-                                            fadeOut(tween(180))
+                                            scaleOut(
+                                                targetScale = 0.96f,
+                                                animationSpec = tween(280, easing = FastOutSlowInEasing),
+                                            ) + fadeOut(tween(200))
                                         else ->
-                                            slideOutHorizontally(tween(220)) { -it / 5 } + fadeOut(tween(180))
+                                            slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 4 } +
+                                                fadeOut(tween(180))
                                     }
                                 },
                                 popEnterTransition = {
@@ -630,11 +683,15 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeIn(tween(150))
+                                            fadeIn(tween(160, easing = FastOutSlowInEasing))
                                         from == ROUTE_NOW_PLAYING ->
-                                            fadeIn(tween(200))
+                                            scaleIn(
+                                                initialScale = 0.96f,
+                                                animationSpec = tween(280, easing = FastOutSlowInEasing),
+                                            ) + fadeIn(tween(200))
                                         else ->
-                                            slideInHorizontally(tween(240)) { -it / 5 } + fadeIn(tween(200))
+                                            slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 4 } +
+                                                fadeIn(tween(200))
                                     }
                                 },
                                 popExitTransition = {
@@ -644,14 +701,11 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
                                             fadeOut(tween(120))
                                         from == ROUTE_NOW_PLAYING ->
-                                            slideOutVertically(
-                                                spring(
-                                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                                    stiffness = Spring.StiffnessMediumLow,
-                                                ),
-                                            ) { it } + fadeOut(tween(200))
+                                            slideOutVertically(tween(260, easing = FastOutSlowInEasing)) { it } +
+                                                fadeOut(tween(180))
                                         else ->
-                                            slideOutHorizontally(tween(240)) { it } + fadeOut(tween(180))
+                                            slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { it } +
+                                                fadeOut(tween(180))
                                     }
                                 },
                             ) {
@@ -667,9 +721,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                             navController.navigate(ROUTE_ONLINE_PLAYLIST)
                                         },
                                         onPlayTrack = { track, queue ->
-                                            ensureNotificationPermission()
-                                            viewModel.playOnlineTrack(track, queue)
-                                            openNowPlaying()
+                                            if (viewModel.isOnlineTrackCurrentlyActive(track)) {
+                                                openNowPlaying()
+                                            } else {
+                                                ensureNotificationPermission()
+                                                viewModel.playOnlineTrack(track, queue)
+                                                openNowPlaying()
+                                            }
                                         },
                                         onToggleBookmark = viewModel::bookmarkOnlineTrack,
                                         onDownloadTrack = viewModel::downloadOnlineTrack,
@@ -712,9 +770,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                             navController.navigate(ROUTE_ONLINE_PLAYLIST)
                                         },
                                         onPlayOnlineTrack = { item, queue ->
-                                            ensureNotificationPermission()
-                                            viewModel.playOnlineTrack(item, queue)
-                                            openNowPlaying()
+                                            if (viewModel.isOnlineTrackCurrentlyActive(item)) {
+                                                openNowPlaying()
+                                            } else {
+                                                ensureNotificationPermission()
+                                                viewModel.playOnlineTrack(item, queue)
+                                                openNowPlaying()
+                                            }
                                         },
                                         onAddOnlineToQueue = viewModel::addOnlineTrackToQueue,
                                         onToggleOnlineBookmark = viewModel::bookmarkOnlineTrack,
@@ -737,10 +799,15 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                             navController.navigate(ROUTE_PLAYLIST_DETAIL)
                                         },
                                         onPlayPlaylist = { tracks, startIdx ->
-                                            ensureNotificationPermission()
-                                            viewModel.playPlaylistTracks(tracks, startIdx)
-                                            if (tracks.isNotEmpty()) {
+                                            val target = tracks.getOrNull(startIdx)
+                                            if (target != null && viewModel.isTrackCurrentlyActive(target)) {
                                                 openNowPlaying()
+                                            } else {
+                                                ensureNotificationPermission()
+                                                viewModel.playPlaylistTracks(tracks, startIdx)
+                                                if (tracks.isNotEmpty()) {
+                                                    openNowPlaying()
+                                                }
                                             }
                                         },
                                         onDeletePlaylist = viewModel::deleteCustomPlaylist,
@@ -818,9 +885,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         downloadedKeys = downloadedKeys,
                                         downloadingIds = downloadingIds,
                                         onPlayTrack = { track, queue ->
-                                            ensureNotificationPermission()
-                                            viewModel.playOnlineTrack(track, queue)
-                                            openNowPlaying()
+                                            if (viewModel.isOnlineTrackCurrentlyActive(track)) {
+                                                openNowPlaying()
+                                            } else {
+                                                ensureNotificationPermission()
+                                                viewModel.playOnlineTrack(track, queue)
+                                                openNowPlaying()
+                                            }
                                         },
                                         onAddToQueue = viewModel::addOnlineTrackToQueue,
                                         onToggleBookmark = viewModel::bookmarkOnlineTrack,
@@ -842,10 +913,15 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         downloadingIds = downloadingIds,
                                         trackDownloadKey = viewModel::trackDownloadKey,
                                         onPlayPlaylist = { tracks, startIdx ->
-                                            ensureNotificationPermission()
-                                            viewModel.playPlaylistTracks(tracks, startIdx)
-                                            if (tracks.isNotEmpty()) {
+                                            val target = tracks.getOrNull(startIdx)
+                                            if (target != null && viewModel.isTrackCurrentlyActive(target)) {
                                                 openNowPlaying()
+                                            } else {
+                                                ensureNotificationPermission()
+                                                viewModel.playPlaylistTracks(tracks, startIdx)
+                                                if (tracks.isNotEmpty()) {
+                                                    openNowPlaying()
+                                                }
                                             }
                                         },
                                         onOpenTrackPicker = { plId ->
@@ -890,53 +966,112 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         )
                                         Box(modifier = Modifier.weight(1f)) {
                                             SettingsScreen(
-                                                libraryState = libraryState,
-                                                dspSettings = dspSettings,
-                                                eocoEqSettings = eocoEqSettings,
                                                 onOpenEocoEq = { navController.navigate(ROUTE_EQUALIZER) },
                                                 onOpenAudioSettings = { navController.navigate(ROUTE_AUDIO_SETTINGS) },
-                                                desktopLyricsEnabled = desktopLyricsEnabled,
-                                                onToggleDesktopLyrics = viewModel::setDesktopLyricsEnabled,
-                                                desktopLyricsLocked = desktopLyricsLocked,
-                                                onToggleDesktopLyricsLocked = viewModel::setDesktopLyricsLocked,
-                                                cacheSizeBytes = cacheSizeBytes,
-                                                onRefreshCacheSize = viewModel::refreshCacheSize,
-                                                onClearAppCache = viewModel::clearAppCache,
-                                                onToggleUsbExclusive = viewModel::setUsbExclusiveMode,
-                                                onToggleAntiStutter = viewModel::setAntiStutterBuffer,
-                                                onToggleBackgroundBoost = viewModel::setBackgroundThreadBoost,
-                                                onSelectAudioFocusMode = viewModel::setAudioFocusMode,
-                                                onToggleDarkTheme = viewModel::setDarkTheme,
-                                                lightBackgroundPreset = lightBackgroundPreset,
-                                                lightBackgroundImagePath = lightBackgroundImagePath,
-                                                onSelectLightBackgroundPreset = viewModel::setLightBackgroundPreset,
-                                                onPickLightBackgroundImage = {
-                                                    lightBgPickerLauncher.launch(
-                                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                                                    )
-                                                },
-                                                onClearLightBackgroundImage = { viewModel.setLightBackgroundImage(null) },
+                                                onOpenHardwareSettings = { navController.navigate(ROUTE_HARDWARE_SETTINGS) },
+                                                onOpenDesktopLyricsSettings = { navController.navigate(ROUTE_DESKTOP_LYRICS_SETTINGS) },
+                                                onOpenAppearanceSettings = { navController.navigate(ROUTE_APPEARANCE_SETTINGS) },
+                                                onOpenCacheSettings = { navController.navigate(ROUTE_CACHE_SETTINGS) },
+                                                onOpenAbout = { navController.navigate(ROUTE_ABOUT) },
                                             )
                                         }
                                     }
+                                }
+
+                                composable(ROUTE_HARDWARE_SETTINGS) {
+                                    HardwareSettingsScreen(
+                                        dspSettings = dspSettings,
+                                        onToggleUsbExclusive = viewModel::setUsbExclusiveMode,
+                                        onSelectAudioFocusMode = viewModel::setAudioFocusMode,
+                                        onToggleAntiStutter = viewModel::setAntiStutterBuffer,
+                                        onToggleBackgroundBoost = viewModel::setBackgroundThreadBoost,
+                                        onBack = { navController.popBackStack() },
+                                    )
+                                }
+
+                                composable(ROUTE_DESKTOP_LYRICS_SETTINGS) {
+                                    DesktopLyricsSettingsScreen(
+                                        desktopLyricsEnabled = desktopLyricsEnabled,
+                                        desktopLyricsLocked = desktopLyricsLocked,
+                                        desktopLyricsColorArgb = desktopLyricsColorArgb,
+                                        onToggleDesktopLyrics = viewModel::setDesktopLyricsEnabled,
+                                        onToggleDesktopLyricsLocked = viewModel::setDesktopLyricsLocked,
+                                        onSelectDesktopLyricsColor = viewModel::setDesktopLyricsColorArgb,
+                                        onBack = { navController.popBackStack() },
+                                    )
+                                }
+
+                                composable(ROUTE_APPEARANCE_SETTINGS) {
+                                    AppearanceSettingsScreen(
+                                        useDarkTheme = libraryState.useDarkTheme,
+                                        lightBackgroundPreset = lightBackgroundPreset,
+                                        lightBackgroundCustomColorArgb = lightBackgroundCustomColorArgb,
+                                        lightBackgroundImagePath = lightBackgroundImagePath,
+                                        onToggleDarkTheme = viewModel::setDarkTheme,
+                                        onSelectLightBackgroundPreset = viewModel::setLightBackgroundPreset,
+                                        onSelectLightBackgroundCustomColor = viewModel::setLightBackgroundCustomColorArgb,
+                                        onPickLightBackgroundImage = {
+                                            lightBgPickerLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                            )
+                                        },
+                                        onClearLightBackgroundImage = { viewModel.setLightBackgroundImage(null) },
+                                        onBack = { navController.popBackStack() },
+                                    )
+                                }
+
+                                composable(ROUTE_CACHE_SETTINGS) {
+                                    CacheSettingsScreen(
+                                        cacheBreakdown = cacheBreakdown,
+                                        onRefreshCacheSize = viewModel::refreshCacheSize,
+                                        onClearSelectedCache = viewModel::clearSelectedAppCache,
+                                        onBack = { navController.popBackStack() },
+                                    )
+                                }
+
+                                composable(ROUTE_ABOUT) {
+                                    AboutScreen(
+                                        updateState = appUpdateState,
+                                        onCheckUpdates = viewModel::checkAppUpdates,
+                                        onStartGithubUpdate = viewModel::startGithubAppUpdate,
+                                        onCancelDownload = viewModel::cancelAppUpdateDownload,
+                                        onRetryInstall = viewModel::retryAppInstall,
+                                        onOpenUnknownSourceSettings = viewModel::openUnknownSourceInstallSettings,
+                                        onResumeRefreshPermission = viewModel::refreshAppInstallPermissionAndResume,
+                                        onBack = { navController.popBackStack() },
+                                    )
                                 }
 
                                 composable(ROUTE_AUDIO_SETTINGS) {
                                     AudioSettingsScreen(
                                         dspSettings = dspSettings,
                                         playerState = effectivePlayerState,
-                                        onSelectSampleRate = viewModel::setTargetSampleRate,
-                                        onSelectLpfCutoff = viewModel::setLpfCutoff,
-                                        onSelectFirWindow = viewModel::setFirWindowType,
                                         onSelectOutputBitFormat = viewModel::setOutputBitFormat,
                                         onSelectStereoMode = viewModel::setStereoOutputMode,
                                         onSelectBufferMode = viewModel::setAudioBufferMode,
-                                        onToggleSacdGain = viewModel::setSacdGainBoost,
                                         onChangePreampGain = viewModel::setPreampGainDb,
                                         onChangeChannelBalance = viewModel::setChannelBalance,
                                         onToggleSoftLimiter = viewModel::setSoftLimiter,
+                                        onOpenDsdSettings = { navController.navigate(ROUTE_DSD_SETTINGS) },
                                         onRefreshOutputDevices = viewModel::refreshOutputDevices,
                                         onResetDspDefaults = viewModel::resetDspDefaults,
+                                        onBack = { navController.popBackStack() },
+                                    )
+                                }
+
+                                composable(ROUTE_DSD_SETTINGS) {
+                                    DsdSettingsScreen(
+                                        dspSettings = dspSettings,
+                                        playerState = effectivePlayerState,
+                                        onSelectSampleRate = viewModel::setTargetSampleRate,
+                                        onSelectLpfCutoff = viewModel::setLpfCutoff,
+                                        onSelectFirWindow = viewModel::setFirWindowType,
+                                        onSelectFirOrder = viewModel::setDsdFirOrder,
+                                        onToggleSacdGain = viewModel::setSacdGainBoost,
+                                        onToggleDcBlocker = viewModel::setDsdDcBlocker,
+                                        onToggleDeEmphasis = viewModel::setDsdDeEmphasis,
+                                        onTogglePhaseInvert = viewModel::setDsdPhaseInvert,
+                                        onResetDsdDefaults = viewModel::resetDsdDefaults,
                                         onBack = { navController.popBackStack() },
                                     )
                                 }
@@ -961,9 +1096,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                     folderPickerLauncher.launch(null)
                                                 },
                                                 onPlayTrack = { track ->
-                                                    ensureNotificationPermission()
-                                                    viewModel.playTrackFromList(track, libraryState.filteredTracks)
-                                                    openNowPlaying()
+                                                    if (viewModel.isTrackCurrentlyActive(track)) {
+                                                        openNowPlaying()
+                                                    } else {
+                                                        ensureNotificationPermission()
+                                                        viewModel.playTrackFromList(track, libraryState.filteredTracks)
+                                                        openNowPlaying()
+                                                    }
                                                 },
                                                 onPlayAlbum = { album ->
                                                     ensureNotificationPermission()
@@ -1055,24 +1194,30 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
-                                                    if (overlay == NowPlayingOverlayType.QUEUE && effectivePlayerState.queue.isNotEmpty()) {
-                                                        TextButton(
-                                                            onClick = viewModel::clearQueue,
-                                                            modifier = Modifier.testTag("queue_overlay_clear_button"),
-                                                        ) {
-                                                            Text("清空", color = BlushPink)
+                                                    if (overlay == NowPlayingOverlayType.QUEUE) {
+                                                        if (effectivePlayerState.queue.isNotEmpty()) {
+                                                            TextButton(
+                                                                onClick = viewModel::clearQueue,
+                                                                shape = RectangleShape,
+                                                                modifier = Modifier
+                                                                    .minimumInteractiveComponentSize()
+                                                                    .testTag("queue_overlay_clear_button"),
+                                                            ) {
+                                                                Text("清除", color = BlushPink)
+                                                            }
                                                         }
-                                                    }
-                                                    IconButton(
-                                                        onClick = { activeOverlay = null },
-                                                        modifier = Modifier
-                                                            .minimumInteractiveComponentSize()
-                                                            .testTag("now_playing_overlay_close"),
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = Icons.Filled.Close,
-                                                            contentDescription = "关闭悬浮窗",
-                                                        )
+                                                    } else {
+                                                        IconButton(
+                                                            onClick = { activeOverlay = null },
+                                                            modifier = Modifier
+                                                                .minimumInteractiveComponentSize()
+                                                                .testTag("now_playing_overlay_close"),
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Filled.Close,
+                                                                contentDescription = "关闭悬浮窗",
+                                                            )
+                                                        }
                                                     }
                                                 }
 
@@ -1081,8 +1226,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                         QueueScreen(
                                                             playerState = effectivePlayerState,
                                                             onPlayIndex = { idx ->
-                                                                ensureNotificationPermission()
-                                                                viewModel.playQueueIndex(idx)
+                                                                val target = effectivePlayerState.queue.getOrNull(idx)
+                                                                if (target != null && viewModel.isTrackCurrentlyActive(target)) {
+                                                                    activeOverlay = null
+                                                                } else {
+                                                                    ensureNotificationPermission()
+                                                                    viewModel.playQueueIndex(idx)
+                                                                }
                                                             },
                                                             onRemoveIndex = viewModel::removeQueueIndex,
                                                             modifier = Modifier
@@ -1228,8 +1378,14 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
 
                             AnimatedVisibility(
                                 visible = useRail && showMiniPlayer,
-                                enter = slideInVertically(tween(220)) { it } + fadeIn(tween(200)),
-                                exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(160)),
+                                enter = expandVertically(
+                                    animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                    expandFrom = Alignment.Top,
+                                ) + fadeIn(tween(180)),
+                                exit = shrinkVertically(
+                                    animationSpec = tween(180, easing = FastOutSlowInEasing),
+                                    shrinkTowards = Alignment.Top,
+                                ) + fadeOut(tween(140)),
                             ) {
                                 MiniPlayerBar(
                                     playerState = effectivePlayerState,
@@ -1311,7 +1467,232 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                     },
                 )
             }
+
+            effectivePlayerState.vipSwitchPrompt?.let { prompt ->
+                VipSwitchPromptDialog(
+                    prompt = prompt,
+                    onSelectCandidate = viewModel::selectVipSwitchCandidate,
+                    onConfirm = viewModel::confirmVipSwitch,
+                    onCancel = viewModel::cancelVipSwitch,
+                )
+            }
         }
+        }
+    }
+}
+
+@Composable
+internal fun VipSwitchPromptDialog(
+    prompt: VipSwitchPromptState,
+    onSelectCandidate: (Int) -> Unit,
+    onConfirm: (Int) -> Unit,
+    onCancel: (Boolean) -> Unit,
+) {
+    val goldAccent = Color(0xFFD49B38)
+    Dialog(
+        onDismissRequest = { onCancel(false) },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .testTag("vip_switch_prompt_dialog"),
+            shape = RectangleShape,
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "发现会员可播音源",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Surface(
+                        shape = RectangleShape,
+                        color = BlushPink.copy(alpha = 0.16f),
+                        modifier = Modifier.testTag("vip_switch_countdown"),
+                    ) {
+                        Text(
+                            text = "${prompt.secondsRemaining}秒后自动切换",
+                            style = MonoBadgeStyle,
+                            color = BlushPink,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+
+                Text(
+                    text = prompt.reasonText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 296.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    prompt.candidates.forEachIndexed { index, candidate ->
+                        val isSelected = index == prompt.selectedIndex
+                        val subtitleText = listOf(candidate.track.artist, candidate.track.album)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · ")
+                        Surface(
+                            onClick = { onSelectCandidate(index) },
+                            shape = RectangleShape,
+                            color = if (isSelected) {
+                                BlushPink.copy(alpha = 0.12f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) {
+                                    BlushPink
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .semantics { selected = isSelected }
+                                .testTag("vip_switch_candidate_$index"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                AsyncImage(
+                                    model = candidate.track.coverUrl?.takeIf { it.isNotBlank() }
+                                        ?: R.drawable.img_sacd_default_cover,
+                                    contentDescription = "歌曲封面：${candidate.track.title}",
+                                    placeholder = painterResource(R.drawable.img_sacd_default_cover),
+                                    error = painterResource(R.drawable.img_sacd_default_cover),
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(54.dp)
+                                        .background(MaterialTheme.colorScheme.surfaceContainer),
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Text(
+                                        text = candidate.track.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = if (isSelected) BlushPink else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (subtitleText.isNotBlank()) {
+                                        Text(
+                                            text = subtitleText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        PlatformBrandIcon(
+                                            platform = candidate.track.platform,
+                                            size = 16.dp,
+                                        )
+                                        Surface(
+                                            shape = RectangleShape,
+                                            color = goldAccent.copy(alpha = 0.16f),
+                                        ) {
+                                            Text(
+                                                text = candidate.vipBadgeText,
+                                                style = MonoBadgeStyle,
+                                                color = goldAccent,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                            )
+                                        }
+                                        if (candidate.qualityLabel.isNotBlank()) {
+                                            Text(
+                                                text = candidate.qualityLabel,
+                                                style = MonoBadgeStyle,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = { onCancel(false) },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("vip_switch_cancel_button"),
+                    ) {
+                        Text("取消")
+                    }
+                    if (prompt.fallbackTrialStream != null) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        TextButton(
+                            onClick = { onCancel(true) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("vip_switch_trial_button"),
+                        ) {
+                            Text("继续试听")
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Button(
+                        onClick = { onConfirm(prompt.selectedIndex) },
+                        shape = RectangleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BlushPink,
+                            contentColor = Color.White,
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("vip_switch_confirm_button"),
+                    ) {
+                        Text("立即切换")
+                    }
+                }
+            }
         }
     }
 }
@@ -1458,6 +1839,7 @@ private fun SubScreenTopBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .statusBarsPadding()
                 .padding(horizontal = 4.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

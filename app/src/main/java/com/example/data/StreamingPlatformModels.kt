@@ -63,6 +63,34 @@ data class PlatformAccountSession(
     val lastSyncedAtMs: Long = 0L,
     val syncedFavoriteCount: Int = 0,
     val isSessionExpired: Boolean = false,
+    val isVip: Boolean = false,
+    val vipLevelLabel: String = "",
+    val vipCheckedAtMs: Long = 0L,
+) {
+    fun formatVipBadgeText(): String? {
+        if (!isLoggedIn || isSessionExpired || !isVip) return null
+        val raw = vipLevelLabel.trim().ifBlank { "${platform.shortName}VIP" }
+        return when {
+            raw.startsWith("已开通") && raw.endsWith("会员") -> raw
+            raw.startsWith("已开通") -> "${raw}会员"
+            raw.endsWith("会员") -> "已开通$raw"
+            else -> "已开通${raw}会员"
+        }
+    }
+
+    fun vipStatusSummaryText(): String {
+        return when {
+            !isLoggedIn -> "未登录"
+            isSessionExpired -> "登录已失效"
+            isVip -> formatVipBadgeText() ?: "已开通${platform.shortName}VIP会员"
+            else -> "未开通会员"
+        }
+    }
+}
+
+data class PlatformVipInfo(
+    val isVip: Boolean = false,
+    val vipLevelLabel: String = "",
 )
 
 data class OnlineTrackItem(
@@ -117,7 +145,38 @@ data class ResolvedStreamInfo(
     val qualityLabel: String = "",
     val codecFormat: String = "",
     val bitrateBps: Int = 0,
+    val isTrialPreview: Boolean = false,
+    val trialReason: String? = null,
+    val sourcePlatform: MusicPlatform? = null,
 )
+
+data class VipSwitchCandidate(
+    val track: OnlineTrackItem,
+    val streamInfo: ResolvedStreamInfo,
+    val vipBadgeText: String,
+    val qualityLabel: String,
+    val matchScore: Int,
+)
+
+data class VipSwitchPromptState(
+    val promptId: Long,
+    val originalTrack: DsfTrackEntity,
+    val reasonText: String,
+    val candidates: List<VipSwitchCandidate>,
+    val selectedIndex: Int = 0,
+    val secondsRemaining: Int = 5,
+    val fallbackTrialStream: ResolvedStreamInfo? = null,
+)
+
+sealed interface PlaybackResolutionOutcome {
+    data class Playable(val stream: ResolvedStreamInfo) : PlaybackResolutionOutcome
+    data class NeedsVipSwitch(
+        val reasonText: String,
+        val candidates: List<VipSwitchCandidate>,
+        val fallbackTrialStream: ResolvedStreamInfo? = null,
+    ) : PlaybackResolutionOutcome
+    data class Failed(val message: String) : PlaybackResolutionOutcome
+}
 
 object PlatformStreamQualityParser {
     fun parseNetease(

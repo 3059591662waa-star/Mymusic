@@ -9,17 +9,14 @@
     <string name="action_pause">暂停</string>
     <string name="action_previous">上一首</string>
     <string name="action_next">下一首</string>
-    <string name="action_shuffle">随机播放</string>
     <string name="action_repeat">切换循环模式</string>
     <string name="action_favorite">收藏</string>
     <string name="action_track_info">查看音频格式参数</string>
     <string name="action_remove_track">从曲库移除</string>
     <string name="action_add_to_queue">添加到播放队列</string>
     <string name="action_back">返回</string>
-    <string name="action_clear_queue">清空队列</string>
     <string name="empty_library_title">暂无本地音频</string>
     <string name="empty_queue_title">播放队列为空</string>
-    <string name="search_placeholder">搜索歌曲、歌手或专辑</string>
     <string name="cd_album_art">专辑封面</string>
     <string name="cd_hero_banner">我的音乐横幅</string>
 </resources>

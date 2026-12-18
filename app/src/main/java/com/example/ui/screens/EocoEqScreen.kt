@@ -1,9 +1,10 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -34,7 +36,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -43,6 +44,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -72,7 +77,6 @@ import com.example.ui.theme.SignalTeal
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ln
-import kotlin.math.pow
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -93,6 +97,11 @@ fun EocoEqScreen(
 ) {
     BackHandler { onBack() }
 
+    var showPresets by remember { mutableStateOf(false) }
+    var showBands by remember { mutableStateOf(false) }
+    var showAcousticEffects by remember { mutableStateOf(false) }
+    var showStereoMode by remember { mutableStateOf(false) }
+
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
         containerColor = MaterialTheme.colorScheme.background,
@@ -107,24 +116,11 @@ fun EocoEqScreen(
                     }
                 },
                 title = {
-                    Column {
-                        Text(
-                            text = "EocoEQ 均衡器",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = when {
-                                !eocoEqSettings.enabled -> "已关闭 · 原声直通"
-                                eocoEqSettings.isEffectivelyBypassed() -> "全 0 参数 · 原声真旁路直通"
-                                else -> "${eocoEqSettings.preset.label} · 10 段参量曲线 (低 Q 平滑)"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Text(
+                        text = "均衡器",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
                 },
                 actions = {
                     Switch(
@@ -149,132 +145,114 @@ fun EocoEqScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .verticalScroll(rememberScrollState()),
         ) {
-            // 1. EocoEQ 实时频响曲线卡片
-            Surface(
-                shape = RectangleShape,
-                color = MaterialTheme.colorScheme.surfaceContainer,
+            // 1. 频响曲线
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = AppIcons.GraphicEq,
-                                contentDescription = null,
-                                tint = BlushPink,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = "EocoEQ 频响曲线",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        TextButton(
-                            onClick = onResetEocoEq,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.testTag("eoco_eq_reset_button"),
-                        ) {
-                            Icon(
-                                imageVector = AppIcons.RestartAlt,
-                                contentDescription = null,
-                                tint = BlushPink,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("重置曲线", color = BlushPink, style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-
-                    EocoFrequencyResponseGraph(
-                        settings = eocoEqSettings,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(132.dp)
-                            .background(
-                                MaterialTheme.colorScheme.surfaceContainerHigh,
-                                RectangleShape,
-                            ),
-                    )
-                }
-            }
-
-            // 2. EocoEQ 预设卡片
-            Surface(
-                shape = RectangleShape,
-                color = MaterialTheme.colorScheme.surfaceContainer,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = "EocoEQ 调音预设",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        EocoEqPreset.entries.forEach { preset ->
-                            val selected = eocoEqSettings.enabled && eocoEqSettings.preset == preset
-                            FilterChip(
-                                selected = selected,
-                                onClick = { onSelectPreset(preset) },
-                                shape = RectangleShape,
-                                label = { Text(preset.label, style = MaterialTheme.typography.labelMedium) },
-                                modifier = Modifier.testTag("eoco_eq_preset_${preset.name.lowercase()}"),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                                    selectedLabelColor = BlushPink,
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selected,
-                                    selectedBorderColor = BlushPink,
-                                    borderColor = MaterialTheme.colorScheme.outlineVariant,
-                                ),
-                            )
-                        }
+                        Icon(
+                            imageVector = AppIcons.GraphicEq,
+                            contentDescription = null,
+                            tint = BlushPink,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "频响曲线",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    TextButton(
+                        onClick = onResetEocoEq,
+                        shape = RectangleShape,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("eoco_eq_reset_button"),
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.RestartAlt,
+                            contentDescription = null,
+                            tint = BlushPink,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("重置曲线", color = BlushPink, style = MaterialTheme.typography.labelMedium)
                     }
                 }
-            }
 
-            // 3. EocoEQ 10 段均衡器调节
-            Surface(
-                shape = RectangleShape,
-                color = MaterialTheme.colorScheme.surfaceContainer,
-            ) {
-                Column(
+                EocoFrequencyResponseGraph(
+                    settings = eocoEqSettings,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
+                        .height(132.dp)
+                        .background(
+                            MaterialTheme.colorScheme.surfaceContainerHigh,
+                            RectangleShape,
+                        ),
+                )
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+
+            // 2. 调音预设（折叠）
+            CollapsibleEqSection(
+                title = "调音预设",
+                summary = if (eocoEqSettings.enabled) eocoEqSettings.preset.label else "已旁路",
+                expanded = showPresets,
+                onToggle = { showPresets = !showPresets },
+                headerTestTag = "eoco_eq_presets_header",
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = "10 段均衡调节 (-12 dB ~ +12 dB)",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.height(2.dp))
+                    EocoEqPreset.entries.forEach { preset ->
+                        val selected = eocoEqSettings.enabled && eocoEqSettings.preset == preset
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectPreset(preset) },
+                            shape = RectangleShape,
+                            label = { Text(preset.label, style = MaterialTheme.typography.labelMedium) },
+                            modifier = Modifier.testTag("eoco_eq_preset_${preset.name.lowercase()}"),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = BlushPink.copy(alpha = 0.22f),
+                                selectedLabelColor = BlushPink,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                selectedBorderColor = BlushPink,
+                                borderColor = MaterialTheme.colorScheme.outlineVariant,
+                            ),
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+
+            // 3. 10 段均衡调节（折叠）
+            val activeBandCount = eocoEqSettings.bandGainsDb.count { abs(it) >= 0.1f }
+            CollapsibleEqSection(
+                title = "10 段均衡调节",
+                summary = if (activeBandCount > 0) "已调 $activeBandCount 段" else "平直",
+                expanded = showBands,
+                onToggle = { showBands = !showBands },
+                headerTestTag = "eoco_eq_bands_header",
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     EOCO_EQ_BAND_LABELS.forEachIndexed { index, freqLabel ->
                         val gain = eocoEqSettings.bandGainsDb.getOrElse(index) { 0f }
                         Row(
@@ -318,26 +296,30 @@ fun EocoEqScreen(
                     }
                 }
             }
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
-            // 4. EocoEQ 声学增强与声场
-            Surface(
-                shape = RectangleShape,
-                color = MaterialTheme.colorScheme.surfaceContainer,
+            // 4. 声学与声场增强（折叠）
+            val spatialPct = ((eocoEqSettings.spatialWidening / 0.7f) * 100f).roundToInt().coerceIn(0, 100)
+            val acousticSummary = if (
+                abs(eocoEqSettings.preampDb) < 0.1f &&
+                eocoEqSettings.bassBoost < 0.01f &&
+                eocoEqSettings.clarityBoost < 0.01f &&
+                spatialPct == 0
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = "EocoEQ 声学与声场",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-
+                "默认"
+            } else {
+                "已调整"
+            }
+            CollapsibleEqSection(
+                title = "声学与声场",
+                summary = acousticSummary,
+                expanded = showAcousticEffects,
+                onToggle = { showAcousticEffects = !showAcousticEffects },
+                headerTestTag = "eoco_eq_acoustic_header",
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     EqSliderRow(
-                        label = "EocoEQ 前置增益",
+                        label = "前置增益",
                         valueText = String.format(Locale.US, "%+.1f dB", eocoEqSettings.preampDb),
                         value = eocoEqSettings.preampDb,
                         valueRange = -12f..12f,
@@ -348,7 +330,7 @@ fun EocoEqScreen(
                     )
 
                     EqSliderRow(
-                        label = "低频下潜 (Bass)",
+                        label = "低频下潜",
                         valueText = "${(eocoEqSettings.bassBoost * 100f).roundToInt()}%",
                         value = eocoEqSettings.bassBoost,
                         valueRange = 0f..1f,
@@ -359,7 +341,7 @@ fun EocoEqScreen(
                     )
 
                     EqSliderRow(
-                        label = "高频空气感 (Clarity)",
+                        label = "高频空气感",
                         valueText = "${(eocoEqSettings.clarityBoost * 100f).roundToInt()}%",
                         value = eocoEqSettings.clarityBoost,
                         valueRange = 0f..1f,
@@ -369,9 +351,8 @@ fun EocoEqScreen(
                         testTag = "eoco_eq_clarity_slider",
                     )
 
-                    val spatialPct = ((eocoEqSettings.spatialWidening / 0.7f) * 100f).roundToInt().coerceIn(0, 100)
                     EqSliderRow(
-                        label = "3D 空间声场延展",
+                        label = "3D 空间声场",
                         valueText = "$spatialPct%",
                         value = eocoEqSettings.spatialWidening.coerceIn(0f, 0.7f),
                         valueRange = 0f..0.7f,
@@ -380,40 +361,99 @@ fun EocoEqScreen(
                         onValueChange = onChangeSpatialWidening,
                         testTag = "eoco_eq_spatial_slider",
                     )
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                    Text(
-                        text = "声道声场模式",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        StereoOutputMode.entries.forEach { mode ->
-                            val selected = dspSettings.stereoMode == mode
-                            FilterChip(
+            // 5. 声道声场模式（折叠）
+            CollapsibleEqSection(
+                title = "声场模式",
+                summary = dspSettings.stereoMode.label,
+                expanded = showStereoMode,
+                onToggle = { showStereoMode = !showStereoMode },
+                headerTestTag = "eoco_eq_stereo_header",
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    StereoOutputMode.entries.forEach { mode ->
+                        val selected = dspSettings.stereoMode == mode
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectStereoMode(mode) },
+                            shape = RectangleShape,
+                            label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = BlushPink.copy(alpha = 0.22f),
+                                selectedLabelColor = BlushPink,
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
                                 selected = selected,
-                                onClick = { onSelectStereoMode(mode) },
-                                shape = RectangleShape,
-                                label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = BlushPink.copy(alpha = 0.22f),
-                                    selectedLabelColor = BlushPink,
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selected,
-                                    selectedBorderColor = BlushPink,
-                                    borderColor = MaterialTheme.colorScheme.outlineVariant,
-                                ),
-                            )
-                        }
+                                selectedBorderColor = BlushPink,
+                                borderColor = MaterialTheme.colorScheme.outlineVariant,
+                            ),
+                        )
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CollapsibleEqSection(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    headerTestTag: String,
+    content: @Composable () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .clickable(onClick = onToggle)
+                .testTag(headerTestTag),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = BlushPink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Icon(
+                    imageVector = if (expanded) AppIcons.ExpandLess else AppIcons.ExpandMore,
+                    contentDescription = null,
+                    tint = BlushPink,
+                )
+            }
+        }
+        AnimatedVisibility(visible = expanded) {
+            content()
         }
     }
 }
@@ -479,7 +519,6 @@ private fun EocoFrequencyResponseGraph(
             val midY = h / 2f
             val dbRange = 14f
 
-            // Horizontal reference lines (+6 dB, 0 dB, -6 dB)
             drawLine(
                 color = gridColor,
                 start = Offset(0f, h * 0.25f),
@@ -501,7 +540,6 @@ private fun EocoFrequencyResponseGraph(
                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)),
             )
 
-            // Frequency curve across log scale 20Hz..20kHz
             val minLog = ln(20.0)
             val maxLog = ln(20_000.0)
             val steps = 72
@@ -538,7 +576,6 @@ private fun EocoFrequencyResponseGraph(
                 style = Stroke(width = 3.5f, cap = StrokeCap.Round, join = StrokeJoin.Round),
             )
 
-            // 10-band nodes
             EOCO_EQ_CENTER_FREQS_HZ.forEachIndexed { idx, freqHz ->
                 val frac = ((ln(freqHz.toDouble()) - minLog) / (maxLog - minLog)).toFloat()
                 val x = frac * w

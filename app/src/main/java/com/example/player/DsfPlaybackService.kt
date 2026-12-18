@@ -67,6 +67,9 @@ class DsfPlaybackService : Service() {
     private var isDesktopLyricsLocked: Boolean = false
 
     @Volatile
+    private var currentDesktopLyricsColor: Int = DesktopLyricsOverlayManager.DEFAULT_LYRIC_COLOR
+
+    @Volatile
     private var favoriteLocalUris: Set<String> = emptySet()
 
     @Volatile
@@ -144,6 +147,13 @@ class DsfPlaybackService : Service() {
         }
 
         serviceScope.launch {
+            container.dspPreferences.desktopLyricsColorArgb.collect { argb ->
+                currentDesktopLyricsColor = argb
+                updateDesktopOverlay(container.playerEngine.state.value)
+            }
+        }
+
+        serviceScope.launch {
             container.libraryRepository.allTracks.collect { list ->
                 favoriteLocalUris = list.filter { it.isFavorite }.map { it.uriString }.toSet()
                 refreshNotificationOnly()
@@ -181,6 +191,9 @@ class DsfPlaybackService : Service() {
                 val sig = buildNotifSignature(state)
                 if (sig != lastNotifSignature && state.currentTrack != null) {
                     lastNotifSignature = sig
+                    if (!state.isPlaying && state.vipSwitchPrompt == null) {
+                        stopForeground(STOP_FOREGROUND_DETACH)
+                    }
                     updateMediaSession(state)
                     notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
                 }
@@ -216,7 +229,8 @@ class DsfPlaybackService : Service() {
         updateMediaSession(state)
         val notification = buildNotification(state)
 
-        if (state.isPlaying) {
+        val keepForeground = state.isPlaying || state.vipSwitchPrompt != null
+        if (keepForeground) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -306,6 +320,7 @@ class DsfPlaybackService : Service() {
             lines = currentLyricLines,
             isInstrumental = currentLyricsInstrumental,
             positionMs = state.positionMs,
+            lyricColorInt = currentDesktopLyricsColor,
         )
     }
 
@@ -323,7 +338,8 @@ class DsfPlaybackService : Service() {
     private fun buildNotifSignature(state: PlayerUiState): String {
         val t = state.currentTrack
         val fav = isCurrentTrackFavorite(t)
-        return "${t?.uriString}|${t?.artworkPath}|${state.isPlaying}|$fav|$isDesktopLyricsEnabled"
+        val promptId = state.vipSwitchPrompt?.promptId ?: 0L
+        return "${t?.uriString}|${t?.artworkPath}|${state.isPlaying}|$fav|$isDesktopLyricsEnabled|$promptId"
     }
 
     private fun refreshNotificationOnly() {
@@ -410,10 +426,15 @@ class DsfPlaybackService : Service() {
             Notification.Builder(this)
         }
 
-        val subtitle = if (track != null) {
-            if (track.album.isNotBlank()) "${track.artist} - ${track.album}" else track.artist
-        } else {
-            ""
+        val prompt = state.vipSwitchPrompt
+        val bestCandidate = prompt?.candidates?.getOrNull(prompt.selectedIndex)
+            ?: prompt?.candidates?.firstOrNull()
+        val subtitle = when {
+            prompt != null && bestCandidate != null ->
+                "检测到会员音源 · ${prompt.secondsRemaining}秒后自动切换至${bestCandidate.track.platform.displayName}"
+            track != null ->
+                if (track.album.isNotBlank()) "${track.artist} - ${track.album}" else track.artist
+            else -> ""
         }
 
         val artBitmap = loadArtworkBitmapOrFetchAsync(track?.artworkPath)
@@ -423,7 +444,7 @@ class DsfPlaybackService : Service() {
             .setContentText(subtitle)
             .setSmallIcon(R.drawable.ic_notif_music)
             .setContentIntent(openAppIntent)
-            .setOngoing(state.isPlaying)
+            .setOngoing(state.isPlaying || state.vipSwitchPrompt != null)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .addAction(
                 Notification.Action.Builder(
@@ -637,7 +658,7 @@ class DsfPlaybackService : Service() {
             if (state.currentTrack == null) return
             val intent = Intent(context, DsfPlaybackService::class.java).setAction(ACTION_SYNC)
             runCatching {
-                if (state.isPlaying) {
+                if (state.isPlaying || state.vipSwitchPrompt != null) {
                     ContextCompat.startForegroundService(context, intent)
                 } else {
                     context.startService(intent)

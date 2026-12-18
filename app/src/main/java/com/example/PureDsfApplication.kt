@@ -11,6 +11,7 @@ import com.example.data.StreamingPlatformRepository
 import com.example.data.UserPlaylistStore
 import com.example.player.DesktopLyricsOverlayManager
 import com.example.player.DsfPlayerEngine
+import com.example.update.AppUpdateManager
 
 class AppContainer(context: Context) {
     private val database = PureDsfDatabase.getInstance(context)
@@ -26,6 +27,7 @@ class AppContainer(context: Context) {
         userPlaylistStore = userPlaylistStore,
     )
     val overlayManager = DesktopLyricsOverlayManager(context)
+    val appUpdateManager = AppUpdateManager(context)
     val playerEngine = DsfPlayerEngine(
         context = context,
         libraryRepository = libraryRepository,

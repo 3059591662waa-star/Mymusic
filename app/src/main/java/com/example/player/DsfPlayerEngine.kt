@@ -16,11 +16,16 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.Process
+import android.os.SystemClock
 import com.example.data.DsfLibraryRepository
 import com.example.data.DsfTrackEntity
 import com.example.data.DspPreferencesRepository
+import com.example.data.PlaybackResolutionOutcome
 import com.example.data.RepeatMode
+import com.example.data.ResolvedStreamInfo
 import com.example.data.StreamingPlatformRepository
+import com.example.data.VipSwitchCandidate
+import com.example.data.VipSwitchPromptState
 import com.example.dsf.AudioBufferMode
 import com.example.dsf.AudioFocusMode
 import com.example.dsf.DsdToPcmConverter
@@ -37,6 +42,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import okhttp3.Request
 import java.util.concurrent.Executors
@@ -80,6 +88,7 @@ data class PlayerUiState(
     val actualSourceBitrateBps: Int = 0,
     val actualSourceSampleRateHz: Int = 0,
     val actualSourceMime: String? = null,
+    val vipSwitchPrompt: VipSwitchPromptState? = null,
     val errorMessage: String? = null,
 )
 
@@ -139,6 +148,9 @@ class DsfPlayerEngine(
     @Volatile
     private var isAudioFocusDucked: Boolean = false
 
+    private var vipSwitchCountdownJob: Job? = null
+    private val nextVipPromptId = AtomicLong(1L)
+
     init {
         refreshOutputDeviceInfo()
         scope.launch {
@@ -156,7 +168,11 @@ class DsfPlayerEngine(
                     prev.targetSampleRate != settings.targetSampleRate ||
                         prev.lpfCutoff != settings.lpfCutoff ||
                         prev.firWindowType != settings.firWindowType ||
-                        prev.sacdGainBoost6Db != settings.sacdGainBoost6Db
+                        prev.dsdFirOrder != settings.dsdFirOrder ||
+                        prev.sacdGainBoost6Db != settings.sacdGainBoost6Db ||
+                        prev.dsdDcBlockerEnabled != settings.dsdDcBlockerEnabled ||
+                        prev.dsdDeEmphasisEnabled != settings.dsdDeEmphasisEnabled ||
+                        prev.dsdPhaseInvert != settings.dsdPhaseInvert
 
                 if (hasInitialEmission && prev.audioFocusMode != settings.audioFocusMode) {
                     pausedByTransientFocusLoss = false
@@ -280,8 +296,8 @@ class DsfPlayerEngine(
     }
 
     @Suppress("DEPRECATION")
-    private fun acquirePlaybackLocks() {
-        if (!activeDspSettings.backgroundThreadBoost) return
+    private fun acquirePlaybackLocks(force: Boolean = false) {
+        if (!force && !activeDspSettings.backgroundThreadBoost) return
         runCatching {
             val wl = wakeLock ?: powerManager.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
@@ -514,6 +530,7 @@ class DsfPlayerEngine(
     }
 
     fun stopAndClear() {
+        cancelVipSwitchCountdownOnly()
         activeTrackTaskId++
         activeTaskCancelFlag.set(true)
         isPausedFlag.set(false)
@@ -538,9 +555,126 @@ class DsfPlayerEngine(
                 actualSourceBitrateBps = 0,
                 actualSourceSampleRateHz = 0,
                 actualSourceMime = null,
+                vipSwitchPrompt = null,
             )
         }
         DsfPlaybackService.stop(context)
+    }
+
+    fun selectVipSwitchCandidate(index: Int) {
+        _state.update { cur ->
+            val prompt = cur.vipSwitchPrompt ?: return@update cur
+            if (index !in prompt.candidates.indices) return@update cur
+            cur.copy(vipSwitchPrompt = prompt.copy(selectedIndex = index))
+        }
+    }
+
+    fun confirmVipSwitch(candidateIndex: Int = _state.value.vipSwitchPrompt?.selectedIndex ?: 0) {
+        val prompt = _state.value.vipSwitchPrompt ?: return
+        val chosen = prompt.candidates.getOrNull(candidateIndex)
+            ?: prompt.candidates.firstOrNull()
+            ?: return
+        cancelVipSwitchCountdownOnly()
+        val switchedTrack = chosen.track.toPlayableTrackEntity()
+        _state.update { cur ->
+            val updatedQueue = cur.queue.toMutableList()
+            val idx = cur.currentIndex
+            if (idx in updatedQueue.indices && updatedQueue[idx].uriString == prompt.originalTrack.uriString) {
+                updatedQueue[idx] = switchedTrack
+            }
+            cur.copy(
+                queue = updatedQueue,
+                currentTrack = switchedTrack,
+                vipSwitchPrompt = null,
+                errorMessage = null,
+            )
+        }
+        startPlaybackOfTrack(
+            track = switchedTrack,
+            startPositionMs = 0L,
+            autoPlay = true,
+            preResolvedStream = chosen.streamInfo,
+            allowVipSearchFallback = false,
+        )
+    }
+
+    fun cancelVipSwitch(playTrialIfAvailable: Boolean = false) {
+        val prompt = _state.value.vipSwitchPrompt ?: return
+        cancelVipSwitchCountdownOnly()
+        _state.update { it.copy(vipSwitchPrompt = null) }
+        val fallbackTrial = prompt.fallbackTrialStream
+        if (playTrialIfAvailable && fallbackTrial != null) {
+            startPlaybackOfTrack(
+                track = prompt.originalTrack,
+                startPositionMs = 0L,
+                autoPlay = true,
+                preResolvedStream = fallbackTrial,
+                allowVipSearchFallback = false,
+            )
+        } else {
+            releasePlaybackLocks()
+            DsfPlaybackService.sync(context, _state.value)
+        }
+    }
+
+    private fun cancelVipSwitchCountdownOnly() {
+        vipSwitchCountdownJob?.cancel()
+        vipSwitchCountdownJob = null
+    }
+
+    private fun presentVipSwitchPrompt(
+        taskId: Long,
+        originalTrack: DsfTrackEntity,
+        reasonText: String,
+        candidates: List<VipSwitchCandidate>,
+        fallbackTrialStream: ResolvedStreamInfo?,
+    ) {
+        if (taskId != activeTrackTaskId || candidates.isEmpty()) return
+        cancelVipSwitchCountdownOnly()
+        val promptId = nextVipPromptId.getAndIncrement()
+        val prompt = VipSwitchPromptState(
+            promptId = promptId,
+            originalTrack = originalTrack,
+            reasonText = reasonText,
+            candidates = candidates,
+            selectedIndex = 0,
+            secondsRemaining = 5,
+            fallbackTrialStream = fallbackTrialStream,
+        )
+        acquirePlaybackLocks(force = true)
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                isBuffering = false,
+                vipSwitchPrompt = prompt,
+                errorMessage = null,
+            )
+        }
+        DsfPlaybackService.sync(context, _state.value)
+        vipSwitchCountdownJob = scope.launch {
+            val deadlineMs = SystemClock.elapsedRealtime() + 5_000L
+            while (isActive) {
+                val curPrompt = _state.value.vipSwitchPrompt ?: break
+                if (curPrompt.promptId != promptId || taskId != activeTrackTaskId) break
+                val remainingMs = deadlineMs - SystemClock.elapsedRealtime()
+                if (remainingMs <= 0L) {
+                    confirmVipSwitch(curPrompt.selectedIndex)
+                    break
+                }
+                val sec = ((remainingMs + 999L) / 1000L).toInt().coerceIn(1, 5)
+                if (curPrompt.secondsRemaining != sec) {
+                    _state.update { cur ->
+                        val p = cur.vipSwitchPrompt
+                        if (p != null && p.promptId == promptId) {
+                            cur.copy(vipSwitchPrompt = p.copy(secondsRemaining = sec))
+                        } else {
+                            cur
+                        }
+                    }
+                }
+                delay(200L)
+            }
+        }
     }
 
     private fun reloadCurrentTrackAtCurrentPosition() {
@@ -549,7 +683,14 @@ class DsfPlayerEngine(
         startPlaybackOfTrack(track, current.positionMs, autoPlay = current.isPlaying)
     }
 
-    private fun startPlaybackOfTrack(track: DsfTrackEntity, startPositionMs: Long, autoPlay: Boolean) {
+    private fun startPlaybackOfTrack(
+        track: DsfTrackEntity,
+        startPositionMs: Long,
+        autoPlay: Boolean,
+        preResolvedStream: ResolvedStreamInfo? = null,
+        allowVipSearchFallback: Boolean = true,
+    ) {
+        cancelVipSwitchCountdownOnly()
         pausedByTransientFocusLoss = false
         if (autoPlay && !requestAudioFocus()) {
             _state.update { it.copy(errorMessage = "无法获取系统音频焦点") }
@@ -577,6 +718,7 @@ class DsfPlayerEngine(
                 actualSourceBitrateBps = track.bitrateBps,
                 actualSourceSampleRateHz = track.samplingFrequencyHz,
                 actualSourceMime = track.mimeType,
+                vipSwitchPrompt = null,
                 errorMessage = null,
             )
         }
@@ -593,35 +735,73 @@ class DsfPlayerEngine(
                     val isRemoteTrack = isRemoteSource(track)
                     var resolvedUrl: String? = null
                     var headers: Map<String, String> = emptyMap()
-                    if (isRemoteTrack) {
+                    var activeStreamInfo: ResolvedStreamInfo? = preResolvedStream
+                    if (isRemoteTrack && activeStreamInfo == null) {
                         val qualityPref = activePlaybackQuality
-                        val resolved = runCatching {
-                            runBlocking { streamingRepository.resolvePlayableStream(track, qualityPref) }
-                        }
-                        if (isTaskCancelled(taskId, cancelFlag)) return@execute
-                        if (resolved.isFailure) {
-                            releasePlaybackLocks()
-                            _state.update {
-                                it.copy(
-                                    isPlaying = false,
-                                    isBuffering = false,
-                                    errorMessage = resolved.exceptionOrNull()?.message ?: "无法解析在线音源",
-                                )
+                        if (allowVipSearchFallback) {
+                            val outcome = runBlocking {
+                                streamingRepository.resolveForPlaybackWithVipFallback(track, qualityPref)
                             }
-                            DsfPlaybackService.sync(context, _state.value)
-                            return@execute
-                        }
-                        val streamInfo = resolved.getOrNull()
-                        resolvedUrl = streamInfo?.url
-                        headers = streamInfo?.headers ?: emptyMap()
-                        if (streamInfo != null && !isTaskCancelled(taskId, cancelFlag)) {
-                            _state.update {
-                                it.copy(
-                                    activeStreamQualityLabel = streamInfo.qualityLabel.ifBlank { null },
-                                    actualSourceBitrateBps = streamInfo.bitrateBps,
-                                    actualSourceMime = streamInfo.codecFormat.ifBlank { null },
-                                )
+                            if (isTaskCancelled(taskId, cancelFlag)) return@execute
+                            when (outcome) {
+                                is PlaybackResolutionOutcome.Playable -> {
+                                    activeStreamInfo = outcome.stream
+                                }
+                                is PlaybackResolutionOutcome.NeedsVipSwitch -> {
+                                    scope.launch {
+                                        presentVipSwitchPrompt(
+                                            taskId = taskId,
+                                            originalTrack = track,
+                                            reasonText = outcome.reasonText,
+                                            candidates = outcome.candidates,
+                                            fallbackTrialStream = outcome.fallbackTrialStream,
+                                        )
+                                    }
+                                    return@execute
+                                }
+                                is PlaybackResolutionOutcome.Failed -> {
+                                    releasePlaybackLocks()
+                                    _state.update {
+                                        it.copy(
+                                            isPlaying = false,
+                                            isBuffering = false,
+                                            errorMessage = outcome.message,
+                                        )
+                                    }
+                                    DsfPlaybackService.sync(context, _state.value)
+                                    return@execute
+                                }
                             }
+                        } else {
+                            val resolved = runCatching {
+                                runBlocking { streamingRepository.resolvePlayableStream(track, qualityPref) }
+                            }
+                            if (isTaskCancelled(taskId, cancelFlag)) return@execute
+                            if (resolved.isFailure) {
+                                releasePlaybackLocks()
+                                _state.update {
+                                    it.copy(
+                                        isPlaying = false,
+                                        isBuffering = false,
+                                        errorMessage = resolved.exceptionOrNull()?.message ?: "无法解析在线音源",
+                                    )
+                                }
+                                DsfPlaybackService.sync(context, _state.value)
+                                return@execute
+                            }
+                            activeStreamInfo = resolved.getOrNull()
+                        }
+                    }
+
+                    if (activeStreamInfo != null && !isTaskCancelled(taskId, cancelFlag)) {
+                        resolvedUrl = activeStreamInfo.url
+                        headers = activeStreamInfo.headers
+                        _state.update {
+                            it.copy(
+                                activeStreamQualityLabel = activeStreamInfo.qualityLabel.ifBlank { null },
+                                actualSourceBitrateBps = activeStreamInfo.bitrateBps,
+                                actualSourceMime = activeStreamInfo.codecFormat.ifBlank { null },
+                            )
                         }
                     }
 
@@ -649,6 +829,7 @@ class DsfPlayerEngine(
                             remoteUrl = resolvedUrl,
                             remoteHeaders = headers,
                             preCachedFile = cachedFallbackFile,
+                            allowVipSearchFallback = allowVipSearchFallback && isRemoteTrack,
                         )
                     }
                 }
@@ -1542,6 +1723,7 @@ class DsfPlayerEngine(
         remoteUrl: String?,
         remoteHeaders: Map<String, String>,
         preCachedFile: File?,
+        allowVipSearchFallback: Boolean = false,
     ) {
         var mp: MediaPlayer? = null
         val completed = AtomicBoolean(false)
@@ -1672,6 +1854,25 @@ class DsfPlayerEngine(
             }
         } catch (e: Exception) {
             if (!isTaskCancelled(taskId, cancelFlag)) {
+                val vipCandidates = if (allowVipSearchFallback) {
+                    runCatching {
+                        runBlocking { streamingRepository.searchPlayableVipAlternatives(track, activePlaybackQuality) }
+                    }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+                if (vipCandidates.isNotEmpty() && !isTaskCancelled(taskId, cancelFlag)) {
+                    scope.launch {
+                        presentVipSwitchPrompt(
+                            taskId = taskId,
+                            originalTrack = track,
+                            reasonText = "当前音源无法播放",
+                            candidates = vipCandidates,
+                            fallbackTrialStream = null,
+                        )
+                    }
+                    return
+                }
                 _state.update {
                     it.copy(
                         isPlaying = false,
@@ -1682,7 +1883,7 @@ class DsfPlayerEngine(
                 DsfPlaybackService.sync(context, _state.value)
             }
         } finally {
-            if (taskId == activeTrackTaskId) {
+            if (taskId == activeTrackTaskId && _state.value.vipSwitchPrompt == null) {
                 releasePlaybackLocks()
             }
             synchronized(outputLock) {
@@ -1984,6 +2185,10 @@ class DsfPlayerEngine(
                     firWindowType = settings.firWindowType,
                     sacdGainBoost6Db = settings.sacdGainBoost6Db,
                     softLimiterEnabled = settings.softLimiterEnabled,
+                    firOrder = settings.dsdFirOrder,
+                    dcBlockerEnabled = settings.dsdDcBlockerEnabled,
+                    deEmphasisEnabled = settings.dsdDeEmphasisEnabled,
+                    phaseInvert = settings.dsdPhaseInvert,
                 )
 
                 try {

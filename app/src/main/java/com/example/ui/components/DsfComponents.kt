@@ -183,6 +183,7 @@ fun MiniPlayerBar(
     onTogglePlayPause: () -> Unit,
     onSkipNext: () -> Unit,
     modifier: Modifier = Modifier,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainer,
 ) {
     val track = playerState.currentTrack
     val progress = if (track != null && playerState.durationMs > 0L) {
@@ -202,8 +203,7 @@ fun MiniPlayerBar(
             .testTag("mini_player_bar")
             .clickable(onClick = onExpand),
         shape = RectangleShape,
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+        color = containerColor,
         tonalElevation = 0.dp,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -213,17 +213,17 @@ fun MiniPlayerBar(
                     .fillMaxWidth()
                     .height(2.dp),
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
-                trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
             )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 DsfArtwork(
                     artworkPath = track?.artworkPath,
-                    modifier = Modifier.size(46.dp),
+                    modifier = Modifier.size(42.dp),
                     cornerRadius = 0.dp,
                     highlightBorder = false,
                 )

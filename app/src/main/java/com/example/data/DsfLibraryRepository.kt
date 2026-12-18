@@ -34,6 +34,23 @@ data class ImportResult(
     val firstImportedTrack: DsfTrackEntity? = null,
 )
 
+enum class CacheCategory(val label: String) {
+    AUDIO_STREAM("在线试听与音频缓存"),
+    IMAGE_ARTWORK("封面与图片缓存"),
+    LYRICS_DB("歌词缓存"),
+    UPDATE_PACKAGES("更新安装包缓存"),
+    OTHER_TEMP("其他临时缓存"),
+}
+
+data class CacheBreakdown(
+    val sizesByCategory: Map<CacheCategory, Long> = CacheCategory.entries.associateWith { 0L },
+) {
+    val totalBytes: Long
+        get() = sizesByCategory.values.sum()
+
+    fun bytesFor(category: CacheCategory): Long = sizesByCategory[category] ?: 0L
+}
+
 class DsfLibraryRepository(
     private val context: Context,
     private val trackDao: DsfTrackDao,
@@ -509,16 +526,64 @@ class DsfLibraryRepository(
         return digest.joinToString("") { "%02x".format(it) }
     }
 
-    suspend fun calculateAppCacheBytes(): Long = withContext(Dispatchers.IO) {
-        directorySizeBytes(context.cacheDir) + directorySizeBytes(context.externalCacheDir)
+    suspend fun calculateCacheBreakdown(lyricsDao: DsfLyricsDao? = null): CacheBreakdown = withContext(Dispatchers.IO) {
+        val audioDirs = listOf("stream_cache", "dsf_stream_cache", "download_tmp")
+        val imageDirs = listOf("image_cache", "notif_art_cache")
+        val updateDirs = listOf("updates")
+        val knownDirNames = (audioDirs + imageDirs + updateDirs).toSet()
+
+        val audioBytes = audioDirs.sumOf { directorySizeBytes(File(context.cacheDir, it)) }
+        val imageBytes = imageDirs.sumOf { directorySizeBytes(File(context.cacheDir, it)) }
+        val updateBytes = updateDirs.sumOf { directorySizeBytes(File(context.cacheDir, it)) }
+        val lyricsBytes = runCatching { lyricsDao?.getTotalLyricsBytes() ?: 0L }.getOrDefault(0L)
+
+        val otherInternalBytes = context.cacheDir?.listFiles()
+            ?.filter { it.name !in knownDirNames }
+            ?.sumOf { child -> if (child.isDirectory) directorySizeBytes(child) else child.length() }
+            ?: 0L
+        val otherExternalBytes = directorySizeBytes(context.externalCacheDir)
+
+        CacheBreakdown(
+            sizesByCategory = mapOf(
+                CacheCategory.AUDIO_STREAM to audioBytes,
+                CacheCategory.IMAGE_ARTWORK to imageBytes,
+                CacheCategory.LYRICS_DB to lyricsBytes,
+                CacheCategory.UPDATE_PACKAGES to updateBytes,
+                CacheCategory.OTHER_TEMP to (otherInternalBytes + otherExternalBytes),
+            ),
+        )
     }
 
-    suspend fun clearAppCache(lyricsDao: DsfLyricsDao? = null): Long = withContext(Dispatchers.IO) {
-        val before = calculateAppCacheBytes()
-        clearDirectoryContents(context.cacheDir)
-        clearDirectoryContents(context.externalCacheDir)
-        lyricsDao?.deleteAll()
-        val after = calculateAppCacheBytes()
+    suspend fun clearSelectedCaches(
+        categories: Set<CacheCategory>,
+        lyricsDao: DsfLyricsDao? = null,
+    ): Long = withContext(Dispatchers.IO) {
+        if (categories.isEmpty()) return@withContext 0L
+        val before = calculateCacheBreakdown(lyricsDao).totalBytes
+        val audioDirs = setOf("stream_cache", "dsf_stream_cache", "download_tmp")
+        val imageDirs = setOf("image_cache", "notif_art_cache")
+        val updateDirs = setOf("updates")
+        val knownDirNames = audioDirs + imageDirs + updateDirs
+
+        if (CacheCategory.AUDIO_STREAM in categories) {
+            audioDirs.forEach { clearDirectoryContents(File(context.cacheDir, it)) }
+        }
+        if (CacheCategory.IMAGE_ARTWORK in categories) {
+            imageDirs.forEach { clearDirectoryContents(File(context.cacheDir, it)) }
+        }
+        if (CacheCategory.LYRICS_DB in categories) {
+            runCatching { lyricsDao?.deleteAll() }
+        }
+        if (CacheCategory.UPDATE_PACKAGES in categories) {
+            updateDirs.forEach { clearDirectoryContents(File(context.cacheDir, it)) }
+        }
+        if (CacheCategory.OTHER_TEMP in categories) {
+            context.cacheDir?.listFiles()
+                ?.filter { it.name !in knownDirNames }
+                ?.forEach { child -> runCatching { child.deleteRecursively() } }
+            clearDirectoryContents(context.externalCacheDir)
+        }
+        val after = calculateCacheBreakdown(lyricsDao).totalBytes
         (before - after).coerceAtLeast(0L)
     }
 

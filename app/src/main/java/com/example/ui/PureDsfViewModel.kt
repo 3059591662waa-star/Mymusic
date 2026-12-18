@@ -5,6 +5,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.data.CacheBreakdown
+import com.example.data.CacheCategory
 import com.example.data.ChartGridItem
 import com.example.data.DsfLibraryRepository
 import com.example.data.DsfLyricsDao
@@ -29,6 +31,7 @@ import com.example.data.UserPlaylistStore
 import com.example.dsf.AudioBufferMode
 import com.example.dsf.AudioFocusMode
 import com.example.dsf.AudioFormatSupport
+import com.example.dsf.DsdFirOrder
 import com.example.dsf.DspSettings
 import com.example.dsf.EocoEqPreset
 import com.example.dsf.EocoEqSettings
@@ -40,6 +43,8 @@ import com.example.dsf.StereoOutputMode
 import com.example.dsf.TargetSampleRateSetting
 import com.example.player.DsfPlayerEngine
 import com.example.player.PlayerUiState
+import com.example.update.AppUpdateManager
+import com.example.update.AppUpdateUiState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -129,7 +134,10 @@ class PureDsfViewModel(
     private val streamingRepository: StreamingPlatformRepository,
     private val userPlaylistStore: UserPlaylistStore,
     private val playerEngine: DsfPlayerEngine,
+    private val appUpdateManager: AppUpdateManager,
 ) : ViewModel() {
+
+    val appUpdateState: StateFlow<AppUpdateUiState> = appUpdateManager.state
 
     private val controls = MutableStateFlow(LibraryControlsState())
 
@@ -186,8 +194,8 @@ class PureDsfViewModel(
     private val _inspectedTrack = MutableStateFlow<DsfTrackEntity?>(null)
     val inspectedTrack: StateFlow<DsfTrackEntity?> = _inspectedTrack.asStateFlow()
 
-    private val _cacheSizeBytes = MutableStateFlow(0L)
-    val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
+    private val _cacheBreakdown = MutableStateFlow(CacheBreakdown())
+    val cacheBreakdown: StateFlow<CacheBreakdown> = _cacheBreakdown.asStateFlow()
 
     private val _expiredPlatformsPrompt = MutableStateFlow<List<MusicPlatform>>(emptyList())
     val expiredPlatformsPrompt: StateFlow<List<MusicPlatform>> = _expiredPlatformsPrompt.asStateFlow()
@@ -416,10 +424,22 @@ class PureDsfViewModel(
         initialValue = false,
     )
 
+    val desktopLyricsColorArgb: StateFlow<Int> = dspPreferences.desktopLyricsColorArgb.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = DspPreferencesRepository.DEFAULT_DESKTOP_LYRIC_COLOR_ARGB,
+    )
+
     val lightBackgroundPreset: StateFlow<LightBackgroundPreset> = dspPreferences.lightBackgroundPreset.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = LightBackgroundPreset.PURE_WHITE,
+    )
+
+    val lightBackgroundCustomColorArgb: StateFlow<Int?> = dspPreferences.lightBackgroundCustomColorArgb.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = null,
     )
 
     val lightBackgroundImagePath: StateFlow<String?> = dspPreferences.lightBackgroundImagePath.stateIn(
@@ -440,6 +460,7 @@ class PureDsfViewModel(
             refreshSearchDiscoverBoards(enabledOverride = initialEnabled)
         }
         refreshCacheSize()
+        appUpdateManager.checkForUpdates()
         validateAllPlatformSessions(showPromptOnExpire = true, showValidFeedback = false)
         viewModelScope.launch {
             playerEngine.state
@@ -517,7 +538,17 @@ class PureDsfViewModel(
 
     fun setLightBackgroundPreset(preset: LightBackgroundPreset) {
         viewModelScope.launch {
+            dspPreferences.setLightBackgroundCustomColorArgb(null)
             dspPreferences.setLightBackgroundPreset(preset)
+        }
+    }
+
+    fun setLightBackgroundCustomColorArgb(argb: Int?) {
+        viewModelScope.launch {
+            dspPreferences.setLightBackgroundCustomColorArgb(argb)
+            if (argb != null && libraryState.value.useDarkTheme) {
+                dspPreferences.setUseDarkTheme(false)
+            }
         }
     }
 
@@ -710,6 +741,11 @@ class PureDsfViewModel(
     fun clearQueue() = playerEngine.clearQueue()
     fun cycleRepeatMode() = playerEngine.cycleRepeatMode()
     fun refreshOutputDevices() = playerEngine.refreshOutputDeviceInfo()
+    fun selectVipSwitchCandidate(index: Int) = playerEngine.selectVipSwitchCandidate(index)
+    fun confirmVipSwitch(index: Int = playerState.value.vipSwitchPrompt?.selectedIndex ?: 0) =
+        playerEngine.confirmVipSwitch(index)
+    fun cancelVipSwitch(playTrialIfAvailable: Boolean = false) =
+        playerEngine.cancelVipSwitch(playTrialIfAvailable)
 
     fun setTargetSampleRate(setting: TargetSampleRateSetting) {
         viewModelScope.launch { dspPreferences.setTargetSampleRate(setting) }
@@ -721,6 +757,10 @@ class PureDsfViewModel(
 
     fun setFirWindowType(window: FirWindowType) {
         viewModelScope.launch { dspPreferences.setFirWindowType(window) }
+    }
+
+    fun setDsdFirOrder(order: DsdFirOrder) {
+        viewModelScope.launch { dspPreferences.setDsdFirOrder(order) }
     }
 
     fun setOutputBitFormat(format: OutputBitFormat) {
@@ -737,6 +777,18 @@ class PureDsfViewModel(
 
     fun setSacdGainBoost(enabled: Boolean) {
         viewModelScope.launch { dspPreferences.setSacdGainBoost(enabled) }
+    }
+
+    fun setDsdDcBlocker(enabled: Boolean) {
+        viewModelScope.launch { dspPreferences.setDsdDcBlocker(enabled) }
+    }
+
+    fun setDsdDeEmphasis(enabled: Boolean) {
+        viewModelScope.launch { dspPreferences.setDsdDeEmphasis(enabled) }
+    }
+
+    fun setDsdPhaseInvert(enabled: Boolean) {
+        viewModelScope.launch { dspPreferences.setDsdPhaseInvert(enabled) }
     }
 
     fun setPreampGainDb(db: Float) {
@@ -801,23 +853,32 @@ class PureDsfViewModel(
         }
     }
 
-    fun refreshCacheSize() {
+    fun setDesktopLyricsColorArgb(argb: Int) {
         viewModelScope.launch {
-            _cacheSizeBytes.value = libraryRepository.calculateAppCacheBytes()
+            dspPreferences.setDesktopLyricsColorArgb(argb)
         }
     }
 
-    fun clearAppCache() {
+    fun refreshCacheSize() {
         viewModelScope.launch {
-            val freed = libraryRepository.clearAppCache(lyricsDao)
-            _cacheSizeBytes.value = libraryRepository.calculateAppCacheBytes()
+            val breakdown = libraryRepository.calculateCacheBreakdown(lyricsDao)
+            _cacheBreakdown.value = breakdown
+        }
+    }
+
+    fun clearSelectedAppCache(categories: Set<CacheCategory>) {
+        if (categories.isEmpty()) return
+        viewModelScope.launch {
+            val freed = libraryRepository.clearSelectedCaches(categories, lyricsDao)
+            val breakdown = libraryRepository.calculateCacheBreakdown(lyricsDao)
+            _cacheBreakdown.value = breakdown
             val formatted = when {
                 freed >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", freed / (1024.0 * 1024.0))
                 freed >= 1024L -> String.format(Locale.US, "%.1f KB", freed / 1024.0)
                 else -> "$freed B"
             }
             controls.update {
-                it.copy(statusMessage = "已清理应用缓存（释放 $formatted），已下载的本地歌曲已保留。")
+                it.copy(statusMessage = "已清理所选缓存（释放 $formatted），已下载的本地歌曲已保留。")
             }
         }
     }
@@ -919,15 +980,33 @@ class PureDsfViewModel(
         }
     }
 
+    fun resetDsdDefaults() {
+        viewModelScope.launch {
+            dspPreferences.setTargetSampleRate(TargetSampleRateSetting.AUTO)
+            dspPreferences.setLpfCutoff(LpfCutoffSetting.CUTOFF_30K)
+            dspPreferences.setFirWindowType(FirWindowType.BLACKMAN_HARRIS)
+            dspPreferences.setDsdFirOrder(DsdFirOrder.STANDARD)
+            dspPreferences.setSacdGainBoost(true)
+            dspPreferences.setDsdDcBlocker(true)
+            dspPreferences.setDsdDeEmphasis(false)
+            dspPreferences.setDsdPhaseInvert(false)
+            controls.update { it.copy(statusMessage = "已恢复默认 DSD 解码参数。") }
+        }
+    }
+
     fun resetDspDefaults() {
         viewModelScope.launch {
             dspPreferences.setTargetSampleRate(TargetSampleRateSetting.AUTO)
             dspPreferences.setLpfCutoff(LpfCutoffSetting.CUTOFF_30K)
             dspPreferences.setFirWindowType(FirWindowType.BLACKMAN_HARRIS)
+            dspPreferences.setDsdFirOrder(DsdFirOrder.STANDARD)
             dspPreferences.setOutputBitFormat(OutputBitFormat.FLOAT_32)
             dspPreferences.setStereoOutputMode(StereoOutputMode.STEREO)
             dspPreferences.setAudioBufferMode(AudioBufferMode.LOW_LATENCY)
             dspPreferences.setSacdGainBoost(true)
+            dspPreferences.setDsdDcBlocker(true)
+            dspPreferences.setDsdDeEmphasis(false)
+            dspPreferences.setDsdPhaseInvert(false)
             dspPreferences.setPreampGainDb(0.0f)
             dspPreferences.setChannelBalance(0.0f)
             dspPreferences.setSoftLimiter(false)
@@ -1186,6 +1265,26 @@ class PureDsfViewModel(
             streamingRepository.logoutPlatform(platform)
             controls.update { it.copy(statusMessage = "已退出 ${platform.displayName} 账号。") }
         }
+    }
+
+    fun isTrackCurrentlyActive(track: DsfTrackEntity): Boolean {
+        val state = playerState.value
+        val cur = state.currentTrack ?: return false
+        if (!state.errorMessage.isNullOrBlank()) return false
+        if (cur.uriString == track.uriString) return true
+        val p1 = cur.platformSource
+        val id1 = cur.platformTrackId
+        val p2 = track.platformSource
+        val id2 = track.platformTrackId
+        return !p1.isNullOrBlank() && p1 == p2 && !id1.isNullOrBlank() && id1 == id2
+    }
+
+    fun isOnlineTrackCurrentlyActive(item: OnlineTrackItem): Boolean {
+        val state = playerState.value
+        val cur = state.currentTrack ?: return false
+        if (!state.errorMessage.isNullOrBlank()) return false
+        if (cur.platformSource == item.platform.name && cur.platformTrackId == item.id) return true
+        return cur.uriString == item.streamUrl || cur.uriString == item.platformUri
     }
 
     fun playOnlineTrack(item: OnlineTrackItem, queueList: List<OnlineTrackItem> = listOf(item)) {
@@ -1516,6 +1615,18 @@ class PureDsfViewModel(
         }
     }
 
+    fun checkAppUpdates() = appUpdateManager.checkForUpdates()
+
+    fun startGithubAppUpdate() = appUpdateManager.startGithubUpdate()
+
+    fun cancelAppUpdateDownload() = appUpdateManager.cancelDownload()
+
+    fun retryAppInstall() = appUpdateManager.retryInstallNow()
+
+    fun openUnknownSourceInstallSettings() = appUpdateManager.openUnknownSourceSettings()
+
+    fun refreshAppInstallPermissionAndResume() = appUpdateManager.refreshInstallPermissionAndResumePending()
+
     companion object {
         const val LOCAL_MUSIC_CARD_ID = "local_music_all"
         const val LIKED_MUSIC_CARD_ID = "fav_all_liked"
@@ -1532,6 +1643,7 @@ class PureDsfViewModel(
                         streamingRepository = container.streamingRepository,
                         userPlaylistStore = container.userPlaylistStore,
                         playerEngine = container.playerEngine,
+                        appUpdateManager = container.appUpdateManager,
                     ) as T
                 }
             }

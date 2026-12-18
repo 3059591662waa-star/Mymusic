@@ -61,6 +61,40 @@ object LrcParser {
         RegexOption.IGNORE_CASE,
     )
 
+    private val INSTRUMENTAL_TITLE_HINT_REGEX = Regex(
+        """(\(|\[|【|（|\s-\s)\s*(instrumental|off\s*vocal|inst\.?|karaoke|bgm|伴奏|纯音乐|无人声|消音版?)\s*(\)|\]|】|）|$)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val INSTRUMENTAL_LYRIC_NOTICE_REGEX = Regex(
+        """^(纯音乐[，,\s。！!]*(请欣赏|请您欣赏)?|此歌曲为没有填词的纯音乐[，,\s。！!]*(请欣赏|请您欣赏)?|该歌曲为纯音乐[，,\s。！!]*(请欣赏|请您欣赏)?|没有填词的纯音乐|暂无歌词[，,\s。！!]*(纯音乐)?|instrumental(\s+music)?|music\s+only|no\s+lyrics?)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun isInstrumentalTitleHint(titleOrFileName: String?): Boolean {
+        val trimmed = titleOrFileName?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        return INSTRUMENTAL_TITLE_HINT_REGEX.containsMatchIn(trimmed)
+    }
+
+    fun isInstrumentalLyricText(rawLyrics: String?): Boolean {
+        if (rawLyrics.isNullOrBlank()) return false
+        val strippedLines = rawLyrics.lineSequence()
+            .map { raw -> raw.replace(TIMESTAMP_REGEX, "").trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("[") && it != "//" && it != "~" && it != "-" }
+            .toList()
+        if (strippedLines.isEmpty()) return false
+        val nonMeta = strippedLines.filterNot { isMetadataOrPlaceholderLine(it) }
+        if (nonMeta.isEmpty()) {
+            return strippedLines.any {
+                it.contains("纯音乐") || it.contains("没有填词") || it.contains("Instrumental", ignoreCase = true)
+            }
+        }
+        return nonMeta.all { line ->
+            INSTRUMENTAL_LYRIC_NOTICE_REGEX.matches(line) ||
+                (line.length <= 28 && (line.contains("纯音乐") || line.contains("没有填词") || line.equals("instrumental", ignoreCase = true)))
+        }
+    }
+
     fun containsHan(text: String): Boolean {
         for (ch in text) {
             val code = ch.code
@@ -334,9 +368,23 @@ class LyricsRepository(
             cleanArtist(rawArtist)
         }
 
+        val trackMarkedInstrumental = customTitle == null &&
+            (LrcParser.isInstrumentalTitleHint(track.title) || LrcParser.isInstrumentalTitleHint(track.fileName))
+
         if (!forceRefresh) {
             val cached = lyricsDao.getLyrics(track.uriString)
             if (cached != null) {
+                if (trackMarkedInstrumental && !cached.isInstrumental) {
+                    val healed = cached.copy(
+                        syncedLyricsLrc = null,
+                        plainLyrics = null,
+                        isInstrumental = true,
+                        sourceLabel = "纯音乐",
+                        updatedAtMs = System.currentTimeMillis(),
+                    )
+                    lyricsDao.upsertLyrics(healed)
+                    return@withContext healed.toLoadedState()
+                }
                 val enrichedCached = enrichCachedEntityIfNeeded(cached, queryTitle, queryArtist)
                 if (enrichedCached != null) {
                     lyricsDao.upsertLyrics(enrichedCached)
@@ -344,6 +392,21 @@ class LyricsRepository(
                 }
                 return@withContext cached.toLoadedState()
             }
+        }
+
+        if (trackMarkedInstrumental) {
+            val instrumentalEntity = DsfLyricsEntity(
+                trackUri = track.uriString,
+                matchedTitle = queryTitle.ifBlank { track.title },
+                matchedArtist = queryArtist.ifBlank { track.artist },
+                matchedAlbum = track.album,
+                syncedLyricsLrc = null,
+                plainLyrics = null,
+                isInstrumental = true,
+                sourceLabel = "纯音乐",
+            )
+            lyricsDao.upsertLyrics(instrumentalEntity)
+            return@withContext instrumentalEntity.toLoadedState()
         }
 
         if (queryTitle.isBlank()) {
@@ -410,24 +473,34 @@ class LyricsRepository(
                     }
                 }
 
-                val merged = mutableListOf<OnlineLyricsCandidate>()
-                neteaseDirectDef.await()?.let { if (hasUsableContent(it)) merged.add(it) }
-                qqDirectDef.await()?.let { if (hasUsableContent(it)) merged.add(it) }
-                merged.addAll(neteaseSearchDef.await().filter { hasUsableContent(it) })
-                lrclibExactDef.await()?.let { if (hasUsableContent(it)) merged.add(it) }
-                merged.addAll(lrcMuxDef.await().filter { hasUsableContent(it) })
-                merged.addAll(lrclibSearchDef.await().filter { hasUsableContent(it) })
+                val neteaseDirect = neteaseDirectDef.await()?.let(::normalizeInstrumentalCandidate)
+                val qqDirect = qqDirectDef.await()?.let(::normalizeInstrumentalCandidate)
+                // 若所属平台精确曲目 ID 明确标注为纯音乐/无填词，直接信任官方结果，避免模糊匹配拉取他人歌词
+                if (neteaseDirect?.instrumental == true) {
+                    return@supervisorScope listOf(neteaseDirect)
+                }
+                if (qqDirect?.instrumental == true) {
+                    return@supervisorScope listOf(qqDirect)
+                }
 
-                // 若主多引擎未命中逐行歌词，尝试去除括号/副标题二次检索
-                if (merged.none { !it.syncedLyrics.isNullOrBlank() }) {
+                val merged = mutableListOf<OnlineLyricsCandidate>()
+                neteaseDirect?.let { if (hasUsableContent(it)) merged.add(it) }
+                qqDirect?.let { if (hasUsableContent(it)) merged.add(it) }
+                merged.addAll(neteaseSearchDef.await().map(::normalizeInstrumentalCandidate).filter { hasUsableContent(it) })
+                lrclibExactDef.await()?.let(::normalizeInstrumentalCandidate)?.let { if (hasUsableContent(it)) merged.add(it) }
+                merged.addAll(lrcMuxDef.await().map(::normalizeInstrumentalCandidate).filter { hasUsableContent(it) })
+                merged.addAll(lrclibSearchDef.await().map(::normalizeInstrumentalCandidate).filter { hasUsableContent(it) })
+
+                // 若主多引擎未命中逐行歌词且也非纯音乐，尝试去除括号/副标题二次检索
+                if (merged.none { !it.syncedLyrics.isNullOrBlank() || it.instrumental }) {
                     val simplifiedTitle = simplifyParentheses(queryTitle)
                     if (simplifiedTitle.isNotBlank() && simplifiedTitle != queryTitle) {
                         val extraMux = runCatching { searchLrcMux(simplifiedTitle, queryArtist, null) }.getOrDefault(emptyList())
                         val extraLrcLib = runCatching { searchLrclibOnline(simplifiedTitle, queryArtist) }.getOrDefault(emptyList())
                         val extraNetease = runCatching { searchNeteaseLyricFallback(simplifiedTitle, queryArtist) }.getOrDefault(emptyList())
-                        merged.addAll(extraNetease.filter { hasUsableContent(it) })
-                        merged.addAll(extraMux.filter { hasUsableContent(it) })
-                        merged.addAll(extraLrcLib.filter { hasUsableContent(it) })
+                        merged.addAll(extraNetease.map(::normalizeInstrumentalCandidate).filter { hasUsableContent(it) })
+                        merged.addAll(extraMux.map(::normalizeInstrumentalCandidate).filter { hasUsableContent(it) })
+                        merged.addAll(extraLrcLib.map(::normalizeInstrumentalCandidate).filter { hasUsableContent(it) })
                     }
                 }
                 merged
@@ -472,7 +545,8 @@ class LyricsRepository(
 
     suspend fun applyCandidate(trackUri: String, candidate: OnlineLyricsCandidate): LyricsUiState.Loaded =
         withContext(Dispatchers.IO) {
-            val enriched = enrichCandidateWithChineseTranslation(candidate, emptyList())
+            val normalized = normalizeInstrumentalCandidate(candidate)
+            val enriched = enrichCandidateWithChineseTranslation(normalized, emptyList())
             saveCandidate(trackUri, enriched).toLoadedState()
         }
 
@@ -499,6 +573,17 @@ class LyricsRepository(
         queryArtist: String,
     ): DsfLyricsEntity? {
         if (cached.isInstrumental) return null
+        if (LrcParser.isInstrumentalLyricText(cached.syncedLyricsLrc) ||
+            LrcParser.isInstrumentalLyricText(cached.plainLyrics)
+        ) {
+            return cached.copy(
+                syncedLyricsLrc = null,
+                plainLyrics = null,
+                isInstrumental = true,
+                sourceLabel = "纯音乐",
+                updatedAtMs = System.currentTimeMillis(),
+            )
+        }
         val parsedSynced = LrcParser.parse(cached.syncedLyricsLrc)
         if (parsedSynced.isNotEmpty()) {
             if (!LrcParser.needsChineseTranslation(parsedSynced)) return null
@@ -993,7 +1078,22 @@ class LyricsRepository(
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val json = JSONObject(resp.body?.string() ?: return null)
+            val isNoLyric = json.optBoolean("nolyric", false) || json.optBoolean("uncollected", false)
             val rawLrc = json.optJSONObject("lrc")?.optString("lyric").orEmpty()
+            if (isNoLyric || LrcParser.isInstrumentalLyricText(rawLrc)) {
+                return OnlineLyricsCandidate(
+                    id = songId.toLongOrNull() ?: 0L,
+                    trackName = title,
+                    artistName = artist.ifBlank { "未知艺术家" },
+                    albumName = null,
+                    durationSec = 0,
+                    instrumental = true,
+                    syncedLyrics = null,
+                    plainLyrics = null,
+                    sourceName = "网易云音乐 · 纯音乐",
+                    hasBilingualTranslation = false,
+                )
+            }
             if (rawLrc.isBlank()) return null
             val rawTrans = json.optJSONObject("tlyric")?.optString("lyric").orEmpty()
 
@@ -1003,7 +1103,7 @@ class LyricsRepository(
                 artist = artist,
                 rawLrc = rawLrc,
                 rawTrans = rawTrans,
-                instrumental = json.optBoolean("nolyric", false),
+                instrumental = false,
                 baseSourceName = "网易云歌词",
             )
         }
@@ -1032,6 +1132,24 @@ class LyricsRepository(
             }
             val json = JSONObject(jsonText)
             val rawLrc = decodeHtmlEntities(json.optString("lyric").orEmpty())
+            val msg = json.optString("message").orEmpty()
+            if (LrcParser.isInstrumentalLyricText(rawLrc) ||
+                msg.contains("没有填词") ||
+                msg.contains("纯音乐")
+            ) {
+                return OnlineLyricsCandidate(
+                    id = songMid.hashCode().toLong().coerceAtLeast(1L),
+                    trackName = title,
+                    artistName = artist.ifBlank { "未知艺术家" },
+                    albumName = null,
+                    durationSec = 0,
+                    instrumental = true,
+                    syncedLyrics = null,
+                    plainLyrics = null,
+                    sourceName = "QQ音乐 · 纯音乐",
+                    hasBilingualTranslation = false,
+                )
+            }
             if (rawLrc.isBlank()) return null
             val rawTrans = decodeHtmlEntities(json.optString("trans").orEmpty())
             return buildBilingualCandidate(
@@ -1143,6 +1261,19 @@ class LyricsRepository(
         }
     }
 
+    fun normalizeInstrumentalCandidate(candidate: OnlineLyricsCandidate): OnlineLyricsCandidate {
+        val detected = candidate.instrumental ||
+            LrcParser.isInstrumentalLyricText(candidate.syncedLyrics) ||
+            LrcParser.isInstrumentalLyricText(candidate.plainLyrics)
+        if (!detected) return candidate
+        return candidate.copy(
+            instrumental = true,
+            syncedLyrics = null,
+            plainLyrics = null,
+            hasBilingualTranslation = false,
+        )
+    }
+
     private fun pickBestCandidate(
         candidates: List<OnlineLyricsCandidate>,
         targetTitle: String,
@@ -1150,40 +1281,60 @@ class LyricsRepository(
         targetDurationSec: Int,
     ): OnlineLyricsCandidate? {
         if (candidates.isEmpty()) return null
-        return candidates.maxByOrNull { c ->
-            var score = 0.0
-            if (!c.syncedLyrics.isNullOrBlank()) score += 1000.0
-            else if (!c.plainLyrics.isNullOrBlank()) score += 450.0
-
+        val normTargetTitle = targetTitle.trim()
+        val scored = candidates.mapNotNull { raw ->
+            val c = normalizeInstrumentalCandidate(raw)
+            val normCandTitle = cleanTitle(c.trackName)
             var titleMatched = false
-            if (c.trackName.equals(targetTitle, ignoreCase = true)) {
-                score += 180.0
+            var score = 0.0
+
+            if (normCandTitle.equals(normTargetTitle, ignoreCase = true)) {
+                score += 220.0
                 titleMatched = true
-            } else if (c.trackName.contains(targetTitle, ignoreCase = true) ||
-                targetTitle.contains(c.trackName, ignoreCase = true)
+            } else if (normTargetTitle.isNotBlank() &&
+                normCandTitle.isNotBlank() &&
+                (normCandTitle.contains(normTargetTitle, ignoreCase = true) ||
+                    normTargetTitle.contains(normCandTitle, ignoreCase = true))
             ) {
-                score += 90.0
+                score += 110.0
                 titleMatched = true
             }
 
+            var artistMatched = false
             if (targetArtist.isNotBlank()) {
                 val primaryArtist = targetArtist.split("/", "、", ",").firstOrNull()?.trim().orEmpty()
                 if (primaryArtist.isNotBlank() && c.artistName.contains(primaryArtist, ignoreCase = true)) {
-                    score += 140.0
+                    score += 160.0
+                    artistMatched = true
                 }
             }
 
+            // 防止歌名、歌手完全无关的模糊结果被命中并拉取错误歌词
+            if (!titleMatched && !artistMatched) {
+                return@mapNotNull null
+            }
+
+            when {
+                c.instrumental -> {
+                    // 精确命中纯音乐时优先保留纯音乐结论，防止被同名词的声乐翻唱抢占
+                    score += if (titleMatched && (artistMatched || targetArtist.isBlank())) 1060.0 else 780.0
+                }
+                !c.syncedLyrics.isNullOrBlank() -> score += 1000.0
+                !c.plainLyrics.isNullOrBlank() -> score += 450.0
+            }
+
             // 歌名匹配时，优先采用自带人工双语翻译的源（网易云/QQ）
-            if (c.hasBilingualTranslation && (titleMatched || targetArtist.isBlank())) {
+            if (!c.instrumental && c.hasBilingualTranslation && (titleMatched || targetArtist.isBlank())) {
                 score += 320.0
             }
 
             if (targetDurationSec > 0 && c.durationSec > 0) {
                 val diff = abs(targetDurationSec - c.durationSec)
-                score -= diff.coerceAtMost(120) * 2.0
+                score -= diff.coerceAtMost(120) * 2.5
             }
-            score
+            c to score
         }
+        return scored.maxByOrNull { it.second }?.first
     }
 
     private fun hasUsableContent(c: OnlineLyricsCandidate): Boolean =
@@ -1199,9 +1350,11 @@ class LyricsRepository(
     }
 
     private fun simplifyParentheses(title: String): String {
+        // 保留纯音乐/伴奏标识，避免误匹配人声版歌词
+        if (LrcParser.isInstrumentalTitleHint(title)) return title
         return title
             .replace(Regex("""\s*[(\[（【].*?[)\]）】]"""), "")
-            .replace(Regex("""\s*-\s*(Live|Remix|Acoustic|Instrumental).*$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s*-\s*(Live|Remix|Acoustic).*$""", RegexOption.IGNORE_CASE), "")
             .trim()
     }
 

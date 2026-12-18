@@ -211,6 +211,7 @@ class StreamingPlatformRepository(
                 isSessionExpired = false,
             )
             accountStore.saveSession(session)
+            runCatching { refreshPlatformVipStatus(platform) }
             syncPlatformFavorites(platform)
             accountStore.getSession(platform)
         }
@@ -225,6 +226,8 @@ class StreamingPlatformRepository(
             accountStore.updateSessionExpiry(platform, !isValid)
             if (!isValid) {
                 expiredPlatforms.add(platform)
+            } else {
+                runCatching { refreshPlatformVipStatus(platform) }
             }
         }
         expiredPlatforms
@@ -235,8 +238,177 @@ class StreamingPlatformRepository(
         if (!session.isLoggedIn) return@withContext false
         val isValid = runCatching { validateSingleSession(platform, session) }.getOrDefault(true)
         accountStore.updateSessionExpiry(platform, !isValid)
+        if (isValid) {
+            runCatching { refreshPlatformVipStatus(platform) }
+        }
         isValid
     }
+
+    suspend fun refreshPlatformVipStatus(platform: MusicPlatform): PlatformAccountSession =
+        withContext(Dispatchers.IO) {
+            val session = accountStore.getSession(platform)
+            if (!session.isLoggedIn || session.isSessionExpired) return@withContext session
+            val token = session.authCookieOrToken.trim()
+            if (token.isBlank()) return@withContext session
+
+            var fetchedAny = false
+            var vipInfo = PlatformVipInfo(false, "")
+            var updatedName: String? = null
+            var updatedAvatar: String? = null
+
+            when (platform) {
+                MusicPlatform.NETEASE -> {
+                    val vipReq = Request.Builder()
+                        .url("https://music.163.com/api/music-vip-membership/client/vip/info")
+                        .header("Cookie", token)
+                        .header("Referer", "https://music.163.com/")
+                        .header("User-Agent", DESKTOP_UA)
+                        .build()
+                    val (vipCode, vipJson) = executeJsonWithStatus(vipReq)
+                    val accReq = Request.Builder()
+                        .url("https://music.163.com/api/w/nuser/account/get")
+                        .header("Cookie", token)
+                        .header("Referer", "https://music.163.com/")
+                        .header("User-Agent", DESKTOP_UA)
+                        .build()
+                    val (accCode, accJson) = executeJsonWithStatus(accReq)
+                    if (vipCode in 200..299 || accCode in 200..299) {
+                        fetchedAny = vipJson != null || accJson != null
+                        vipInfo = parseNeteaseVipInfo(vipJson, accJson)
+                        val profile = accJson?.optJSONObject("profile")
+                        updatedName = profile?.optString("nickname")?.ifBlank { null }
+                        updatedAvatar = profile?.optString("avatarUrl")?.ifBlank { null }?.replace("http://", "https://")
+                    }
+                }
+
+                MusicPlatform.QQ_MUSIC -> {
+                    val uin = session.accountUid.ifBlank {
+                        extractCookieValue(token, "uin")?.removePrefix("o")?.trimStart('0').orEmpty()
+                    }
+                    val bodyJson = """
+                        {
+                          "vip": {
+                            "module": "music.vip.VipInfoServer",
+                            "method": "GetVipInfo",
+                            "param": { "uin": "$uin" }
+                          },
+                          "user": {
+                            "module": "music.UserInfo.UserInfoServer",
+                            "method": "GetUserCenterInfo",
+                            "param": { "uin": "$uin" }
+                          },
+                          "comm": { "uin": "$uin", "format": "json", "ct": 24, "cv": 0 }
+                        }
+                    """.trimIndent()
+                    val musicuReq = Request.Builder()
+                        .url("https://u.y.qq.com/cgi-bin/musicu.fcg")
+                        .post(bodyJson.toRequestBody("application/json".toMediaType()))
+                        .header("Cookie", token)
+                        .header("Referer", "https://y.qq.com/")
+                        .header("User-Agent", DESKTOP_UA)
+                        .build()
+                    val (mCode, mJson) = executeJsonWithStatus(musicuReq)
+
+                    val portalReq = Request.Builder()
+                        .url("https://c.y.qq.com/portal/fcgi-bin/fcg_get_user_vipinfo.fcg?format=json&inCharset=utf8&outCharset=utf-8")
+                        .header("Cookie", token)
+                        .header("Referer", "https://y.qq.com/")
+                        .header("User-Agent", DESKTOP_UA)
+                        .build()
+                    val (pCode, pJson) = executeJsonWithStatus(portalReq)
+
+                    if (mCode in 200..299 || pCode in 200..299) {
+                        fetchedAny = mJson != null || pJson != null
+                        val (parsedVip, parsedNick) = parseQqVipInfo(mJson, pJson)
+                        vipInfo = parsedVip
+                        updatedName = parsedNick
+                    }
+                }
+
+                MusicPlatform.KUGOU -> {
+                    val userReq = Request.Builder()
+                        .url("https://wwwapi.kugou.com/yy/index.php?r=user/getinfo")
+                        .header("Cookie", token)
+                        .header("Referer", "https://www.kugou.com/")
+                        .header("User-Agent", DESKTOP_UA)
+                        .build()
+                    val (uCode, uJson) = executeJsonWithStatus(userReq)
+                    val vipReq = Request.Builder()
+                        .url("https://gateway.kugou.com/v1/vip_info")
+                        .header("Cookie", token)
+                        .header("Referer", "https://www.kugou.com/")
+                        .header("User-Agent", DESKTOP_UA)
+                        .build()
+                    val (vCode, vJson) = executeJsonWithStatus(vipReq)
+                    if (uCode in 200..299 || vCode in 200..299) {
+                        fetchedAny = uJson != null || vJson != null
+                        val (parsedVip, parsedNick, parsedAvatar) = parseKugouVipInfo(uJson, vJson)
+                        vipInfo = parsedVip
+                        updatedName = parsedNick
+                        updatedAvatar = parsedAvatar
+                    }
+                }
+
+                MusicPlatform.APPLE_MUSIC -> {
+                    var devTok = effectiveAppleDeveloperToken(session)
+                    if (devTok.isBlank()) {
+                        devTok = fetchAppleWebDeveloperToken(forceRefresh = true)
+                    }
+                    if (devTok.isNotBlank()) {
+                        val req = Request.Builder()
+                            .url("https://api.music.apple.com/v1/me/account?meta=subscription")
+                            .header("Authorization", "Bearer $devTok")
+                            .header("Music-User-Token", token)
+                            .header("Origin", "https://music.apple.com")
+                            .build()
+                        val (code, json) = executeJsonWithStatus(req)
+                        if (code in 200..299 && json != null) {
+                            fetchedAny = true
+                            vipInfo = parseAppleVipInfo(json)
+                        }
+                    }
+                }
+
+                MusicPlatform.SODA -> {
+                    val base = session.refreshToken.trimEnd('/')
+                    if (base.startsWith("http")) {
+                        var meJson: JSONObject? = null
+                        for (ep in listOf("$base/luna/pc/me", "$base/api/me", "$base/me")) {
+                            val (code, json) = executeJsonWithStatus(
+                                Request.Builder()
+                                    .url(ep)
+                                    .header("Cookie", token)
+                                    .header("Authorization", "Bearer $token")
+                                    .header("User-Agent", DESKTOP_UA)
+                                    .build(),
+                            )
+                            if (code in 200..299 && json != null) {
+                                meJson = json.optJSONObject("data") ?: json
+                                if (meJson != null) break
+                            }
+                        }
+                        if (meJson != null) {
+                            fetchedAny = true
+                            val (parsedVip, parsedNick, parsedAvatar) = parseLibresodaVipInfo(meJson)
+                            vipInfo = parsedVip
+                            updatedName = parsedNick
+                            updatedAvatar = parsedAvatar
+                        }
+                    }
+                }
+            }
+
+            if (fetchedAny) {
+                accountStore.updateVipStatus(
+                    platform = platform,
+                    isVip = vipInfo.isVip,
+                    vipLevelLabel = vipInfo.vipLevelLabel,
+                    displayName = updatedName,
+                    avatarUrl = updatedAvatar,
+                )
+            }
+            accountStore.getSession(platform)
+        }
 
     private suspend fun validateSingleSession(
         platform: MusicPlatform,
@@ -403,7 +575,9 @@ class StreamingPlatformRepository(
             val session = accountStore.getSession(platform)
             require(session.isLoggedIn) { "请先登录 ${platform.displayName}" }
 
-            val playlists = fetchPlatformCustomPlaylistsOnly(platform, session)
+            runCatching { refreshPlatformVipStatus(platform) }
+            val refreshedSession = accountStore.getSession(platform)
+            val playlists = fetchPlatformCustomPlaylistsOnly(platform, refreshedSession)
             userPlaylistStore.replacePlatformPlaylists(platform, playlists)
             accountStore.updateSyncedCount(platform, playlists.size)
             playlists.size
@@ -659,148 +833,316 @@ class StreamingPlatformRepository(
 
     /**
      * Resolves a fresh playable HTTP(S) audio URL + headers + authentic platform stream quality.
-     * Probes URL reachability & Content-Type to prevent Prepare failed status=0x1 on 404/HTML redirects.
+     * Used directly by track downloader and fallback playback.
      */
     suspend fun resolvePlayableStream(
         track: DsfTrackEntity,
         qualityPreference: PlaybackQualityPreference = PlaybackQualityPreference.AUTO,
     ): ResolvedStreamInfo =
         withContext(Dispatchers.IO) {
-            val platform = track.platformSource?.let { name ->
-                runCatching { MusicPlatform.valueOf(name) }.getOrNull()
+            val direct = resolveDirectPlatformStream(track, qualityPreference)
+            if (direct != null && !direct.isTrialPreview) {
+                return@withContext direct
             }
-            val trackId = track.platformTrackId.orEmpty()
-            val session = platform?.let { accountStore.getSession(it) }
-
-            val baseHeaders = mutableMapOf(
-                "User-Agent" to DESKTOP_UA,
-            )
-
-            if (platform == MusicPlatform.SODA && trackId.isNotBlank() && session?.isLoggedIn == true && session.refreshToken.startsWith("http")) {
-                val base = session.refreshToken.trimEnd('/')
-                val sodaResolved = resolveLibresodaStreamInfo(base, trackId, session.authCookieOrToken, qualityPreference)
-                if (sodaResolved != null && isUrlPlayableAudio(sodaResolved.url, baseHeaders)) {
-                    return@withContext sodaResolved.copy(headers = baseHeaders)
-                }
+            val fallback = resolveLegacyFreeFallback(track, qualityPreference)
+            if (fallback != null) {
+                return@withContext fallback
             }
-
-            if ((platform == MusicPlatform.NETEASE || platform == MusicPlatform.SODA) && trackId.isNotBlank()) {
-                val neHeaders = baseHeaders.toMutableMap().apply {
-                    put("Referer", "https://music.163.com/")
-                    if (platform == MusicPlatform.NETEASE && session?.isLoggedIn == true && session.authCookieOrToken.isNotBlank()) {
-                        put("Cookie", session.authCookieOrToken)
-                    }
-                }
-                val prefix = if (platform == MusicPlatform.SODA) "汽水音乐" else "网易云音乐"
-                val resolved = resolveNeteaseStreamInfo(
-                    songId = trackId,
-                    cookie = if (platform == MusicPlatform.NETEASE) session?.authCookieOrToken else null,
-                    platformPrefix = prefix,
-                    qualityPreference = qualityPreference,
-                )
-                if (resolved != null && isUrlPlayableAudio(resolved.url, neHeaders)) {
-                    return@withContext resolved.copy(headers = neHeaders)
-                }
+            if (direct != null) {
+                return@withContext direct
             }
-
-            if (platform == MusicPlatform.KUGOU && trackId.isNotBlank()) {
-                val kgHeaders = baseHeaders.toMutableMap().apply {
-                    put("Referer", "https://www.kugou.com/")
-                    if (session?.isLoggedIn == true && session.authCookieOrToken.isNotBlank()) {
-                        put("Cookie", session.authCookieOrToken)
-                    }
-                }
-                val resolved = resolveKugouStreamInfo(
-                    hash = trackId,
-                    extraId = track.platformExtraId.orEmpty(),
-                    cookie = session?.takeIf { it.isLoggedIn }?.authCookieOrToken,
-                    qualityPreference = qualityPreference,
-                )
-                if (resolved != null && isUrlPlayableAudio(resolved.url, kgHeaders)) {
-                    return@withContext resolved.copy(headers = kgHeaders)
-                }
-            }
-
-            if (platform == MusicPlatform.QQ_MUSIC && trackId.isNotBlank()) {
-                val qqHeaders = baseHeaders.toMutableMap().apply {
-                    put("Referer", "https://y.qq.com/")
-                    if (session?.isLoggedIn == true && session.authCookieOrToken.isNotBlank()) {
-                        put("Cookie", session.authCookieOrToken)
-                    }
-                }
-                val resolved = resolveQqStreamInfo(trackId, session?.authCookieOrToken, qualityPreference)
-                if (resolved != null && isUrlPlayableAudio(resolved.url, qqHeaders)) {
-                    return@withContext resolved.copy(headers = qqHeaders)
-                }
-            }
-
-            val rawUrl = track.uriString
-            if (rawUrl.startsWith("http://", ignoreCase = true) || rawUrl.startsWith("https://", ignoreCase = true)) {
-                val checkHeaders = baseHeaders.toMutableMap().apply {
-                    if (rawUrl.contains("163.com", true) || rawUrl.contains("126.net", true)) {
-                        put("Referer", "https://music.163.com/")
-                    }
-                }
-                if (isUrlPlayableAudio(rawUrl, checkHeaders)) {
-                    val (label, codec, br) = when {
-                        platform == MusicPlatform.APPLE_MUSIC || rawUrl.contains("apple.com", true) || rawUrl.endsWith(".m4a", true) ->
-                            Triple("Apple Music · AAC M4A 试听", "M4A", 256_000)
-                        rawUrl.contains("music.163.com/song/media/outer/url", true) ->
-                            Triple(
-                                if (platform == MusicPlatform.SODA) "汽水音乐 · 标准 MP3 音源" else "网易云音乐 · 标准 MP3 音源",
-                                "MP3",
-                                128_000,
-                            )
-                        else -> Triple("${platform?.displayName ?: "在线音频"} · 在线流", "STREAM", 0)
-                    }
-                    return@withContext ResolvedStreamInfo(
-                        url = rawUrl,
-                        headers = checkHeaders,
-                        qualityLabel = label,
-                        codecFormat = codec,
-                        bitrateBps = br,
-                    )
-                }
-            }
-
-            // Fallback lookup on Kugou & iTunes preview when primary VIP/copyrighted stream returns 404/HTML
-            val fallbackQuery = "${track.title} ${track.artist}".trim()
-            val kugouSession = accountStore.getSession(MusicPlatform.KUGOU)
-            val kugouCandidate = searchKugou(fallbackQuery).firstOrNull()
-            if (kugouCandidate != null) {
-                val kgResolved = resolveKugouStreamInfo(
-                    hash = kugouCandidate.id,
-                    extraId = kugouCandidate.extraId,
-                    cookie = kugouSession.takeIf { it.isLoggedIn }?.authCookieOrToken,
-                    qualityPreference = qualityPreference,
-                )
-                val kgHeaders = baseHeaders.toMutableMap().apply {
-                    put("Referer", "https://www.kugou.com/")
-                    if (kugouSession.isLoggedIn && kugouSession.authCookieOrToken.isNotBlank()) {
-                        put("Cookie", kugouSession.authCookieOrToken)
-                    }
-                }
-                if (kgResolved != null && isUrlPlayableAudio(kgResolved.url, kgHeaders)) {
-                    return@withContext kgResolved.copy(
-                        headers = kgHeaders,
-                        qualityLabel = "${platform?.displayName ?: "酷狗"} · 跨源匹配 (${kgResolved.codecFormat})",
-                    )
-                }
-            }
-
-            val applePreview = searchAppleMusic(fallbackQuery).firstOrNull { it.streamUrl.startsWith("http") }
-            if (applePreview != null && isUrlPlayableAudio(applePreview.streamUrl, baseHeaders)) {
-                return@withContext ResolvedStreamInfo(
-                    url = applePreview.streamUrl,
-                    headers = baseHeaders,
-                    qualityLabel = "${platform?.displayName ?: "Apple Music"} · AAC M4A 试听匹配",
-                    codecFormat = "M4A",
-                    bitrateBps = 256_000,
-                )
-            }
-
             throw IllegalStateException("该曲目受平台版权限制或暂未开放免费试听源")
         }
+
+    /**
+     * Playback resolver that detects unplayable/no-copyright or trial-only tracks and
+     * automatically searches across all logged-in VIP platforms for playable full versions.
+     */
+    suspend fun resolveForPlaybackWithVipFallback(
+        track: DsfTrackEntity,
+        qualityPreference: PlaybackQualityPreference = PlaybackQualityPreference.AUTO,
+    ): PlaybackResolutionOutcome = withContext(Dispatchers.IO) {
+        val sourcePlatform = track.platformSource?.let { name ->
+            runCatching { MusicPlatform.valueOf(name) }.getOrNull()
+        }
+        val direct = resolveDirectPlatformStream(track, qualityPreference)
+        if (direct != null && !direct.isTrialPreview) {
+            return@withContext PlaybackResolutionOutcome.Playable(direct)
+        }
+
+        val vipCandidates = searchPlayableVipAlternatives(
+            track = track,
+            qualityPreference = qualityPreference,
+            excludePlatform = sourcePlatform,
+        )
+        if (vipCandidates.isNotEmpty()) {
+            val sourceName = sourcePlatform?.displayName ?: "当前平台"
+            val reasonText = if (direct?.isTrialPreview == true) {
+                direct.trialReason ?: "$sourceName 仅支持无会员试听片段"
+            } else {
+                "$sourceName 该曲目无版权或暂无法播放"
+            }
+            return@withContext PlaybackResolutionOutcome.NeedsVipSwitch(
+                reasonText = reasonText,
+                candidates = vipCandidates,
+                fallbackTrialStream = direct,
+            )
+        }
+
+        if (direct != null) {
+            return@withContext PlaybackResolutionOutcome.Playable(direct)
+        }
+
+        val freeFallback = resolveLegacyFreeFallback(track, qualityPreference)
+        if (freeFallback != null) {
+            return@withContext PlaybackResolutionOutcome.Playable(freeFallback)
+        }
+
+        PlaybackResolutionOutcome.Failed("该曲目受平台版权限制或暂未开放播放源")
+    }
+
+    suspend fun searchPlayableVipAlternatives(
+        track: DsfTrackEntity,
+        qualityPreference: PlaybackQualityPreference = PlaybackQualityPreference.AUTO,
+        excludePlatform: MusicPlatform? = track.platformSource?.let { runCatching { MusicPlatform.valueOf(it) }.getOrNull() },
+    ): List<VipSwitchCandidate> = withContext(Dispatchers.IO) {
+        val vipSessions = MusicPlatform.entries
+            .map { accountStore.getSession(it) }
+            .filter { it.isLoggedIn && !it.isSessionExpired && it.isVip && it.platform != excludePlatform }
+
+        if (vipSessions.isEmpty()) return@withContext emptyList()
+
+        val searchQuery = "${track.title} ${track.artist}".trim().ifBlank { track.title }
+        supervisorScope {
+            vipSessions.map { session ->
+                async {
+                    val rawItems = runCatching {
+                        search(searchQuery, session.platform, MusicPlatform.entries.toSet())
+                    }.getOrDefault(emptyList()).ifEmpty {
+                        runCatching {
+                            search(track.title, session.platform, MusicPlatform.entries.toSet())
+                        }.getOrDefault(emptyList())
+                    }
+                    val ranked = rawItems
+                        .map { it to scoreTrackMatch(track.title, track.artist, it) }
+                        .filter { it.second >= 45 }
+                        .sortedByDescending { it.second }
+                        .take(3)
+
+                    for ((candidateItem, score) in ranked) {
+                        val resolved = resolveDirectPlatformStream(
+                            candidateItem.toPlayableTrackEntity(),
+                            qualityPreference,
+                        )
+                        if (resolved != null && !resolved.isTrialPreview) {
+                            return@async VipSwitchCandidate(
+                                track = candidateItem,
+                                streamInfo = resolved,
+                                vipBadgeText = session.formatVipBadgeText()
+                                    ?: "已开通${session.platform.shortName}VIP会员",
+                                qualityLabel = resolved.qualityLabel,
+                                matchScore = score,
+                            )
+                        }
+                    }
+                    null
+                }
+            }.awaitAll().filterNotNull().sortedWith(
+                compareByDescending<VipSwitchCandidate> { it.matchScore }
+                    .thenByDescending { qualityRank(it.streamInfo) },
+            )
+        }
+    }
+
+    private suspend fun resolveDirectPlatformStream(
+        track: DsfTrackEntity,
+        qualityPreference: PlaybackQualityPreference,
+    ): ResolvedStreamInfo? {
+        val platform = track.platformSource?.let { name ->
+            runCatching { MusicPlatform.valueOf(name) }.getOrNull()
+        }
+        val trackId = track.platformTrackId.orEmpty()
+        val session = platform?.let { accountStore.getSession(it) }
+
+        val baseHeaders = mutableMapOf(
+            "User-Agent" to DESKTOP_UA,
+        )
+
+        if (platform == MusicPlatform.SODA && trackId.isNotBlank() && session?.isLoggedIn == true && session.refreshToken.startsWith("http")) {
+            val base = session.refreshToken.trimEnd('/')
+            val sodaResolved = resolveLibresodaStreamInfo(base, trackId, session.authCookieOrToken, qualityPreference)
+            if (sodaResolved != null && isUrlPlayableAudio(sodaResolved.url, baseHeaders)) {
+                return sodaResolved.copy(
+                    headers = baseHeaders,
+                    sourcePlatform = MusicPlatform.SODA,
+                )
+            }
+        }
+
+        if ((platform == MusicPlatform.NETEASE || platform == MusicPlatform.SODA) && trackId.isNotBlank()) {
+            val neHeaders = baseHeaders.toMutableMap().apply {
+                put("Referer", "https://music.163.com/")
+                if (platform == MusicPlatform.NETEASE && session?.isLoggedIn == true && session.authCookieOrToken.isNotBlank()) {
+                    put("Cookie", session.authCookieOrToken)
+                }
+            }
+            val prefix = if (platform == MusicPlatform.SODA) "汽水音乐" else "网易云音乐"
+            val resolved = resolveNeteaseStreamInfo(
+                songId = trackId,
+                cookie = if (platform == MusicPlatform.NETEASE) session?.authCookieOrToken else null,
+                platformPrefix = prefix,
+                qualityPreference = qualityPreference,
+            )
+            if (resolved != null && isUrlPlayableAudio(resolved.url, neHeaders)) {
+                return resolved.copy(
+                    headers = neHeaders,
+                    sourcePlatform = platform,
+                )
+            }
+        }
+
+        if (platform == MusicPlatform.KUGOU && trackId.isNotBlank()) {
+            val kgHeaders = baseHeaders.toMutableMap().apply {
+                put("Referer", "https://www.kugou.com/")
+                if (session?.isLoggedIn == true && session.authCookieOrToken.isNotBlank()) {
+                    put("Cookie", session.authCookieOrToken)
+                }
+            }
+            val resolved = resolveKugouStreamInfo(
+                hash = trackId,
+                extraId = track.platformExtraId.orEmpty(),
+                cookie = session?.takeIf { it.isLoggedIn }?.authCookieOrToken,
+                qualityPreference = qualityPreference,
+                expectedDurationMs = track.durationMs,
+            )
+            if (resolved != null && isUrlPlayableAudio(resolved.url, kgHeaders)) {
+                return resolved.copy(
+                    headers = kgHeaders,
+                    sourcePlatform = MusicPlatform.KUGOU,
+                )
+            }
+        }
+
+        if (platform == MusicPlatform.QQ_MUSIC && trackId.isNotBlank()) {
+            val qqHeaders = baseHeaders.toMutableMap().apply {
+                put("Referer", "https://y.qq.com/")
+                if (session?.isLoggedIn == true && session.authCookieOrToken.isNotBlank()) {
+                    put("Cookie", session.authCookieOrToken)
+                }
+            }
+            val resolved = resolveQqStreamInfo(trackId, session?.authCookieOrToken, qualityPreference)
+            if (resolved != null && isUrlPlayableAudio(resolved.url, qqHeaders)) {
+                return resolved.copy(
+                    headers = qqHeaders,
+                    sourcePlatform = MusicPlatform.QQ_MUSIC,
+                )
+            }
+        }
+
+        val rawUrl = track.uriString
+        if (rawUrl.startsWith("http://", ignoreCase = true) || rawUrl.startsWith("https://", ignoreCase = true)) {
+            val checkHeaders = baseHeaders.toMutableMap().apply {
+                if (rawUrl.contains("163.com", true) || rawUrl.contains("126.net", true)) {
+                    put("Referer", "https://music.163.com/")
+                }
+            }
+            if (isUrlPlayableAudio(rawUrl, checkHeaders)) {
+                val isApplePreview = platform == MusicPlatform.APPLE_MUSIC ||
+                    rawUrl.contains("apple.com", true) ||
+                    rawUrl.contains("mzstatic.com", true)
+                val isNeteaseVipOuter = rawUrl.contains("music.163.com/song/media/outer/url", true) &&
+                    track.dsdRateLabel.equals("VIP", ignoreCase = true) &&
+                    session?.isVip != true
+                val (label, codec, br) = when {
+                    isApplePreview ->
+                        Triple("Apple Music · AAC M4A 试听", "M4A", 256_000)
+                    rawUrl.contains("music.163.com/song/media/outer/url", true) ->
+                        Triple(
+                            if (platform == MusicPlatform.SODA) "汽水音乐 · 标准 MP3 音源" else "网易云音乐 · 标准 MP3 音源",
+                            "MP3",
+                            128_000,
+                        )
+                    else -> Triple("${platform?.displayName ?: "在线音频"} · 在线流", "STREAM", 0)
+                }
+                val isTrial = isApplePreview || isNeteaseVipOuter
+                val trialReason = when {
+                    isApplePreview -> "Apple Music 仅提供 30 秒试听预览"
+                    isNeteaseVipOuter -> "网易云 VIP 曲目未检测到有效黑胶会员"
+                    else -> null
+                }
+                return ResolvedStreamInfo(
+                    url = rawUrl,
+                    headers = checkHeaders,
+                    qualityLabel = label,
+                    codecFormat = codec,
+                    bitrateBps = br,
+                    isTrialPreview = isTrial,
+                    trialReason = trialReason,
+                    sourcePlatform = platform,
+                )
+            }
+        }
+        return null
+    }
+
+    private suspend fun resolveLegacyFreeFallback(
+        track: DsfTrackEntity,
+        qualityPreference: PlaybackQualityPreference,
+    ): ResolvedStreamInfo? {
+        val platform = track.platformSource?.let { name ->
+            runCatching { MusicPlatform.valueOf(name) }.getOrNull()
+        }
+        val baseHeaders = mutableMapOf("User-Agent" to DESKTOP_UA)
+        val fallbackQuery = "${track.title} ${track.artist}".trim()
+        val kugouSession = accountStore.getSession(MusicPlatform.KUGOU)
+        val kugouCandidate = searchKugou(fallbackQuery).firstOrNull()
+        if (kugouCandidate != null) {
+            val kgResolved = resolveKugouStreamInfo(
+                hash = kugouCandidate.id,
+                extraId = kugouCandidate.extraId,
+                cookie = kugouSession.takeIf { it.isLoggedIn }?.authCookieOrToken,
+                qualityPreference = qualityPreference,
+                expectedDurationMs = kugouCandidate.durationMs,
+            )
+            val kgHeaders = baseHeaders.toMutableMap().apply {
+                put("Referer", "https://www.kugou.com/")
+                if (kugouSession.isLoggedIn && kugouSession.authCookieOrToken.isNotBlank()) {
+                    put("Cookie", kugouSession.authCookieOrToken)
+                }
+            }
+            if (kgResolved != null && isUrlPlayableAudio(kgResolved.url, kgHeaders)) {
+                return kgResolved.copy(
+                    headers = kgHeaders,
+                    qualityLabel = "${platform?.displayName ?: "酷狗"} · 跨源匹配 (${kgResolved.codecFormat})",
+                    sourcePlatform = MusicPlatform.KUGOU,
+                )
+            }
+        }
+
+        val applePreview = searchAppleMusic(fallbackQuery).firstOrNull { it.streamUrl.startsWith("http") }
+        if (applePreview != null && isUrlPlayableAudio(applePreview.streamUrl, baseHeaders)) {
+            return ResolvedStreamInfo(
+                url = applePreview.streamUrl,
+                headers = baseHeaders,
+                qualityLabel = "${platform?.displayName ?: "Apple Music"} · AAC M4A 试听匹配",
+                codecFormat = "M4A",
+                bitrateBps = 256_000,
+                isTrialPreview = true,
+                trialReason = "Apple Music 30 秒试听预览",
+                sourcePlatform = MusicPlatform.APPLE_MUSIC,
+            )
+        }
+        return null
+    }
+
+    private fun qualityRank(info: ResolvedStreamInfo): Int {
+        val codec = info.codecFormat.uppercase()
+        return when {
+            codec == "FLAC" || codec == "APE" || codec == "ALAC" -> 3_000_000 + info.bitrateBps
+            info.bitrateBps >= 300_000 -> 2_000_000 + info.bitrateBps
+            else -> 1_000_000 + info.bitrateBps
+        }
+    }
 
     private fun isUrlPlayableAudio(url: String, headers: Map<String, String>): Boolean {
         if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
@@ -1536,10 +1878,16 @@ class StreamingPlatformRepository(
                     qualityLabel = if (isTrial) "$qualityLabel (试听)" else qualityLabel,
                     codecFormat = codec,
                     bitrateBps = br,
+                    isTrialPreview = isTrial,
+                    trialReason = if (isTrial) "${platformPrefix}仅提供无会员试听片段" else null,
                 )
                 if (!isTrial) return info
                 if (fallbackTrialInfo == null) fallbackTrialInfo = info
             }
+        }
+
+        if (fallbackTrialInfo != null) {
+            return fallbackTrialInfo
         }
 
         val legacyReq = Request.Builder()
@@ -1558,6 +1906,7 @@ class StreamingPlatformRepository(
                 legacyUrl.substringAfterLast('.', "mp3").substringBefore('?')
             }
             val level = legacyObj?.optString("level").orEmpty().ifBlank { qualityPreference.neteaseLevel }
+            val legacyIsTrial = legacyObj?.optJSONObject("freeTrialInfo") != null
             val (qualityLabel, codec) = PlatformStreamQualityParser.parseNetease(
                 bitrateBps = br,
                 fileType = fileType,
@@ -1566,12 +1915,14 @@ class StreamingPlatformRepository(
             )
             return ResolvedStreamInfo(
                 url = legacyUrl.replace("http://", "https://"),
-                qualityLabel = qualityLabel,
+                qualityLabel = if (legacyIsTrial) "$qualityLabel (试听)" else qualityLabel,
                 codecFormat = codec,
                 bitrateBps = br,
+                isTrialPreview = legacyIsTrial,
+                trialReason = if (legacyIsTrial) "${platformPrefix}仅提供无会员试听片段" else null,
             )
         }
-        return fallbackTrialInfo
+        return null
     }
 
     // ==================== Apple Music / iTunes ====================
@@ -2235,17 +2586,23 @@ class StreamingPlatformRepository(
             }
             val json = executeJson(reqBuilder.build()) ?: continue
             val data = json.optJSONObject("req_0")?.optJSONObject("data") ?: continue
-            val purl = data.optJSONArray("midurlinfo")?.optJSONObject(0)?.optString("purl").orEmpty()
+            val midUrlObj = data.optJSONArray("midurlinfo")?.optJSONObject(0) ?: continue
+            val purl = midUrlObj.optString("purl").orEmpty()
             if (purl.isBlank()) continue
             val sip = data.optJSONArray("sip")?.optString(0).orEmpty()
                 .ifBlank { "https://ws.stream.qqmusic.qq.com/" }
                 .replace("http://", "https://")
+            val isTrial = purl.contains("RS02", ignoreCase = true) ||
+                purl.contains("try", ignoreCase = true) ||
+                midUrlObj.optInt("auth_switch", 0) == 2
             val (qualityLabel, codec, br) = PlatformStreamQualityParser.parseQqPurl(purl)
             return ResolvedStreamInfo(
                 url = "$sip$purl",
-                qualityLabel = qualityLabel,
+                qualityLabel = if (isTrial) "$qualityLabel (试听)" else qualityLabel,
                 codecFormat = codec,
                 bitrateBps = br,
+                isTrialPreview = isTrial,
+                trialReason = if (isTrial) "QQ音乐仅提供无会员试听片段" else null,
             )
         }
         return null
@@ -2464,6 +2821,7 @@ class StreamingPlatformRepository(
         extraId: String,
         cookie: String? = null,
         qualityPreference: PlaybackQualityPreference = PlaybackQualityPreference.AUTO,
+        expectedDurationMs: Long = 0L,
     ): ResolvedStreamInfo? {
         val parts = extraId.split("|")
         val albumId = parts.getOrNull(0).orEmpty()
@@ -2485,6 +2843,7 @@ class StreamingPlatformRepository(
             "kg_mid=2333abcdef1234567890abcdef123456"
         }
 
+        var trialFallback: ResolvedStreamInfo? = null
         for (candHash in candidates) {
             val url = "https://wwwapi.kugou.com/yy/index.php?r=play/getdata&hash=$candHash&album_id=$albumId"
             val req = Request.Builder()
@@ -2498,17 +2857,28 @@ class StreamingPlatformRepository(
             val playUrl = data.optString("play_url").ifBlank { data.optString("play_backup_url") }
                 .replace("http://", "https://")
                 .ifBlank { continue }
+            val isFreePart = data.optInt("is_free_part", 0) == 1
+            val failProcess = data.optInt("fail_process", 0)
+            val timelengthMs = data.optLong("timelength", 0L)
+            val looksClippedByDuration = expectedDurationMs > 95_000L &&
+                timelengthMs in 15_000L..65_000L &&
+                timelengthMs + 25_000L < expectedDurationMs
+            val isTrial = isFreePart || failProcess == 4 || looksClippedByDuration
             val bitrateKbps = data.optInt("bitrate", 0)
             val extName = data.optString("extName").ifBlank { playUrl.substringAfterLast('.', "mp3").substringBefore('?') }
             val (qualityLabel, codec) = PlatformStreamQualityParser.parseKugou(bitrateKbps, extName)
-            return ResolvedStreamInfo(
+            val info = ResolvedStreamInfo(
                 url = playUrl,
-                qualityLabel = qualityLabel,
+                qualityLabel = if (isTrial) "$qualityLabel (试听)" else qualityLabel,
                 codecFormat = codec,
                 bitrateBps = bitrateKbps * 1000,
+                isTrialPreview = isTrial,
+                trialReason = if (isTrial) "酷狗音乐仅提供试听片段" else null,
             )
+            if (!isTrial) return info
+            if (trialFallback == null) trialFallback = info
         }
-        return null
+        return trialFallback
     }
 
     // ==================== 汽水音乐 Soda Music (支持 libresoda 协议服务) ====================
@@ -2600,13 +2970,16 @@ class StreamingPlatformRepository(
                     meJson = res?.optJSONObject("data") ?: res
                     if (meJson != null && (meJson.has("nickname") || meJson.has("uid"))) break
                 }
-                val nickname = meJson?.optString("nickname")?.ifBlank { null }
+                val (parsedVip, parsedNick, parsedAvatar) = parseLibresodaVipInfo(meJson)
+                val nickname = parsedNick
+                    ?: meJson?.optString("nickname")?.ifBlank { null }
                     ?: meJson?.optString("name")?.ifBlank { null }
-                    ?: "汽水音乐会员"
+                    ?: "汽水音乐用户"
                 val uid = meJson?.optString("uid")?.ifBlank { null }
                     ?: meJson?.optString("user_id")?.ifBlank { null }
                     ?: ""
-                val avatar = meJson?.optString("avatar_url")?.ifBlank { null }
+                val avatar = parsedAvatar
+                    ?: meJson?.optString("avatar_url")?.ifBlank { null }
                     ?: meJson?.optString("avatar")?.ifBlank { null }
                 val session = PlatformAccountSession(
                     platform = MusicPlatform.SODA,
@@ -2617,6 +2990,9 @@ class StreamingPlatformRepository(
                     authCookieOrToken = cookie,
                     refreshToken = base,
                     lastSyncedAtMs = System.currentTimeMillis(),
+                    isVip = parsedVip.isVip,
+                    vipLevelLabel = parsedVip.vipLevelLabel,
+                    vipCheckedAtMs = System.currentTimeMillis(),
                 )
                 accountStore.saveSession(session)
                 syncPlatformFavorites(MusicPlatform.SODA)
@@ -2689,11 +3065,16 @@ class StreamingPlatformRepository(
                     kbps > 0 -> "汽水音乐 · $codec ${kbps}kbps"
                     else -> "汽水音乐 · libresoda ${qualityPreference.shortBadge}"
                 }
+                val isTrial = data.optBoolean("is_trial", false) ||
+                    data.optBoolean("is_preview", false) ||
+                    data.optString("type").equals("preview", ignoreCase = true)
                 return ResolvedStreamInfo(
                     url = url,
-                    qualityLabel = label,
+                    qualityLabel = if (isTrial) "$label (试听)" else label,
                     codecFormat = codec,
                     bitrateBps = brBps,
+                    isTrialPreview = isTrial,
+                    trialReason = if (isTrial) "汽水音乐仅提供试听片段" else null,
                 )
             }
         }
@@ -2883,6 +3264,258 @@ class StreamingPlatformRepository(
             }
             val userFromCookie = extractCookieValue(trimmed, "media-user-token").orEmpty()
             return Triple("", userFromCookie.ifBlank { trimmed }, trimmed)
+        }
+
+        fun parseNeteaseVipInfo(
+            vipInfoJson: JSONObject?,
+            accountJson: JSONObject?,
+            nowMs: Long = System.currentTimeMillis(),
+        ): PlatformVipInfo {
+            val data = vipInfoJson?.optJSONObject("data")
+            if (data != null) {
+                val effectiveNow = data.optLong("now", 0L).takeIf { it > 0L } ?: nowMs
+                val redVipLevel = data.optInt("redVipLevel", 0)
+                val associator = data.optJSONObject("associator")
+                val musicPackage = data.optJSONObject("musicPackage")
+                val redplus = data.optJSONObject("redplus")
+                val redplusExpire = redplus?.optLong("expireTime", 0L) ?: 0L
+                val assocExpire = associator?.optLong("expireTime", 0L) ?: 0L
+                val assocCode = associator?.optInt("vipCode", 0) ?: 0
+                val assocActive = (assocExpire > effectiveNow) || (assocExpire == 0L && assocCode > 0)
+                val redplusActive = (redplusExpire > effectiveNow) ||
+                    (redplusExpire == 0L && (redplus?.optInt("vipCode", 0) ?: 0) > 0)
+                val pkgExpire = musicPackage?.optLong("expireTime", 0L) ?: 0L
+                val pkgCode = musicPackage?.optInt("vipCode", 0) ?: 0
+                val pkgActive = (pkgExpire > effectiveNow) || (pkgExpire == 0L && pkgCode > 0)
+
+                val svipByLevelName = data.optString("vipLevelName").contains("SVIP", ignoreCase = true) ||
+                    data.optInt("associatorType", 0) == 2
+                val levelSuffix = if (redVipLevel > 0) " V$redVipLevel" else ""
+
+                if (redplusActive || (assocActive && svipByLevelName)) {
+                    return PlatformVipInfo(true, "黑胶SVIP${levelSuffix}会员")
+                }
+                if (assocActive) {
+                    return PlatformVipInfo(true, "黑胶VIP${levelSuffix}会员")
+                }
+                if (pkgActive) {
+                    return PlatformVipInfo(true, "音乐包会员")
+                }
+            }
+
+            val accVipType = accountJson?.optJSONObject("account")?.optInt("vipType", 0) ?: 0
+            val profileVipType = accountJson?.optJSONObject("profile")?.optInt("vipType", 0) ?: 0
+            val vipType = maxOf(accVipType, profileVipType)
+            return when {
+                vipType >= 100 -> PlatformVipInfo(true, "黑胶SVIP会员")
+                vipType > 0 -> PlatformVipInfo(true, "黑胶VIP会员")
+                else -> PlatformVipInfo(false, "")
+            }
+        }
+
+        fun parseQqVipInfo(
+            musicuJson: JSONObject?,
+            portalJson: JSONObject?,
+        ): Pair<PlatformVipInfo, String?> {
+            val vipData = musicuJson?.optJSONObject("vip")?.optJSONObject("data")
+            val userData = musicuJson?.optJSONObject("user")?.optJSONObject("data")
+            val portalData = portalJson?.optJSONObject("data") ?: portalJson
+
+            val nickname = userData?.optString("nickname")?.ifBlank { null }
+                ?: userData?.optString("nick")?.ifBlank { null }
+                ?: portalData?.optString("nick")?.ifBlank { null }
+                ?: portalData?.optString("nickname")?.ifBlank { null }
+
+            val svipFlag = maxOf(
+                vipData?.optInt("is_svip", 0) ?: 0,
+                vipData?.optInt("svip_flag", 0) ?: 0,
+                vipData?.optInt("supergreen", 0) ?: 0,
+                portalData?.optInt("is_svip", 0) ?: 0,
+                portalData?.optInt("svip", 0) ?: 0,
+                portalData?.optInt("supergreen", 0) ?: 0,
+            )
+            val greenFlag = maxOf(
+                vipData?.optInt("is_vip", 0) ?: 0,
+                vipData?.optInt("vip_flag", 0) ?: 0,
+                vipData?.optInt("greenvip", 0) ?: 0,
+                vipData?.optInt("green_vip", 0) ?: 0,
+                portalData?.optInt("greenvip", 0) ?: 0,
+                portalData?.optInt("vip", 0) ?: 0,
+                portalData?.optInt("vipflag", 0) ?: 0,
+            )
+            val musicPackFlag = maxOf(
+                vipData?.optInt("music_pack", 0) ?: 0,
+                vipData?.optInt("pay_music", 0) ?: 0,
+                portalData?.optInt("musicpack", 0) ?: 0,
+                portalData?.optInt("paymusicvip", 0) ?: 0,
+            )
+            val vipLevel = maxOf(
+                vipData?.optInt("vip_level", 0) ?: 0,
+                vipData?.optInt("level", 0) ?: 0,
+                portalData?.optInt("vip_level", 0) ?: 0,
+                portalData?.optInt("level", 0) ?: 0,
+            )
+            val levelSuffix = if (vipLevel > 0) " V$vipLevel" else ""
+            val info = when {
+                svipFlag > 0 -> PlatformVipInfo(true, "超级SVIP${levelSuffix}会员")
+                greenFlag > 0 -> PlatformVipInfo(true, "绿钻豪华版${levelSuffix}会员")
+                musicPackFlag > 0 -> PlatformVipInfo(true, "付费音乐包会员")
+                else -> PlatformVipInfo(false, "")
+            }
+            return info to nickname
+        }
+
+        fun parseKugouVipInfo(
+            userInfoJson: JSONObject?,
+            vipInfoJson: JSONObject?,
+        ): Triple<PlatformVipInfo, String?, String?> {
+            val uData = userInfoJson?.optJSONObject("data") ?: userInfoJson
+            val vData = vipInfoJson?.optJSONObject("data") ?: vipInfoJson
+
+            val nickname = uData?.optString("nickname")?.ifBlank { null }
+                ?: uData?.optString("username")?.ifBlank { null }
+            val avatar = (uData?.optString("pic")?.ifBlank { null }
+                ?: uData?.optString("avatar")?.ifBlank { null })
+                ?.replace("http://", "https://")
+
+            val svipLevel = maxOf(
+                uData?.optInt("svip_level", 0) ?: 0,
+                vData?.optInt("svip_level", 0) ?: 0,
+            )
+            val vipLevel = maxOf(
+                uData?.optInt("vip_level", 0) ?: 0,
+                vData?.optInt("vip_level", 0) ?: 0,
+            )
+            val vipType = maxOf(
+                uData?.optInt("vip_type", 0) ?: 0,
+                vData?.optInt("vip_type", 0) ?: 0,
+            )
+            val isVip = maxOf(
+                uData?.optInt("is_vip", 0) ?: 0,
+                vData?.optInt("is_vip", 0) ?: 0,
+            )
+            val mType = maxOf(
+                uData?.optInt("m_type", 0) ?: 0,
+                vData?.optInt("m_type", 0) ?: 0,
+            )
+
+            val levelSuffix = if (vipLevel > 0) " V$vipLevel" else ""
+            val info = when {
+                svipLevel > 0 || vipType == 6 -> {
+                    val svipSuffix = if (svipLevel > 0) " V$svipLevel" else levelSuffix
+                    PlatformVipInfo(true, "超级VIP${svipSuffix}会员")
+                }
+                isVip == 1 || vipType > 0 || vipLevel > 0 -> {
+                    PlatformVipInfo(true, "豪华VIP${levelSuffix}会员")
+                }
+                mType > 0 -> PlatformVipInfo(true, "概念VIP会员")
+                else -> PlatformVipInfo(false, "")
+            }
+            return Triple(info, nickname, avatar)
+        }
+
+        fun parseAppleVipInfo(accountJson: JSONObject?): PlatformVipInfo {
+            if (accountJson == null) return PlatformVipInfo(false, "")
+            val subMeta = accountJson.optJSONObject("meta")?.optJSONObject("subscription")
+            val activeFromMeta = subMeta?.optBoolean("active", false) == true
+            val attrActive = accountJson.optJSONArray("data")
+                ?.optJSONObject(0)
+                ?.optJSONObject("attributes")
+                ?.optBoolean("active", false) == true
+            return if (activeFromMeta || attrActive) {
+                PlatformVipInfo(true, "Apple Music会员")
+            } else {
+                PlatformVipInfo(false, "")
+            }
+        }
+
+        fun parseLibresodaVipInfo(meJson: JSONObject?): Triple<PlatformVipInfo, String?, String?> {
+            if (meJson == null) return Triple(PlatformVipInfo(false, ""), null, null)
+            val data = meJson.optJSONObject("data") ?: meJson
+            val nickname = data.optString("nickname").ifBlank { null }
+                ?: data.optString("name").ifBlank { null }
+            val avatar = (data.optString("avatar_url").ifBlank { null }
+                ?: data.optString("avatar").ifBlank { null })
+                ?.replace("http://", "https://")
+            val commerce = data.optJSONObject("commerce_info")
+            val sub = data.optJSONObject("subscription")
+
+            val vipLevel = maxOf(
+                data.optInt("vip_level", 0),
+                commerce?.optInt("vip_level", 0) ?: 0,
+            )
+            val vipTypeStr = data.optString("vip_type")
+                .ifBlank { sub?.optString("tier").orEmpty() }
+                .lowercase()
+            val isSvip = data.optBoolean("is_svip", false) ||
+                vipTypeStr.contains("svip") ||
+                data.optInt("vip_type", 0) == 2
+            val isVip = isSvip ||
+                data.optBoolean("is_vip", false) ||
+                data.optInt("is_vip", 0) == 1 ||
+                data.optInt("vip_status", 0) == 1 ||
+                data.optString("vip_status").equals("active", ignoreCase = true) ||
+                commerce?.optBoolean("is_vip", false) == true ||
+                sub?.optBoolean("active", false) == true ||
+                sub?.optBoolean("is_vip", false) == true ||
+                data.optInt("vip_type", 0) > 0
+
+            val suffix = if (vipLevel > 0) " V$vipLevel" else ""
+            val vip = when {
+                isSvip -> PlatformVipInfo(true, "汽水SVIP${suffix}会员")
+                isVip -> PlatformVipInfo(true, "汽水VIP${suffix}会员")
+                else -> PlatformVipInfo(false, "")
+            }
+            return Triple(vip, nickname, avatar)
+        }
+
+        fun scoreTrackMatch(
+            targetTitle: String,
+            targetArtist: String,
+            candidate: OnlineTrackItem,
+        ): Int {
+            val normTargetTitle = normalizeSearchToken(targetTitle)
+            val normCandTitle = normalizeSearchToken(candidate.title)
+            if (normTargetTitle.isBlank() || normCandTitle.isBlank()) return 0
+
+            // Reject instrumental/karaoke/accompaniment versions unless target asks for them
+            val penaltyTags = listOf("伴奏", "instrumental", "off vocal", "karaoke", "ktv", "dj版", "dj")
+            val targetHasPenalty = penaltyTags.any { targetTitle.contains(it, ignoreCase = true) }
+            val candHasPenalty = penaltyTags.any { candidate.title.contains(it, ignoreCase = true) }
+            if (!targetHasPenalty && candHasPenalty) return 0
+
+            var score = when {
+                normCandTitle == normTargetTitle -> 70
+                normCandTitle.contains(normTargetTitle) || normTargetTitle.contains(normCandTitle) -> 52
+                else -> 0
+            }
+            if (score == 0) return 0
+
+            val normTargetArtist = normalizeSearchToken(targetArtist)
+            val normCandArtist = normalizeSearchToken(candidate.artist)
+            if (normTargetArtist.isNotBlank() && normCandArtist.isNotBlank() &&
+                normTargetArtist != "未知艺术家"
+            ) {
+                val targetArtists = targetArtist.split('/', ',', '、', '&')
+                    .map { normalizeSearchToken(it) }
+                    .filter { it.isNotBlank() }
+                if (normCandArtist == normTargetArtist) {
+                    score += 30
+                } else if (targetArtists.any { normCandArtist.contains(it) || it.contains(normCandArtist) }) {
+                    score += 22
+                }
+            } else {
+                score += 10
+            }
+            return score
+        }
+
+        private fun normalizeSearchToken(raw: String): String {
+            return raw
+                .replace(Regex("""[（(【\[][^）)】\]]*[）)】\]]"""), "")
+                .replace(Regex("""[\s\-_·.,!?'"`~:：;；/\\]"""), "")
+                .lowercase()
+                .trim()
         }
     }
 }

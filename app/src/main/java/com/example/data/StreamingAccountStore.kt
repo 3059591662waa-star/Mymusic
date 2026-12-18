@@ -25,6 +25,9 @@ class StreamingAccountStore(private val context: Context) {
     private fun keySyncedAt(p: MusicPlatform) = longPreferencesKey("${p.name}_synced_at")
     private fun keyFavCount(p: MusicPlatform) = intPreferencesKey("${p.name}_fav_count")
     private fun keyExpired(p: MusicPlatform) = booleanPreferencesKey("${p.name}_expired")
+    private fun keyIsVip(p: MusicPlatform) = booleanPreferencesKey("${p.name}_is_vip")
+    private fun keyVipLevelLabel(p: MusicPlatform) = stringPreferencesKey("${p.name}_vip_level_label")
+    private fun keyVipCheckedAt(p: MusicPlatform) = longPreferencesKey("${p.name}_vip_checked_at")
 
     val sessions: Flow<Map<MusicPlatform, PlatformAccountSession>> =
         context.streamingAccountsDataStore.data.map { prefs ->
@@ -50,6 +53,9 @@ class StreamingAccountStore(private val context: Context) {
             prefs[keySyncedAt(p)] = session.lastSyncedAtMs
             prefs[keyFavCount(p)] = session.syncedFavoriteCount
             prefs[keyExpired(p)] = session.isSessionExpired
+            prefs[keyIsVip(p)] = session.isVip
+            prefs[keyVipLevelLabel(p)] = session.vipLevelLabel
+            prefs[keyVipCheckedAt(p)] = session.vipCheckedAtMs
         }
     }
 
@@ -67,6 +73,26 @@ class StreamingAccountStore(private val context: Context) {
         }
     }
 
+    suspend fun updateVipStatus(
+        platform: MusicPlatform,
+        isVip: Boolean,
+        vipLevelLabel: String,
+        displayName: String? = null,
+        avatarUrl: String? = null,
+    ) {
+        context.streamingAccountsDataStore.edit { prefs ->
+            prefs[keyIsVip(platform)] = isVip
+            prefs[keyVipLevelLabel(platform)] = vipLevelLabel
+            prefs[keyVipCheckedAt(platform)] = System.currentTimeMillis()
+            if (!displayName.isNullOrBlank()) {
+                prefs[keyName(platform)] = displayName
+            }
+            if (!avatarUrl.isNullOrBlank()) {
+                prefs[keyAvatar(platform)] = avatarUrl
+            }
+        }
+    }
+
     suspend fun clearSession(platform: MusicPlatform) {
         context.streamingAccountsDataStore.edit { prefs ->
             prefs[keyLoggedIn(platform)] = false
@@ -78,6 +104,9 @@ class StreamingAccountStore(private val context: Context) {
             prefs.remove(keySyncedAt(platform))
             prefs.remove(keyFavCount(platform))
             prefs.remove(keyExpired(platform))
+            prefs.remove(keyIsVip(platform))
+            prefs.remove(keyVipLevelLabel(platform))
+            prefs.remove(keyVipCheckedAt(platform))
         }
     }
 
@@ -93,6 +122,9 @@ class StreamingAccountStore(private val context: Context) {
             lastSyncedAtMs = prefs[keySyncedAt(p)] ?: 0L,
             syncedFavoriteCount = prefs[keyFavCount(p)] ?: 0,
             isSessionExpired = prefs[keyExpired(p)] ?: false,
+            isVip = prefs[keyIsVip(p)] ?: false,
+            vipLevelLabel = prefs[keyVipLevelLabel(p)] ?: "",
+            vipCheckedAtMs = prefs[keyVipCheckedAt(p)] ?: 0L,
         )
     }
 }

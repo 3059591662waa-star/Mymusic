@@ -149,6 +149,9 @@ interface DsfLyricsDao {
     @Query("DELETE FROM track_lyrics WHERE trackUri = :trackUri")
     suspend fun deleteLyrics(trackUri: String)
 
+    @Query("SELECT COALESCE(SUM(LENGTH(CAST(COALESCE(syncedLyricsLrc, '') AS BLOB)) + LENGTH(CAST(COALESCE(plainLyrics, '') AS BLOB))), 0) FROM track_lyrics")
+    suspend fun getTotalLyricsBytes(): Long
+
     @Query("DELETE FROM track_lyrics")
     suspend fun deleteAll()
 }

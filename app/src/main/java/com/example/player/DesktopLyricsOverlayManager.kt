@@ -36,6 +36,7 @@ class DesktopLyricsOverlayManager(
     private var topBarView: LinearLayout? = null
     private var lyricBlockView: LinearLayout? = null
     private var headerTextView: TextView? = null
+    private var lockButtonView: TextView? = null
     private var lyricTextView: TextView? = null
     private var translationTextView: TextView? = null
     private var unlockedBackground: GradientDrawable? = null
@@ -46,6 +47,7 @@ class DesktopLyricsOverlayManager(
     private var lastRenderedTranslation: String = ""
     private var lastRenderedHeader: String = ""
     private var currentLocked: Boolean = false
+    private var currentLyricColor: Int = DEFAULT_LYRIC_COLOR
     private var componentCallbacksRegistered: Boolean = false
 
     private val configCallbacks = object : ComponentCallbacks {
@@ -80,6 +82,7 @@ class DesktopLyricsOverlayManager(
         lines: List<LyricLine>,
         isInstrumental: Boolean,
         positionMs: Long,
+        lyricColorInt: Int = DEFAULT_LYRIC_COLOR,
     ) {
         if (!enabled || track == null || !canDrawOverlays()) {
             removeOverlay()
@@ -97,9 +100,12 @@ class DesktopLyricsOverlayManager(
             else -> "${track.title} - ${track.artist}" to ""
         }
 
-        ensureOverlayAttached(locked)
+        ensureOverlayAttached(locked, lyricColorInt)
         if (locked != currentLocked) {
             applyLockState(locked)
+        }
+        if (lyricColorInt != currentLyricColor) {
+            applyLyricColor(lyricColorInt)
         }
         if (headerText != lastRenderedHeader) {
             lastRenderedHeader = headerText
@@ -119,6 +125,20 @@ class DesktopLyricsOverlayManager(
                 }
             }
         }
+    }
+
+    private fun applyLyricColor(colorInt: Int) {
+        currentLyricColor = colorInt
+        lyricTextView?.setTextColor(colorInt)
+        translationTextView?.setTextColor(colorInt)
+        lockButtonView?.setTextColor(colorInt)
+        val borderColor = Color.argb(
+            0x78,
+            Color.red(colorInt),
+            Color.green(colorInt),
+            Color.blue(colorInt),
+        )
+        unlockedBackground?.setStroke(dp(1f), borderColor)
     }
 
     private fun dp(value: Float): Int {
@@ -219,15 +239,21 @@ class DesktopLyricsOverlayManager(
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun ensureOverlayAttached(initialLocked: Boolean) {
+    private fun ensureOverlayAttached(initialLocked: Boolean, initialColorInt: Int) {
         if (rootView != null || windowManager == null) return
         val dm = context.resources.displayMetrics
 
+        val initialBorderColor = Color.argb(
+            0x78,
+            Color.red(initialColorInt),
+            Color.green(initialColorInt),
+            Color.blue(initialColorInt),
+        )
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 18f, dm)
             setColor(Color.parseColor("#DC1B1420"))
-            setStroke(dp(1f), Color.parseColor("#78FFB6C1"))
+            setStroke(dp(1f), initialBorderColor)
         }
         unlockedBackground = bg
 
@@ -253,7 +279,7 @@ class DesktopLyricsOverlayManager(
 
         val lockView = TextView(context).apply {
             text = "锁定"
-            setTextColor(Color.parseColor("#FFFFB6C1"))
+            setTextColor(initialColorInt)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
@@ -288,7 +314,7 @@ class DesktopLyricsOverlayManager(
         }
 
         val mainLyricView = TextView(context).apply {
-            setTextColor(Color.parseColor("#FFFFB6C1"))
+            setTextColor(initialColorInt)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER_HORIZONTAL
@@ -298,7 +324,7 @@ class DesktopLyricsOverlayManager(
         }
 
         val transLyricView = TextView(context).apply {
-            setTextColor(Color.parseColor("#FFFFB6C1"))
+            setTextColor(initialColorInt)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER_HORIZONTAL
@@ -401,10 +427,12 @@ class DesktopLyricsOverlayManager(
             topBarView = topRow
             lyricBlockView = lyricBlock
             headerTextView = headerView
+            lockButtonView = lockView
             lyricTextView = mainLyricView
             translationTextView = transLyricView
             layoutParams = lp
             currentLocked = false
+            currentLyricColor = initialColorInt
             if (!componentCallbacksRegistered) {
                 runCatching {
                     context.applicationContext.registerComponentCallbacks(configCallbacks)
@@ -427,6 +455,7 @@ class DesktopLyricsOverlayManager(
         topBarView = null
         lyricBlockView = null
         headerTextView = null
+        lockButtonView = null
         lyricTextView = null
         translationTextView = null
         unlockedBackground = null
@@ -436,5 +465,9 @@ class DesktopLyricsOverlayManager(
         lastRenderedTranslation = ""
         lastRenderedHeader = ""
         runCatching { windowManager?.removeViewImmediate(view) }
+    }
+
+    companion object {
+        val DEFAULT_LYRIC_COLOR: Int = Color.parseColor("#FFFFB6C1")
     }
 }

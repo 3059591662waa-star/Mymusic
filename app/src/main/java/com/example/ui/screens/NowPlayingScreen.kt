@@ -5,14 +5,17 @@ import android.graphics.Shader
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -153,60 +156,60 @@ fun NowPlayingScreen(
 
     val deepBackdropColor = Color(0xFF1F1F23)
 
+    val topScrimAlpha by animateFloatAsState(
+        targetValue = if (showLyricsPane) 0.54f else 0.27f,
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "np_top_scrim",
+    )
+    val midScrimAlpha by animateFloatAsState(
+        targetValue = if (showLyricsPane) 0.62f else 0.18f,
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "np_mid_scrim",
+    )
+    val bottomScrimAlpha by animateFloatAsState(
+        targetValue = if (showLyricsPane) 0.72f else 0.54f,
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "np_bottom_scrim",
+    )
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(deepBackdropColor),
     ) {
-        // 1. 全屏底层氛围背景（磨砂模糊封面，自适应任意设备比例）
-        Crossfade(
-            targetState = showLyricsPane,
-            animationSpec = tween(durationMillis = 320),
-            label = "backdrop_transition",
-        ) { isLyrics ->
-            Box(modifier = Modifier.fillMaxSize()) {
-                ArtworkImageLayer(
-                    artworkPath = track.artworkPath,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .then(
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                Modifier.graphicsLayer {
-                                    renderEffect = RenderEffect.createBlurEffect(
-                                        90f,
-                                        90f,
-                                        Shader.TileMode.CLAMP,
-                                    ).asComposeRenderEffect()
-                                }
-                            } else {
-                                Modifier.blur(32.dp)
-                            },
+        // 1. 全屏底层氛围背景（单层模糊，仅平滑过渡遮罩透明度避免双重模糊卡顿）
+        ArtworkImageLayer(
+            artworkPath = track.artworkPath,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        Modifier.graphicsLayer {
+                            renderEffect = RenderEffect.createBlurEffect(
+                                90f,
+                                90f,
+                                Shader.TileMode.CLAMP,
+                            ).asComposeRenderEffect()
+                        }
+                    } else {
+                        Modifier.blur(32.dp)
+                    },
+                ),
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0xFF141418).copy(alpha = topScrimAlpha),
+                            Color(0xFF141418).copy(alpha = midScrimAlpha),
+                            Color(0xFF141418).copy(alpha = bottomScrimAlpha),
                         ),
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = if (isLyrics) {
-                                    listOf(
-                                        Color(0x8818181B),
-                                        Color(0x9E18181B),
-                                        Color(0xB818181B),
-                                    )
-                                } else {
-                                    listOf(
-                                        Color(0x45000000),
-                                        Color(0x2E000000),
-                                        Color(0x88000000),
-                                    )
-                                },
-                            ),
-                        ),
-                )
-            }
-        }
+                    ),
+                ),
+        )
 
         // 2. 前景内容层
         Column(
@@ -238,16 +241,21 @@ fun NowPlayingScreen(
                     )
                 }
 
-                if (showLyricsPane) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showLyricsPane,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 56.dp),
+                    enter = fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                        slideInVertically(tween(220, easing = FastOutSlowInEasing)) { -it / 4 },
+                    exit = fadeOut(tween(150)),
+                ) {
                     Column(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(horizontal = 56.dp)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = { showLyricsPane = false },
-                            ),
+                        modifier = Modifier.clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { showLyricsPane = false },
+                        ),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
@@ -285,7 +293,8 @@ fun NowPlayingScreen(
                     targetState = showLyricsPane,
                     modifier = Modifier.align(Alignment.CenterEnd),
                     transitionSpec = {
-                        fadeIn(tween(200)).togetherWith(fadeOut(tween(160)))
+                        (fadeIn(tween(200)) togetherWith fadeOut(tween(160)))
+                            .using(SizeTransform(clip = false))
                     },
                     label = "now_playing_top_actions",
                 ) { isLyrics ->
@@ -369,8 +378,13 @@ fun NowPlayingScreen(
                     .weight(1f)
                     .fillMaxWidth(),
                 transitionSpec = {
-                    (fadeIn(tween(260)) + scaleIn(initialScale = 0.97f, animationSpec = tween(260)))
-                        .togetherWith(fadeOut(tween(200)) + scaleOut(targetScale = 0.97f, animationSpec = tween(200)))
+                    ((fadeIn(tween(260, easing = FastOutSlowInEasing)) +
+                        scaleIn(initialScale = 0.97f, animationSpec = tween(260, easing = FastOutSlowInEasing)))
+                        .togetherWith(
+                            fadeOut(tween(180)) +
+                                scaleOut(targetScale = 0.97f, animationSpec = tween(180)),
+                        ))
+                        .using(SizeTransform(clip = false))
                 },
                 label = "cover_lyrics_switch",
             ) { isLyrics ->
@@ -819,6 +833,12 @@ private fun CenteredImmersiveLyricsView(
                                 text = "纯音乐",
                                 style = MaterialTheme.typography.headlineSmall,
                                 color = BlushPink,
+                            )
+                            Text(
+                                text = "此歌曲为没有填词的纯音乐，请您欣赏",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White.copy(alpha = 0.68f),
+                                textAlign = TextAlign.Center,
                             )
                         }
                     }
