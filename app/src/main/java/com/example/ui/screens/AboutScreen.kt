@@ -746,7 +746,6 @@ fun AboutScreen(
     }
 
     if (showContactDialog) {
-        val qqUrl = "https://qm.qq.com/q/kR4dhQiTgk"
         AlertDialog(
             onDismissRequest = { showContactDialog = false },
             shape = RectangleShape,
@@ -788,38 +787,6 @@ fun AboutScreen(
                     ) {
                         Text(
                             text = "Github项目:Mymusic",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = BlushPink,
-                            modifier = Modifier.padding(10.dp),
-                        )
-                    }
-                    Text(
-                        text = "其他社交平台：",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Surface(
-                        onClick = {
-                            showContactDialog = false
-                            val opened = runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(qqUrl)))
-                            }.isSuccess
-                            if (!opened) {
-                                clipboard.setText(AnnotatedString("3059591662"))
-                                Toast.makeText(context, "已复制 QQ 号：3059591662", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        shape = RectangleShape,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        border = BorderStroke(1.dp, BlushPink.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .minimumInteractiveComponentSize()
-                            .testTag("about_contact_qq_row"),
-                    ) {
-                        Text(
-                            text = "QQ账号:3059591662",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = BlushPink,

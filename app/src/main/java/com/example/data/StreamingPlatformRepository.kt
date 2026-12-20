@@ -11,6 +11,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -161,13 +162,9 @@ class StreamingPlatformRepository(
                 }
 
                 MusicPlatform.QQ_MUSIC -> {
-                    uid = extractCookieValue(cookie, "uin")
-                        ?: extractCookieValue(cookie, "p_uin")
-                        ?: extractCookieValue(cookie, "wxuin")
-                        ?: ""
-                    uid = uid.removePrefix("o").trimStart('0').ifBlank { uid }
-                    displayName = if (uid.isNotBlank()) "QQ用户 ($uid)" else "QQ音乐会员"
-                    if (uid.isNotBlank() && uid.all { it.isDigit() }) {
+                    uid = extractQqUin(cookie)
+                    displayName = if (uid.isNotBlank() && uid != "0") "QQ用户 ($uid)" else "QQ音乐用户"
+                    if (uid.isNotBlank() && uid.all { it.isDigit() } && uid != "0") {
                         avatarUrl = "https://q1.qlogo.cn/g?b=qq&nk=$uid&s=100"
                     }
                 }
@@ -282,46 +279,113 @@ class StreamingPlatformRepository(
                 }
 
                 MusicPlatform.QQ_MUSIC -> {
-                    val uin = session.accountUid.ifBlank {
-                        extractCookieValue(token, "uin")?.removePrefix("o")?.trimStart('0').orEmpty()
+                    val uin = extractQqUin(token, session.accountUid).ifBlank { "0" }
+                    val qmKey = extractQqKey(token)
+                    val gtk = computeQqGtk(token)
+                    val loginType = if (
+                        extractCookieValue(token, "wxuin") != null ||
+                        extractCookieValue(token, "wxopenid") != null
+                    ) {
+                        1
+                    } else {
+                        2
                     }
-                    val bodyJson = """
-                        {
-                          "vip": {
-                            "module": "music.vip.VipInfoServer",
-                            "method": "GetVipInfo",
-                            "param": { "uin": "$uin" }
-                          },
-                          "user": {
-                            "module": "music.UserInfo.UserInfoServer",
-                            "method": "GetUserCenterInfo",
-                            "param": { "uin": "$uin" }
-                          },
-                          "comm": { "uin": "$uin", "format": "json", "ct": 24, "cv": 0 }
+                    val uinNum = uin.toLongOrNull() ?: 0L
+                    val bodyObj = JSONObject().apply {
+                        put(
+                            "vip",
+                            JSONObject().apply {
+                                put("module", "music.vip.VipInfoServer")
+                                put("method", "GetVipInfo")
+                                put("param", JSONObject().apply { put("uin", uin) })
+                            },
+                        )
+                        put(
+                            "vipCenter",
+                            JSONObject().apply {
+                                put("module", "VipCenter.VipInfoServer")
+                                put("method", "GetVipInfo")
+                                put("param", JSONObject())
+                            },
+                        )
+                        put(
+                            "user",
+                            JSONObject().apply {
+                                put("module", "music.UserInfo.UserInfoServer")
+                                put("method", "GetUserCenterInfo")
+                                put("param", JSONObject().apply { put("uin", uin) })
+                            },
+                        )
+                        if (uinNum > 0L) {
+                            put(
+                                "base",
+                                JSONObject().apply {
+                                    put("module", "userInfo.BaseUserInfoServer")
+                                    put("method", "get_user_baseinfo_v2")
+                                    put(
+                                        "param",
+                                        JSONObject().apply {
+                                            put("vec_uin", JSONArray().apply { put(uin) })
+                                        },
+                                    )
+                                },
+                            )
                         }
-                    """.trimIndent()
+                        put(
+                            "comm",
+                            JSONObject().apply {
+                                put("uin", uin)
+                                put("g_tk", gtk)
+                                if (qmKey.isNotBlank()) put("authst", qmKey)
+                                put("tmeLoginType", loginType)
+                                put("format", "json")
+                                put("ct", 24)
+                                put("cv", 0)
+                            },
+                        )
+                    }
                     val musicuReq = Request.Builder()
-                        .url("https://u.y.qq.com/cgi-bin/musicu.fcg")
-                        .post(bodyJson.toRequestBody("application/json".toMediaType()))
+                        .url("https://u.y.qq.com/cgi-bin/musicu.fcg?_=${System.currentTimeMillis()}&g_tk=$gtk")
+                        .post(bodyObj.toString().toRequestBody("application/json".toMediaType()))
                         .header("Cookie", token)
+                        .header("Origin", "https://y.qq.com")
                         .header("Referer", "https://y.qq.com/")
                         .header("User-Agent", DESKTOP_UA)
                         .build()
                     val (mCode, mJson) = executeJsonWithStatus(musicuReq)
 
                     val portalReq = Request.Builder()
-                        .url("https://c.y.qq.com/portal/fcgi-bin/fcg_get_user_vipinfo.fcg?format=json&inCharset=utf8&outCharset=utf-8")
+                        .url(
+                            "https://c.y.qq.com/portal/fcgi-bin/fcg_get_user_vipinfo.fcg" +
+                                "?g_tk=$gtk&loginUin=$uin&hostUin=0&format=json" +
+                                "&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0",
+                        )
                         .header("Cookie", token)
                         .header("Referer", "https://y.qq.com/")
                         .header("User-Agent", DESKTOP_UA)
                         .build()
                     val (pCode, pJson) = executeJsonWithStatus(portalReq)
 
-                    if (mCode in 200..299 || pCode in 200..299) {
-                        fetchedAny = mJson != null || pJson != null
-                        val (parsedVip, parsedNick) = parseQqVipInfo(mJson, pJson)
+                    val homepageReq = Request.Builder()
+                        .url(
+                            "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg" +
+                                "?cid=205360838&userid=$uin&reqfrom=1&format=json&g_tk=$gtk&loginUin=$uin",
+                        )
+                        .header("Cookie", token)
+                        .header("Referer", "https://y.qq.com/")
+                        .header("User-Agent", DESKTOP_UA)
+                        .build()
+                    val (hCode, hJson) = executeJsonWithStatus(homepageReq)
+
+                    if (mCode in 200..299 || pCode in 200..299 || hCode in 200..299) {
+                        fetchedAny = mJson != null || pJson != null || hJson != null
+                        val (parsedVip, parsedNick) = parseQqVipInfo(mJson, pJson, hJson)
                         vipInfo = parsedVip
                         updatedName = parsedNick
+                        updatedAvatar = hJson?.optJSONObject("data")?.optJSONObject("creator")
+                            ?.optString("headpic")
+                            ?.replace("http://", "https://")
+                            ?.ifBlank { null }
                     }
                 }
 
@@ -468,14 +532,14 @@ class StreamingPlatformRepository(
             }
 
             MusicPlatform.QQ_MUSIC -> {
-                val uin = session.accountUid.ifBlank {
-                    extractCookieValue(token, "uin")?.removePrefix("o")?.trimStart('0').orEmpty()
-                }
-                val hasKey = listOf("qqmusic_key", "qm_keyst", "p_skey", "psrf_qqaccess_token", "wxuin")
-                    .any { extractCookieValue(token, it) != null }
+                val uin = extractQqUin(token, session.accountUid)
+                val hasKey = extractQqKey(token).isNotBlank() ||
+                    listOf("qqmusic_key", "qm_keyst", "musickey", "p_skey", "psrf_qqaccess_token", "wxuin", "euin")
+                        .any { extractCookieValue(token, it) != null }
                 if (uin.isBlank() || !hasKey) return false
+                val gtk = computeQqGtk(token)
                 val req = Request.Builder()
-                    .url("https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=$uin&size=1&format=json")
+                    .url("https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=$uin&size=1&format=json&g_tk=$gtk")
                     .header("Cookie", token)
                     .header("Referer", "https://y.qq.com/")
                     .header("User-Agent", DESKTOP_UA)
@@ -564,6 +628,409 @@ class StreamingPlatformRepository(
 
     suspend fun removePlatformFavorite(idKey: String) = withContext(Dispatchers.IO) {
         platformFavoriteDao.deleteById(idKey)
+    }
+
+    suspend fun syncTrackLikeToPlatform(
+        item: OnlineTrackItem,
+        like: Boolean,
+    ): PlatformLikeSyncResult = withContext(Dispatchers.IO) {
+        val session = accountStore.getSession(item.platform)
+        if (!session.isLoggedIn || session.isSessionExpired) {
+            return@withContext PlatformLikeSyncResult(
+                status = PlatformLikeSyncStatus.NOT_LOGGED_IN,
+                message = "${item.platform.displayName}未登录",
+            )
+        }
+        val token = session.authCookieOrToken.trim()
+        if (token.isBlank()) {
+            return@withContext PlatformLikeSyncResult(
+                status = PlatformLikeSyncStatus.NOT_LOGGED_IN,
+                message = "${item.platform.displayName}凭证为空",
+            )
+        }
+
+        val synced = runCatching {
+            when (item.platform) {
+                MusicPlatform.NETEASE -> syncNeteaseLike(item.id, like, session)
+                MusicPlatform.QQ_MUSIC -> syncQqLike(item.id, like, session)
+                MusicPlatform.KUGOU -> syncKugouLike(item, like, token)
+                MusicPlatform.SODA -> syncLibresodaLike(item.id, like, session)
+                MusicPlatform.APPLE_MUSIC -> syncAppleMusicLike(item.id, like, session)
+            }
+        }.getOrDefault(false)
+
+        if (synced) {
+            PlatformLikeSyncResult(
+                status = PlatformLikeSyncStatus.SYNCED,
+                message = if (like) {
+                    "已收藏「${item.title}」到${item.platform.displayName}「我喜欢的音乐」"
+                } else {
+                    "已从${item.platform.displayName}「我喜欢的音乐」移除「${item.title}」"
+                },
+            )
+        } else {
+            PlatformLikeSyncResult(
+                status = PlatformLikeSyncStatus.FAILED,
+                message = if (like) {
+                    "已保存在本地「我喜欢的音乐」，${item.platform.displayName}远端同步未生效"
+                } else {
+                    "已从本地取消收藏，${item.platform.displayName}远端移除未生效"
+                },
+            )
+        }
+    }
+
+    private fun syncNeteaseLike(
+        songId: String,
+        like: Boolean,
+        session: PlatformAccountSession,
+    ): Boolean {
+        val cookie = session.authCookieOrToken
+        val csrf = extractCookieValue(cookie, "__csrf").orEmpty()
+        val csrfQuery = if (csrf.isNotBlank()) "&csrf_token=$csrf" else ""
+
+        val likeReq = Request.Builder()
+            .url("https://music.163.com/api/song/like?trackId=$songId&like=$like$csrfQuery")
+            .post("".toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+            .header("Cookie", cookie)
+            .header("Origin", "https://music.163.com")
+            .header("Referer", "https://music.163.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+        val (likeCode, likeJson) = executeJsonWithStatus(likeReq)
+        if (likeCode in 200..299 && likeJson?.optInt("code", -1) == 200) {
+            return true
+        }
+
+        val uid = session.accountUid.ifBlank {
+            extractCookieValue(cookie, "MUSIC_U")?.takeIf { it.isNotBlank() }?.let {
+                val accReq = Request.Builder()
+                    .url("https://music.163.com/api/w/nuser/account/get")
+                    .header("Cookie", cookie)
+                    .header("Referer", "https://music.163.com/")
+                    .header("User-Agent", DESKTOP_UA)
+                    .build()
+                executeJson(accReq)?.optJSONObject("profile")?.optLong("userId", 0L)
+                    ?.takeIf { id -> id > 0L }?.toString().orEmpty()
+            }.orEmpty()
+        }
+        if (uid.isNotBlank()) {
+            val plReq = Request.Builder()
+                .url("https://music.163.com/api/user/playlist?uid=$uid&limit=10&offset=0")
+                .header("Cookie", cookie)
+                .header("Referer", "https://music.163.com/")
+                .header("User-Agent", DESKTOP_UA)
+                .build()
+            val playlists = executeJson(plReq)?.optJSONArray("playlist")
+            var likedPid: String? = null
+            if (playlists != null && playlists.length() > 0) {
+                for (i in 0 until playlists.length()) {
+                    val obj = playlists.optJSONObject(i) ?: continue
+                    val spType = obj.optInt("specialType", 0)
+                    val name = obj.optString("name")
+                    if (spType == 5 || name.contains("喜欢的音乐")) {
+                        likedPid = obj.optLong("id", 0L).takeIf { it > 0L }?.toString()
+                        if (likedPid != null) break
+                    }
+                }
+                if (likedPid == null) {
+                    likedPid = playlists.optJSONObject(0)?.optLong("id", 0L)?.takeIf { it > 0L }?.toString()
+                }
+            }
+            if (!likedPid.isNullOrBlank()) {
+                val op = if (like) "add" else "del"
+                val tracksForm = FormBody.Builder()
+                    .add("op", op)
+                    .add("pid", likedPid)
+                    .add("tracks", songId)
+                    .build()
+                val tracksReq = Request.Builder()
+                    .url("https://music.163.com/api/playlist/tracks?op=$op&pid=$likedPid&tracks=$songId$csrfQuery")
+                    .post(tracksForm)
+                    .header("Cookie", cookie)
+                    .header("Origin", "https://music.163.com")
+                    .header("Referer", "https://music.163.com/")
+                    .header("User-Agent", DESKTOP_UA)
+                    .build()
+                val (tCode, tJson) = executeJsonWithStatus(tracksReq)
+                if (tCode in 200..299 && (tJson?.optInt("code", -1) == 200 || tJson?.optInt("code", -1) == 502)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun resolveQqLikedDirId(uin: String, cookie: String, gtk: Int): Int {
+        if (uin.isBlank() || uin == "0") return 201
+        val req = Request.Builder()
+            .url("https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=$uin&size=20&format=json&g_tk=$gtk")
+            .header("Cookie", cookie)
+            .header("Referer", "https://y.qq.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+        val dissList = executeJson(req)?.optJSONObject("data")?.optJSONArray("disslist") ?: return 201
+        for (i in 0 until dissList.length()) {
+            val obj = dissList.optJSONObject(i) ?: continue
+            val dirId = obj.optInt("dirid", 0)
+            val name = obj.optString("diss_name")
+            if (dirId == 201 || name == "我喜欢" || name.contains("我喜欢")) {
+                if (dirId > 0) return dirId
+            }
+        }
+        return 201
+    }
+
+    private fun syncQqLike(
+        songMid: String,
+        like: Boolean,
+        session: PlatformAccountSession,
+    ): Boolean {
+        val cookie = session.authCookieOrToken
+        val uin = extractQqUin(cookie, session.accountUid).ifBlank { "0" }
+        val qmKey = extractQqKey(cookie)
+        val gtk = computeQqGtk(cookie)
+        val dirId = resolveQqLikedDirId(uin, cookie, gtk)
+        val loginType = if (
+            extractCookieValue(cookie, "wxuin") != null ||
+            extractCookieValue(cookie, "wxopenid") != null
+        ) {
+            1
+        } else {
+            2
+        }
+
+        val method = if (like) "AddSongToDiss" else "DelSongFromDiss"
+        val musicuBody = JSONObject().apply {
+            put(
+                "req_0",
+                JSONObject().apply {
+                    put("module", "music.musicasset.PlaylistBaseWrite")
+                    put("method", method)
+                    put(
+                        "param",
+                        JSONObject().apply {
+                            put("dirId", dirId)
+                            put(
+                                "v_songInfo",
+                                JSONArray().apply {
+                                    put(
+                                        JSONObject().apply {
+                                            put("songMid", songMid)
+                                            put("songType", 0)
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+            put(
+                "comm",
+                JSONObject().apply {
+                    put("uin", uin)
+                    put("g_tk", gtk)
+                    if (qmKey.isNotBlank()) put("authst", qmKey)
+                    put("tmeLoginType", loginType)
+                    put("format", "json")
+                    put("ct", 24)
+                    put("cv", 0)
+                },
+            )
+        }.toString()
+        val musicuReq = Request.Builder()
+            .url("https://u.y.qq.com/cgi-bin/musicu.fcg?_=${System.currentTimeMillis()}&g_tk=$gtk")
+            .post(musicuBody.toRequestBody("application/json".toMediaType()))
+            .header("Cookie", cookie)
+            .header("Origin", "https://y.qq.com")
+            .header("Referer", "https://y.qq.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+        val (mCode, mJson) = executeJsonWithStatus(musicuReq)
+        val req0Code = mJson?.optJSONObject("req_0")?.optInt("code", -1) ?: -1
+        if (mCode in 200..299 && req0Code == 0) {
+            return true
+        }
+
+        if (like) {
+            val form = FormBody.Builder()
+                .add("loginUin", uin)
+                .add("hostUin", "0")
+                .add("format", "json")
+                .add("inCharset", "utf8")
+                .add("outCharset", "utf-8")
+                .add("notice", "0")
+                .add("platform", "yqq.post")
+                .add("needNewCode", "0")
+                .add("uin", uin)
+                .add("midlist", songMid)
+                .add("typelist", "13")
+                .add("dirid", dirId.toString())
+                .add("formsender", "4")
+                .add("source", "153")
+                .add("r2", "0")
+                .add("r3", "1")
+                .add("utf8", "1")
+                .add("g_tk", gtk.toString())
+                .build()
+            val addReq = Request.Builder()
+                .url("https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg?g_tk=$gtk")
+                .post(form)
+                .header("Cookie", cookie)
+                .header("Origin", "https://y.qq.com")
+                .header("Referer", "https://y.qq.com/")
+                .header("User-Agent", DESKTOP_UA)
+                .build()
+            val (aCode, aJson) = executeJsonWithStatus(addReq)
+            val code = aJson?.optInt("code", -1) ?: -1
+            return aCode in 200..299 && (code == 0 || code == 2)
+        } else {
+            val form = FormBody.Builder()
+                .add("loginUin", uin)
+                .add("hostUin", "0")
+                .add("format", "json")
+                .add("inCharset", "utf8")
+                .add("outCharset", "utf-8")
+                .add("notice", "0")
+                .add("platform", "yqq.post")
+                .add("needNewCode", "0")
+                .add("uin", uin)
+                .add("dirid", dirId.toString())
+                .add("ids", songMid)
+                .add("types", "13")
+                .add("formsender", "4")
+                .add("source", "153")
+                .add("g_tk", gtk.toString())
+                .build()
+            val delReq = Request.Builder()
+                .url("https://c.y.qq.com/qzone/fcg-bin/fcg_music_delbatchsong.fcg?g_tk=$gtk")
+                .post(form)
+                .header("Cookie", cookie)
+                .header("Origin", "https://y.qq.com")
+                .header("Referer", "https://y.qq.com/")
+                .header("User-Agent", DESKTOP_UA)
+                .build()
+            val (dCode, dJson) = executeJsonWithStatus(delReq)
+            return dCode in 200..299 && dJson?.optInt("code", -1) == 0
+        }
+    }
+
+    private fun syncKugouLike(
+        item: OnlineTrackItem,
+        like: Boolean,
+        cookie: String,
+    ): Boolean {
+        val action = if (like) "add" else "del"
+        val jsonBody = JSONObject().apply {
+            put("hash", item.id)
+            put("name", "${item.artist} - ${item.title}")
+        }.toString()
+        val gwReq = Request.Builder()
+            .url("https://gateway.kugou.com/v1/favorite/$action")
+            .post(jsonBody.toRequestBody("application/json".toMediaType()))
+            .header("Cookie", cookie)
+            .header("Referer", "https://www.kugou.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+        val (gCode, gJson) = executeJsonWithStatus(gwReq)
+        if (gCode in 200..299 && gJson != null && gJson.optInt("status", 0) == 1) {
+            return true
+        }
+        val legacyForm = FormBody.Builder()
+            .add("hash", item.id)
+            .add("name", "${item.artist} - ${item.title}")
+            .build()
+        val legacyReq = Request.Builder()
+            .url("https://wwwapi.kugou.com/yy/index.php?r=favorite/$action")
+            .post(legacyForm)
+            .header("Cookie", cookie)
+            .header("Referer", "https://www.kugou.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+        val (lCode, lJson) = executeJsonWithStatus(legacyReq)
+        return lCode in 200..299 && lJson != null && (lJson.optInt("status", 0) == 1 || lJson.optInt("err_code", -1) == 0)
+    }
+
+    private fun syncLibresodaLike(
+        trackId: String,
+        like: Boolean,
+        session: PlatformAccountSession,
+    ): Boolean {
+        val base = session.refreshToken.trimEnd('/')
+        if (!base.startsWith("http")) return false
+        val cookie = session.authCookieOrToken
+        val payload = JSONObject().apply {
+            put("id", trackId)
+            put("track_id", trackId)
+            put("like", like)
+        }.toString()
+        val endpoints = listOf(
+            "$base/api/track/like",
+            "$base/luna/pc/track/like",
+            "$base/api/favorite",
+        )
+        for (ep in endpoints) {
+            val req = Request.Builder()
+                .url(ep)
+                .post(payload.toRequestBody("application/json".toMediaType()))
+                .header("Cookie", cookie)
+                .header("Authorization", "Bearer $cookie")
+                .header("User-Agent", DESKTOP_UA)
+                .build()
+            val (code, json) = executeJsonWithStatus(req)
+            if (code in 200..299 && (json == null || json.optInt("code", 0) == 0 || json.optBoolean("ok", false))) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun syncAppleMusicLike(
+        songId: String,
+        like: Boolean,
+        session: PlatformAccountSession,
+    ): Boolean {
+        var devTok = effectiveAppleDeveloperToken(session)
+        if (devTok.isBlank()) {
+            devTok = fetchAppleWebDeveloperToken(forceRefresh = true)
+        }
+        if (devTok.isBlank() || session.authCookieOrToken.isBlank()) return false
+        val userToken = session.authCookieOrToken
+        var ok = false
+        if (like) {
+            val addReq = Request.Builder()
+                .url("https://api.music.apple.com/v1/me/library?ids[songs]=$songId")
+                .post("".toRequestBody("application/json".toMediaType()))
+                .header("Authorization", "Bearer $devTok")
+                .header("Music-User-Token", userToken)
+                .header("Origin", "https://music.apple.com")
+                .build()
+            val addCode = runCatching { httpClient.newCall(addReq).execute().use { it.code } }.getOrDefault(-1)
+            if (addCode in 200..299) ok = true
+
+            val ratingBody = """{"type":"rating","attributes":{"value":1}}"""
+            val rateReq = Request.Builder()
+                .url("https://api.music.apple.com/v1/me/ratings/songs/$songId")
+                .put(ratingBody.toRequestBody("application/json".toMediaType()))
+                .header("Authorization", "Bearer $devTok")
+                .header("Music-User-Token", userToken)
+                .header("Origin", "https://music.apple.com")
+                .build()
+            val rateCode = runCatching { httpClient.newCall(rateReq).execute().use { it.code } }.getOrDefault(-1)
+            if (rateCode in 200..299) ok = true
+        } else {
+            val delRateReq = Request.Builder()
+                .url("https://api.music.apple.com/v1/me/ratings/songs/$songId")
+                .delete()
+                .header("Authorization", "Bearer $devTok")
+                .header("Music-User-Token", userToken)
+                .header("Origin", "https://music.apple.com")
+                .build()
+            val delCode = runCatching { httpClient.newCall(delRateReq).execute().use { it.code } }.getOrDefault(-1)
+            if (delCode in 200..299) ok = true
+        }
+        return ok
     }
 
     /**
@@ -2466,10 +2933,11 @@ class StreamingPlatformRepository(
     }
 
     private fun fetchQqUserPlaylists(session: PlatformAccountSession): List<PlatformQuickPlaylist> {
-        val uin = session.accountUid
-        if (uin.isBlank()) return emptyList()
+        val uin = extractQqUin(session.authCookieOrToken, session.accountUid)
+        if (uin.isBlank() || uin == "0") return emptyList()
+        val gtk = computeQqGtk(session.authCookieOrToken)
         val req = Request.Builder()
-            .url("https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=$uin&size=15&format=json")
+            .url("https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin=$uin&size=20&format=json&g_tk=$gtk")
             .header("Cookie", session.authCookieOrToken)
             .header("Referer", "https://y.qq.com/")
             .header("User-Agent", DESKTOP_UA)
@@ -3313,48 +3781,185 @@ class StreamingPlatformRepository(
             }
         }
 
+        fun extractQqUin(cookieHeader: String, fallbackUid: String = ""): String {
+            val raw = listOf("uin", "p_uin", "wxuin", "o_uin", "luin")
+                .firstNotNullOfOrNull { extractCookieValue(cookieHeader, it) }
+                ?: fallbackUid
+            val trimmed = raw.trim()
+            if (trimmed.isBlank()) return ""
+            val noPrefix = if (trimmed.startsWith("o") && trimmed.drop(1).all { it.isDigit() }) {
+                trimmed.drop(1).trimStart('0').ifBlank { "0" }
+            } else if (trimmed.all { it.isDigit() }) {
+                trimmed.trimStart('0').ifBlank { "0" }
+            } else {
+                trimmed
+            }
+            return noPrefix
+        }
+
+        fun extractQqKey(cookieHeader: String): String {
+            return listOf("qqmusic_key", "qm_keyst", "musickey", "p_skey", "skey", "psrf_qqaccess_token")
+                .firstNotNullOfOrNull { extractCookieValue(cookieHeader, it) }
+                .orEmpty()
+        }
+
+        fun computeQqGtk(cookieHeader: String): Int {
+            val key = extractQqKey(cookieHeader)
+            if (key.isBlank()) return 5381
+            var hash = 5381
+            for (ch in key) {
+                hash += (hash shl 5) + ch.code
+            }
+            return hash and 0x7fffffff
+        }
+
+        private fun readIntOrBoolFlag(obj: JSONObject?, key: String): Int {
+            if (obj == null || !obj.has(key) || obj.isNull(key)) return 0
+            val raw = obj.opt(key) ?: return 0
+            return when (raw) {
+                is Boolean -> if (raw) 1 else 0
+                is Number -> raw.toInt()
+                is String -> when (raw.trim().lowercase()) {
+                    "true", "yes", "y" -> 1
+                    "false", "no", "n", "" -> 0
+                    else -> raw.trim().toIntOrNull() ?: 0
+                }
+                else -> 0
+            }
+        }
+
         fun parseQqVipInfo(
             musicuJson: JSONObject?,
             portalJson: JSONObject?,
+            homepageJson: JSONObject? = null,
         ): Pair<PlatformVipInfo, String?> {
             val vipData = musicuJson?.optJSONObject("vip")?.optJSONObject("data")
+            val vipCenterData = musicuJson?.optJSONObject("vipCenter")?.optJSONObject("data")
             val userData = musicuJson?.optJSONObject("user")?.optJSONObject("data")
+            val baseData = musicuJson?.optJSONObject("base")?.optJSONObject("data")
+            val baseMap = baseData?.optJSONObject("map_userinfo")
+            val firstBaseUser = baseMap?.keys()?.asSequence()?.firstOrNull()?.let { baseMap.optJSONObject(it) }
             val portalData = portalJson?.optJSONObject("data") ?: portalJson
+            val creatorData = homepageJson?.optJSONObject("data")?.optJSONObject("creator")
 
-            val nickname = userData?.optString("nickname")?.ifBlank { null }
-                ?: userData?.optString("nick")?.ifBlank { null }
-                ?: portalData?.optString("nick")?.ifBlank { null }
-                ?: portalData?.optString("nickname")?.ifBlank { null }
+            val objectsToScan = buildList {
+                vipData?.let {
+                    add(it)
+                    it.optJSONObject("vipinfo")?.let(::add)
+                    it.optJSONObject("vip_info")?.let(::add)
+                    it.optJSONObject("vip")?.let(::add)
+                }
+                vipCenterData?.let {
+                    add(it)
+                    it.optJSONObject("vipinfo")?.let(::add)
+                    it.optJSONObject("vip_info")?.let(::add)
+                }
+                userData?.let {
+                    add(it)
+                    it.optJSONObject("vipinfo")?.let(::add)
+                    it.optJSONObject("vip_info")?.let(::add)
+                    it.optJSONObject("vip")?.let(::add)
+                    it.optJSONObject("base")?.let(::add)
+                }
+                baseData?.let {
+                    add(it)
+                    it.optJSONObject("vipinfo")?.let(::add)
+                    it.optJSONObject("vip_info")?.let(::add)
+                    it.optJSONObject("vip")?.let(::add)
+                }
+                firstBaseUser?.let {
+                    add(it)
+                    it.optJSONObject("vipinfo")?.let(::add)
+                    it.optJSONObject("vip_info")?.let(::add)
+                    it.optJSONObject("vip")?.let(::add)
+                }
+                portalData?.let {
+                    add(it)
+                    it.optJSONObject("vipinfo")?.let(::add)
+                    it.optJSONObject("vip_info")?.let(::add)
+                    it.optJSONObject("vip")?.let(::add)
+                    it.optJSONObject("userInfo")?.let(::add)
+                }
+                creatorData?.let {
+                    add(it)
+                    it.optJSONObject("vipinfo")?.let(::add)
+                    it.optJSONObject("vip_info")?.let(::add)
+                }
+            }
 
-            val svipFlag = maxOf(
-                vipData?.optInt("is_svip", 0) ?: 0,
-                vipData?.optInt("svip_flag", 0) ?: 0,
-                vipData?.optInt("supergreen", 0) ?: 0,
-                portalData?.optInt("is_svip", 0) ?: 0,
-                portalData?.optInt("svip", 0) ?: 0,
-                portalData?.optInt("supergreen", 0) ?: 0,
+            val nickname = listOfNotNull(
+                userData?.optString("nickname")?.ifBlank { null },
+                userData?.optString("nick")?.ifBlank { null },
+                firstBaseUser?.optString("nick")?.ifBlank { null },
+                baseData?.optString("nick")?.ifBlank { null },
+                baseData?.optString("nickname")?.ifBlank { null },
+                portalData?.optString("nick")?.ifBlank { null },
+                portalData?.optString("nickname")?.ifBlank { null },
+                portalData?.optJSONObject("userInfo")?.optString("nick")?.ifBlank { null },
+                creatorData?.optString("nick")?.ifBlank { null },
+            ).firstOrNull()
+
+            var svipFlag = 0
+            var greenFlag = 0
+            var musicPackFlag = 0
+            var vipLevel = 0
+
+            val svipKeys = listOf(
+                "is_svip", "svip", "svip_flag", "supergreen", "supergreenvip",
+                "super_green", "big_vip", "is_big_vip", "svip_level", "supergreen_level",
             )
-            val greenFlag = maxOf(
-                vipData?.optInt("is_vip", 0) ?: 0,
-                vipData?.optInt("vip_flag", 0) ?: 0,
-                vipData?.optInt("greenvip", 0) ?: 0,
-                vipData?.optInt("green_vip", 0) ?: 0,
-                portalData?.optInt("greenvip", 0) ?: 0,
-                portalData?.optInt("vip", 0) ?: 0,
-                portalData?.optInt("vipflag", 0) ?: 0,
+            val greenKeys = listOf(
+                "is_vip", "vip_flag", "greenvip", "green_vip", "green",
+                "vip", "vipflag", "year_vip", "luxury_vip", "green_level",
             )
-            val musicPackFlag = maxOf(
-                vipData?.optInt("music_pack", 0) ?: 0,
-                vipData?.optInt("pay_music", 0) ?: 0,
-                portalData?.optInt("musicpack", 0) ?: 0,
-                portalData?.optInt("paymusicvip", 0) ?: 0,
+            val musicPackKeys = listOf(
+                "music_pack", "pay_music", "musicpack", "paymusicvip", "paymusic", "paid_music", "listen_vip",
             )
-            val vipLevel = maxOf(
-                vipData?.optInt("vip_level", 0) ?: 0,
-                vipData?.optInt("level", 0) ?: 0,
-                portalData?.optInt("vip_level", 0) ?: 0,
-                portalData?.optInt("level", 0) ?: 0,
+            val levelKeys = listOf(
+                "vip_level", "viplevel", "green_level", "supergreen_level", "svip_level", "level",
             )
+
+            for (obj in objectsToScan) {
+                for (k in svipKeys) {
+                    svipFlag = maxOf(svipFlag, readIntOrBoolFlag(obj, k))
+                }
+                for (k in greenKeys) {
+                    greenFlag = maxOf(greenFlag, readIntOrBoolFlag(obj, k))
+                }
+                for (k in musicPackKeys) {
+                    musicPackFlag = maxOf(musicPackFlag, readIntOrBoolFlag(obj, k))
+                }
+                for (k in levelKeys) {
+                    vipLevel = maxOf(vipLevel, readIntOrBoolFlag(obj, k))
+                }
+                val vipTypeStr = obj.optString("vip_name")
+                    .ifBlank { obj.optString("identity") }
+                    .ifBlank { obj.optString("vip_type") }
+                if (vipTypeStr.contains("svip", ignoreCase = true) || vipTypeStr.contains("超级")) {
+                    svipFlag = maxOf(svipFlag, 1)
+                } else if (vipTypeStr.contains("绿钻") || vipTypeStr.contains("vip", ignoreCase = true)) {
+                    greenFlag = maxOf(greenFlag, 1)
+                }
+            }
+
+            // lvinfo icon array on creator homepage (e.g. type/jumpurl containing green/svip)
+            val lvInfo = creatorData?.optJSONArray("lvinfo")
+            if (lvInfo != null) {
+                for (i in 0 until lvInfo.length()) {
+                    val lv = lvInfo.optJSONObject(i) ?: continue
+                    val lvUrl = lv.optString("iconurl") + " " + lv.optString("jumpurl")
+                    if (lvUrl.contains("svip", ignoreCase = true)) {
+                        svipFlag = maxOf(svipFlag, 1)
+                    } else if (lvUrl.contains("green", ignoreCase = true) || lvUrl.contains("vip", ignoreCase = true)) {
+                        greenFlag = maxOf(greenFlag, 1)
+                    }
+                }
+            }
+
+            if (vipLevel > 0 && svipFlag == 0 && greenFlag == 0 && musicPackFlag == 0) {
+                greenFlag = 1
+            }
+
             val levelSuffix = if (vipLevel > 0) " V$vipLevel" else ""
             val info = when {
                 svipFlag > 0 -> PlatformVipInfo(true, "超级SVIP${levelSuffix}会员")

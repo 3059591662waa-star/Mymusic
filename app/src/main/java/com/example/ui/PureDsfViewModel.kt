@@ -23,6 +23,7 @@ import com.example.data.OnlineLyricsCandidate
 import com.example.data.OnlineTrackItem
 import com.example.data.PlatformAccountSession
 import com.example.data.PlatformFavoriteEntity
+import com.example.data.PlatformLikeSyncStatus
 import com.example.data.PlatformQuickPlaylist
 import com.example.data.SearchDiscoverState
 import com.example.data.StreamingPlatformRepository
@@ -627,29 +628,50 @@ class PureDsfViewModel(
         viewModelScope.launch {
             val platform = track.platformSource?.let { runCatching { MusicPlatform.valueOf(it) }.getOrNull() }
             val trackId = track.platformTrackId
-            if (platform != null && !trackId.isNullOrBlank() && !track.uriString.startsWith("file://")) {
-                val key = "${platform.name}:$trackId"
-                val exists = allPlatformFavorites.value.any { it.idKey == key }
-                if (exists) {
-                    streamingRepository.removePlatformFavorite(key)
-                    controls.update { it.copy(statusMessage = "已取消收藏「${track.title}」。") }
+            if (platform != null && !trackId.isNullOrBlank()) {
+                val item = OnlineTrackItem(
+                    id = trackId,
+                    platform = platform,
+                    title = track.title,
+                    artist = track.artist,
+                    album = track.album,
+                    coverUrl = track.artworkPath,
+                    durationMs = track.durationMs,
+                    streamUrl = track.uriString,
+                    platformUri = "platform://${platform.name.lowercase()}/$trackId",
+                    tagLabel = track.dsdRateLabel,
+                    extraId = track.platformExtraId.orEmpty(),
+                )
+                val nextLike: Boolean
+                if (!track.uriString.startsWith("file://")) {
+                    val key = "${platform.name}:$trackId"
+                    val exists = allPlatformFavorites.value.any { it.idKey == key }
+                    nextLike = !exists
+                    if (exists) {
+                        streamingRepository.removePlatformFavorite(key)
+                    } else {
+                        streamingRepository.bookmarkTrackToPlatformFavorites(item)
+                    }
                 } else {
-                    val item = OnlineTrackItem(
-                        id = trackId,
-                        platform = platform,
-                        title = track.title,
-                        artist = track.artist,
-                        album = track.album,
-                        coverUrl = track.artworkPath,
-                        durationMs = track.durationMs,
-                        streamUrl = track.uriString,
-                        platformUri = "platform://${platform.name.lowercase()}/$trackId",
-                        tagLabel = track.dsdRateLabel,
-                        extraId = track.platformExtraId.orEmpty(),
-                    )
-                    streamingRepository.bookmarkTrackToPlatformFavorites(item)
-                    controls.update { it.copy(statusMessage = "已红心收藏「${track.title}」。") }
+                    nextLike = !track.isFavorite
+                    libraryRepository.setFavorite(track.uriString, nextLike)
                 }
+                val syncRes = streamingRepository.syncTrackLikeToPlatform(item, like = nextLike)
+                val msg = when (syncRes.status) {
+                    PlatformLikeSyncStatus.SYNCED -> {
+                        invalidateSyncedPlaylistsCacheForPlatform(platform)
+                        syncRes.message
+                    }
+                    PlatformLikeSyncStatus.NOT_LOGGED_IN -> {
+                        if (nextLike) {
+                            "已红心收藏「${track.title}」（未登录${platform.displayName}，仅本地收藏）"
+                        } else {
+                            "已取消收藏「${track.title}」。"
+                        }
+                    }
+                    PlatformLikeSyncStatus.FAILED -> syncRes.message
+                }
+                controls.update { it.copy(statusMessage = msg) }
             } else {
                 libraryRepository.setFavorite(track.uriString, !track.isFavorite)
             }
@@ -1303,12 +1325,39 @@ class PureDsfViewModel(
         viewModelScope.launch {
             val key = "${item.platform.name}:${item.id}"
             val exists = allPlatformFavorites.value.any { it.idKey == key }
+            val nextLike = !exists
             if (exists) {
                 streamingRepository.removePlatformFavorite(key)
-                controls.update { it.copy(statusMessage = "已取消红心收藏「${item.title}」。") }
             } else {
                 streamingRepository.bookmarkTrackToPlatformFavorites(item)
-                controls.update { it.copy(statusMessage = "已红心收藏「${item.title}」。") }
+            }
+            val syncRes = streamingRepository.syncTrackLikeToPlatform(item, like = nextLike)
+            val msg = when (syncRes.status) {
+                PlatformLikeSyncStatus.SYNCED -> {
+                    invalidateSyncedPlaylistsCacheForPlatform(item.platform)
+                    syncRes.message
+                }
+                PlatformLikeSyncStatus.NOT_LOGGED_IN -> {
+                    if (nextLike) {
+                        "已红心收藏「${item.title}」（未登录${item.platform.displayName}，仅本地收藏）"
+                    } else {
+                        "已取消红心收藏「${item.title}」。"
+                    }
+                }
+                PlatformLikeSyncStatus.FAILED -> syncRes.message
+            }
+            controls.update { it.copy(statusMessage = msg) }
+        }
+    }
+
+    private fun invalidateSyncedPlaylistsCacheForPlatform(platform: MusicPlatform) {
+        val syncedIds = favoritePlaylists.value
+            .filter { it.isPlatformSynced && it.platform == platform }
+            .map { it.id }
+            .toSet()
+        if (syncedIds.isNotEmpty()) {
+            _syncedPlaylistTracksCache.update { cache ->
+                cache.filterKeys { it !in syncedIds }
             }
         }
     }

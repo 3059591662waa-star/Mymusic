@@ -1,7 +1,11 @@
 package com.example.player
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -14,9 +18,12 @@ import android.media.MediaPlayer
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
+import androidx.core.content.ContextCompat
 import com.example.data.DsfLibraryRepository
 import com.example.data.DsfTrackEntity
 import com.example.data.DspPreferencesRepository
@@ -150,8 +157,34 @@ class DsfPlayerEngine(
 
     private var vipSwitchCountdownJob: Job? = null
     private val nextVipPromptId = AtomicLong(1L)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var becomingNoisyRegistered = false
+    private var audioDeviceCallbackRegistered = false
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                handleAudioBecomingNoisy()
+            }
+        }
+    }
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            refreshOutputDeviceInfo()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            refreshOutputDeviceInfo()
+            val removedExternal = removedDevices?.any { isExternalHeadsetOrBtDevice(it.type) } == true
+            if (removedExternal && (_state.value.isPlaying || !isPausedFlag.get()) && !hasConnectedExternalHeadsetOrBt()) {
+                handleAudioBecomingNoisy()
+            }
+        }
+    }
 
     init {
+        registerAudioRouteListeners()
         refreshOutputDeviceInfo()
         scope.launch {
             var hasInitialEmission = false
@@ -243,6 +276,80 @@ class DsfPlayerEngine(
     private fun applyAudioThreadPriority(boost: Boolean) {
         val target = if (boost) Process.THREAD_PRIORITY_URGENT_AUDIO else Process.THREAD_PRIORITY_AUDIO
         runCatching { Process.setThreadPriority(target) }
+    }
+
+    private fun isExternalHeadsetOrBtDevice(type: Int): Boolean {
+        if (type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+            type == AudioDeviceInfo.TYPE_HEARING_AID
+        ) {
+            return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun hasConnectedExternalHeadsetOrBt(): Boolean {
+        return runCatching {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .any { isExternalHeadsetOrBtDevice(it.type) }
+        }.getOrDefault(false)
+    }
+
+    private fun registerAudioRouteListeners() {
+        if (!becomingNoisyRegistered) {
+            becomingNoisyRegistered = runCatching {
+                ContextCompat.registerReceiver(
+                    context,
+                    becomingNoisyReceiver,
+                    IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                    ContextCompat.RECEIVER_EXPORTED,
+                )
+                true
+            }.getOrDefault(false)
+        }
+        if (!audioDeviceCallbackRegistered) {
+            audioDeviceCallbackRegistered = runCatching {
+                audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    internal fun handleAudioBecomingNoisy() {
+        if (!_state.value.isPlaying && isPausedFlag.get()) return
+        isPausedFlag.set(true)
+        runCatching { activeAudioTrack?.pause() }
+        runCatching {
+            activeMediaPlayer?.let { mp ->
+                if (mp.isPlaying) mp.pause()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            pause()
+        } else {
+            mainHandler.post { pause() }
+        }
+    }
+
+    fun release() {
+        if (becomingNoisyRegistered) {
+            runCatching { context.unregisterReceiver(becomingNoisyReceiver) }
+            becomingNoisyRegistered = false
+        }
+        if (audioDeviceCallbackRegistered) {
+            runCatching { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) }
+            audioDeviceCallbackRegistered = false
+        }
+        stopAndClear()
     }
 
     private fun findPreferredUsbDevice(): AudioDeviceInfo? {

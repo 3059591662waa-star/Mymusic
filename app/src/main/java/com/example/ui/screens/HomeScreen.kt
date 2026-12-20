@@ -266,7 +266,12 @@ fun HomeScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        items(trackColumns) { colTracks ->
+                        items(
+                            items = trackColumns,
+                            key = { colTracks ->
+                                colTracks.joinToString("|") { "${it.platform.name}:${it.id}" }
+                            },
+                        ) { colTracks ->
                             Column(
                                 modifier = Modifier
                                     .animateItem()

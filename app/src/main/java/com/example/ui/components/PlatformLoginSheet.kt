@@ -248,11 +248,34 @@ fun PlatformLoginScreen(
                                 else -> {
                                     val cm = CookieManager.getInstance()
                                     cm.flush()
-                                    val cookies = listOfNotNull(
-                                        cm.getCookie(currentUrl),
-                                        cm.getCookie(platform.loginUrl),
-                                        cm.getCookie("https://${platform.cookieDomainHint}"),
-                                    ).filter { it.isNotBlank() }.joinToString("; ")
+                                    val urls = buildList {
+                                        add(currentUrl)
+                                        add(platform.loginUrl)
+                                        add("https://${platform.cookieDomainHint}")
+                                        if (platform == MusicPlatform.QQ_MUSIC) {
+                                            add("https://y.qq.com/")
+                                            add("https://c.y.qq.com/")
+                                            add("https://u.y.qq.com/")
+                                            add("https://qq.com/")
+                                        }
+                                    }
+                                    val mergedCookies = linkedMapOf<String, String>()
+                                    urls.forEach { url ->
+                                        cm.getCookie(url)
+                                            ?.split(";")
+                                            ?.forEach { part ->
+                                                val eq = part.indexOf('=')
+                                                if (eq > 0) {
+                                                    val k = part.substring(0, eq).trim()
+                                                    val v = part.substring(eq + 1).trim()
+                                                    if (k.isNotEmpty() && (v.isNotEmpty() || k !in mergedCookies)) {
+                                                        mergedCookies[k] = v
+                                                    }
+                                                }
+                                            }
+                                    }
+                                    val cookies = mergedCookies.entries
+                                        .joinToString("; ") { "${it.key}=${it.value}" }
                                     onCompleteWithCookies(platform, cookies)
                                 }
                             }

@@ -172,25 +172,33 @@ fun NowPlayingScreen(
         label = "np_bottom_scrim",
     )
 
+    val backdropBlurEffect = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            RenderEffect.createBlurEffect(
+                90f,
+                90f,
+                Shader.TileMode.CLAMP,
+            ).asComposeRenderEffect()
+        } else {
+            null
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(deepBackdropColor),
     ) {
-        // 1. 全屏底层氛围背景（单层模糊，仅平滑过渡遮罩透明度避免双重模糊卡顿）
+        // 1. 全屏底层氛围背景（单层模糊，缓存 RenderEffect 避免逐帧重建）
         ArtworkImageLayer(
             artworkPath = track.artworkPath,
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxSize()
                 .then(
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    if (backdropBlurEffect != null) {
                         Modifier.graphicsLayer {
-                            renderEffect = RenderEffect.createBlurEffect(
-                                90f,
-                                90f,
-                                Shader.TileMode.CLAMP,
-                            ).asComposeRenderEffect()
+                            renderEffect = backdropBlurEffect
                         }
                     } else {
                         Modifier.blur(32.dp)
@@ -219,17 +227,17 @@ fun NowPlayingScreen(
                 .windowInsetsPadding(WindowInsets.navigationBars),
         ) {
             // 顶部导航条
-            Box(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(
                     onClick = {
                         if (showLyricsPane) showLyricsPane = false else onDismiss()
                     },
                     modifier = Modifier
-                        .align(Alignment.CenterStart)
                         .minimumInteractiveComponentSize()
                         .testTag("now_playing_collapse"),
                 ) {
@@ -241,59 +249,63 @@ fun NowPlayingScreen(
                     )
                 }
 
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showLyricsPane,
+                Box(
                     modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(horizontal = 56.dp),
-                    enter = fadeIn(tween(220, easing = FastOutSlowInEasing)) +
-                        slideInVertically(tween(220, easing = FastOutSlowInEasing)) { -it / 4 },
-                    exit = fadeOut(tween(150)),
+                        .weight(1f)
+                        .padding(horizontal = 4.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Column(
-                        modifier = Modifier.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { showLyricsPane = false },
-                        ),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showLyricsPane,
+                        enter = fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                            slideInVertically(tween(220, easing = FastOutSlowInEasing)) { -it / 4 },
+                        exit = fadeOut(tween(180, easing = FastOutSlowInEasing)),
                     ) {
-                        Text(
-                            text = track.title,
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 17.sp,
+                        Column(
+                            modifier = Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { showLyricsPane = false },
                             ),
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Text(
-                                text = track.artist,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color.White.copy(alpha = 0.72f),
+                                text = track.title,
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 17.sp,
+                                ),
+                                color = Color.White,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = Color.White.copy(alpha = 0.72f),
-                                modifier = Modifier.size(16.dp),
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                Text(
+                                    text = track.artist,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.72f),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
                         }
                     }
                 }
 
                 AnimatedContent(
                     targetState = showLyricsPane,
-                    modifier = Modifier.align(Alignment.CenterEnd),
                     transitionSpec = {
-                        (fadeIn(tween(200)) togetherWith fadeOut(tween(160)))
+                        (fadeIn(tween(200, easing = FastOutSlowInEasing)) togetherWith
+                            fadeOut(tween(180, easing = FastOutSlowInEasing)))
                             .using(SizeTransform(clip = false))
                     },
                     label = "now_playing_top_actions",
@@ -848,10 +860,18 @@ private fun CenteredImmersiveLyricsView(
                         val activeIndex = remember(lyricsState.syncedLines, positionMs) {
                             LrcParser.findActiveLineIndex(lyricsState.syncedLines, positionMs)
                         }
-                        LaunchedEffect(activeIndex) {
+                        var hasInitializedScroll by remember(lyricsState.syncedLines) {
+                            mutableStateOf(false)
+                        }
+                        LaunchedEffect(activeIndex, lyricsState.syncedLines) {
                             if (activeIndex >= 0) {
                                 val target = (activeIndex - 3).coerceAtLeast(0)
-                                listState.animateScrollToItem(target)
+                                if (!hasInitializedScroll) {
+                                    listState.scrollToItem(target)
+                                    hasInitializedScroll = true
+                                } else {
+                                    listState.animateScrollToItem(target)
+                                }
                             }
                         }
 
@@ -862,7 +882,10 @@ private fun CenteredImmersiveLyricsView(
                             verticalArrangement = Arrangement.spacedBy(20.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            itemsIndexed(lyricsState.syncedLines) { index, line ->
+                            itemsIndexed(
+                                items = lyricsState.syncedLines,
+                                key = { index, line -> "${index}_${line.timeMs}" },
+                            ) { index, line ->
                                 val distance = if (activeIndex >= 0) abs(index - activeIndex) else index
                                 val targetAlpha = when {
                                     index == activeIndex -> 1.0f

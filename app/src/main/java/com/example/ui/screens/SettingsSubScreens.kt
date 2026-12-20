@@ -11,6 +11,12 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -282,7 +288,13 @@ fun HardwareSettingsScreen(
                         )
                     }
                 }
-                AnimatedVisibility(visible = showAudioFocusOptions) {
+                AnimatedVisibility(
+                    visible = showAudioFocusOptions,
+                    enter = expandVertically(tween(220, easing = FastOutSlowInEasing)) +
+                        fadeIn(tween(180, easing = FastOutSlowInEasing)),
+                    exit = shrinkVertically(tween(180, easing = FastOutSlowInEasing)) +
+                        fadeOut(tween(140, easing = FastOutSlowInEasing)),
+                ) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),

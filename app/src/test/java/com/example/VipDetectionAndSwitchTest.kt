@@ -1,11 +1,15 @@
 package com.example
 
+import android.content.Intent
+import android.media.AudioManager
+import android.os.Looper
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
 import com.example.data.DsfTrackEntity
 import com.example.data.MusicPlatform
 import com.example.data.OnlineTrackItem
@@ -26,6 +30,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -333,5 +338,98 @@ class VipDetectionAndSwitchTest {
 
         composeRule.onNodeWithTag("vip_switch_cancel_button").performClick()
         assertEquals(false, cancelledPlayTrial)
+    }
+
+    @Test
+    fun `qq music enhanced parser extracts nested vipinfo homepage lvinfo uin and gtk`() {
+        val cookie = "p_uin=o0123456789; qm_keyst=Q_H_L_63k3N7xyz; ptcz=abc"
+        assertEquals("123456789", StreamingPlatformRepository.extractQqUin(cookie))
+        assertEquals(
+            "987654321",
+            StreamingPlatformRepository.extractQqUin("wxuin=o0987654321; musickey=abc"),
+        )
+        val gtk = StreamingPlatformRepository.computeQqGtk(cookie)
+        assertTrue("Expected computed g_tk hash to differ from default 5381", gtk != 5381 && gtk >= 0)
+
+        val nestedMusicu = JSONObject(
+            """
+            {
+              "base": {
+                "data": {
+                  "vipinfo": {
+                    "vip": true,
+                    "greenvip": "1",
+                    "green_level": 7
+                  },
+                  "nick": "绿钻嵌套用户"
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        val (nestedVip, nestedNick) = StreamingPlatformRepository.parseQqVipInfo(nestedMusicu, null)
+        assertTrue(nestedVip.isVip)
+        assertEquals("绿钻豪华版 V7会员", nestedVip.vipLevelLabel)
+        assertEquals("绿钻嵌套用户", nestedNick)
+
+        val homepageJson = JSONObject(
+            """
+            {
+              "data": {
+                "creator": {
+                  "nick": "主页歌手",
+                  "headpic": "http://y.qq.com/avatar.jpg",
+                  "lvinfo": [
+                    { "iconurl": "https://y.qq.com/mediastyle/y/img/svip_v8.png" }
+                  ]
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        val (homepageVip, homepageNick) = StreamingPlatformRepository.parseQqVipInfo(null, null, homepageJson)
+        assertTrue(homepageVip.isVip)
+        assertTrue(homepageVip.vipLevelLabel.contains("超级会员") || homepageVip.vipLevelLabel.contains("VIP"))
+        assertEquals("主页歌手", homepageNick)
+    }
+
+    @Test
+    fun `becoming noisy broadcast immediately pauses active playback engine`() {
+        val app = ApplicationProvider.getApplicationContext<PureDsfApplication>()
+        val engine = app.container.playerEngine
+
+        // Simulate playing state on engine internals to verify broadcast/handler path
+        val stateField = engine::class.java.getDeclaredField("_state").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val mutableState = stateField.get(engine) as kotlinx.coroutines.flow.MutableStateFlow<com.example.player.PlayerUiState>
+        val pausedField = engine::class.java.getDeclaredField("isPausedFlag").apply { isAccessible = true }
+        val pausedFlag = pausedField.get(engine) as java.util.concurrent.atomic.AtomicBoolean
+
+        val track = OnlineTrackItem(
+            id = "qq_test_1",
+            platform = MusicPlatform.QQ_MUSIC,
+            title = "测试暂停曲目",
+            artist = "测试歌手",
+            album = "测试专辑",
+            coverUrl = null,
+            durationMs = 180_000L,
+            streamUrl = "https://example.com/test.mp3",
+            platformUri = "platform://qq_music/qq_test_1",
+        ).toPlayableTrackEntity()
+
+        pausedFlag.set(false)
+        mutableState.value = mutableState.value.copy(
+            queue = listOf(track),
+            currentIndex = 0,
+            currentTrack = track,
+            isPlaying = true,
+        )
+        assertTrue(engine.state.value.isPlaying)
+
+        app.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse("Playback must pause immediately on ACTION_AUDIO_BECOMING_NOISY", engine.state.value.isPlaying)
+        assertTrue("Internal pause flag must be set immediately", pausedFlag.get())
     }
 }

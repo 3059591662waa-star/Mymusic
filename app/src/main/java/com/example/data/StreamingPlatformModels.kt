@@ -93,6 +93,17 @@ data class PlatformVipInfo(
     val vipLevelLabel: String = "",
 )
 
+enum class PlatformLikeSyncStatus {
+    SYNCED,
+    NOT_LOGGED_IN,
+    FAILED,
+}
+
+data class PlatformLikeSyncResult(
+    val status: PlatformLikeSyncStatus,
+    val message: String = "",
+)
+
 data class OnlineTrackItem(
     val id: String,
     val platform: MusicPlatform,

@@ -419,7 +419,10 @@ fun SearchScreen(
                         }
 
                         val globalRows = visibleGlobalCharts.chunked(3)
-                        items(globalRows) { rowItems ->
+                        items(
+                            items = globalRows,
+                            key = { rowItems -> "g_${rowItems.joinToString("|") { it.id }}" },
+                        ) { rowItems ->
                             Box(
                                 modifier = Modifier
                                     .animateItem()
@@ -457,7 +460,10 @@ fun SearchScreen(
                         }
 
                         val langRows = visibleLanguageGenres.chunked(3)
-                        items(langRows) { rowItems ->
+                        items(
+                            items = langRows,
+                            key = { rowItems -> "l_${rowItems.joinToString("|") { it.id }}" },
+                        ) { rowItems ->
                             Box(
                                 modifier = Modifier
                                     .animateItem()
@@ -496,7 +502,10 @@ fun SearchScreen(
 
                         // 所有音乐平台榜单统一采用网易云三列方形封面网格排版
                         val platformRows = visiblePlatformCharts.chunked(3)
-                        items(platformRows) { rowBoards ->
+                        items(
+                            items = platformRows,
+                            key = { rowBoards -> "p_${rowBoards.joinToString("|") { "${it.platform.name}:${it.id}" }}" },
+                        ) { rowBoards ->
                             Box(
                                 modifier = Modifier
                                     .animateItem()

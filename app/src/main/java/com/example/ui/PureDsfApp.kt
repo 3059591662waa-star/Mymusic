@@ -14,8 +14,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
@@ -464,17 +462,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                     contentWindowInsets = WindowInsets(0, 0, 0, 0),
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                     bottomBar = {
-                        AnimatedVisibility(
-                            visible = !useRail && (!isFullScreenRoute || showMiniPlayer),
-                            enter = expandVertically(
-                                animationSpec = tween(240, easing = FastOutSlowInEasing),
-                                expandFrom = Alignment.Top,
-                            ) + fadeIn(tween(180)),
-                            exit = shrinkVertically(
-                                animationSpec = tween(200, easing = FastOutSlowInEasing),
-                                shrinkTowards = Alignment.Top,
-                            ) + fadeOut(tween(160)),
-                        ) {
+                        if (!useRail) {
                             val bottomDockColor = MaterialTheme.colorScheme.surfaceContainer
                             Surface(
                                 color = bottomDockColor,
@@ -483,20 +471,18 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .navigationBarsPadding(),
+                                    modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     AnimatedVisibility(
                                         visible = showMiniPlayer,
                                         enter = expandVertically(
                                             animationSpec = tween(220, easing = FastOutSlowInEasing),
-                                            expandFrom = Alignment.Top,
-                                        ) + fadeIn(tween(180)),
+                                            expandFrom = Alignment.Bottom,
+                                        ) + fadeIn(tween(180, easing = FastOutSlowInEasing)),
                                         exit = shrinkVertically(
                                             animationSpec = tween(180, easing = FastOutSlowInEasing),
-                                            shrinkTowards = Alignment.Top,
-                                        ) + fadeOut(tween(140)),
+                                            shrinkTowards = Alignment.Bottom,
+                                        ) + fadeOut(tween(150, easing = FastOutSlowInEasing)),
                                     ) {
                                         MiniPlayerBar(
                                             playerState = effectivePlayerState,
@@ -526,12 +512,12 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         visible = !isFullScreenRoute,
                                         enter = expandVertically(
                                             animationSpec = tween(220, easing = FastOutSlowInEasing),
-                                            expandFrom = Alignment.Top,
-                                        ) + fadeIn(tween(180)),
+                                            expandFrom = Alignment.Bottom,
+                                        ) + fadeIn(tween(180, easing = FastOutSlowInEasing)),
                                         exit = shrinkVertically(
                                             animationSpec = tween(180, easing = FastOutSlowInEasing),
-                                            shrinkTowards = Alignment.Top,
-                                        ) + fadeOut(tween(140)),
+                                            shrinkTowards = Alignment.Bottom,
+                                        ) + fadeOut(tween(150, easing = FastOutSlowInEasing)),
                                     ) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
@@ -579,6 +565,19 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                 }
                                             }
                                         }
+                                    }
+                                    AnimatedVisibility(
+                                        visible = showMiniPlayer || !isFullScreenRoute,
+                                        enter = expandVertically(
+                                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                            expandFrom = Alignment.Bottom,
+                                        ),
+                                        exit = shrinkVertically(
+                                            animationSpec = tween(180, easing = FastOutSlowInEasing),
+                                            shrinkTowards = Alignment.Bottom,
+                                        ),
+                                    ) {
+                                        Spacer(Modifier.windowInsetsPadding(WindowInsets.navigationBars))
                                     }
                                 }
                             }
@@ -653,13 +652,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeIn(tween(160, easing = FastOutSlowInEasing))
+                                            fadeIn(tween(180, easing = FastOutSlowInEasing))
                                         to == ROUTE_NOW_PLAYING ->
-                                            slideInVertically(tween(300, easing = FastOutSlowInEasing)) { it } +
-                                                fadeIn(tween(220))
+                                            slideInVertically(tween(280, easing = FastOutSlowInEasing)) { it / 2 } +
+                                                fadeIn(tween(220, easing = FastOutSlowInEasing))
                                         else ->
-                                            slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it } +
-                                                fadeIn(tween(200))
+                                            slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 3 } +
+                                                fadeIn(tween(220, easing = FastOutSlowInEasing))
                                     }
                                 },
                                 exitTransition = {
@@ -667,15 +666,12 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeOut(tween(120))
+                                            fadeOut(tween(180, easing = FastOutSlowInEasing))
                                         to == ROUTE_NOW_PLAYING ->
-                                            scaleOut(
-                                                targetScale = 0.96f,
-                                                animationSpec = tween(280, easing = FastOutSlowInEasing),
-                                            ) + fadeOut(tween(200))
+                                            fadeOut(tween(220, easing = FastOutSlowInEasing))
                                         else ->
-                                            slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 4 } +
-                                                fadeOut(tween(180))
+                                            slideOutHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 5 } +
+                                                fadeOut(tween(180, easing = FastOutSlowInEasing))
                                     }
                                 },
                                 popEnterTransition = {
@@ -683,15 +679,12 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeIn(tween(160, easing = FastOutSlowInEasing))
+                                            fadeIn(tween(180, easing = FastOutSlowInEasing))
                                         from == ROUTE_NOW_PLAYING ->
-                                            scaleIn(
-                                                initialScale = 0.96f,
-                                                animationSpec = tween(280, easing = FastOutSlowInEasing),
-                                            ) + fadeIn(tween(200))
+                                            fadeIn(tween(220, easing = FastOutSlowInEasing))
                                         else ->
-                                            slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 4 } +
-                                                fadeIn(tween(200))
+                                            slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 5 } +
+                                                fadeIn(tween(200, easing = FastOutSlowInEasing))
                                     }
                                 },
                                 popExitTransition = {
@@ -699,13 +692,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeOut(tween(120))
+                                            fadeOut(tween(180, easing = FastOutSlowInEasing))
                                         from == ROUTE_NOW_PLAYING ->
-                                            slideOutVertically(tween(260, easing = FastOutSlowInEasing)) { it } +
-                                                fadeOut(tween(180))
+                                            slideOutVertically(tween(260, easing = FastOutSlowInEasing)) { it / 2 } +
+                                                fadeOut(tween(240, easing = FastOutSlowInEasing))
                                         else ->
-                                            slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { it } +
-                                                fadeOut(tween(180))
+                                            slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 3 } +
+                                                fadeOut(tween(220, easing = FastOutSlowInEasing))
                                     }
                                 },
                             ) {

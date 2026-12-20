@@ -263,26 +263,36 @@ class DsfPlaybackService : Service() {
         serviceScope.launch {
             val platform = track.platformSource?.let { runCatching { MusicPlatform.valueOf(it) }.getOrNull() }
             val trackId = track.platformTrackId
-            if (platform != null && !trackId.isNullOrBlank() && !track.uriString.startsWith("file://")) {
-                val key = "${platform.name}:$trackId"
-                if (key in favoritePlatformKeys) {
-                    container.streamingRepository.removePlatformFavorite(key)
+            if (platform != null && !trackId.isNullOrBlank()) {
+                val item = OnlineTrackItem(
+                    id = trackId,
+                    platform = platform,
+                    title = track.title,
+                    artist = track.artist,
+                    album = track.album,
+                    coverUrl = track.artworkPath,
+                    durationMs = track.durationMs,
+                    streamUrl = track.uriString,
+                    platformUri = "platform://${platform.name.lowercase()}/$trackId",
+                    tagLabel = track.dsdRateLabel,
+                    extraId = track.platformExtraId.orEmpty(),
+                )
+                val nextLike: Boolean
+                if (!track.uriString.startsWith("file://")) {
+                    val key = "${platform.name}:$trackId"
+                    val wasFav = key in favoritePlatformKeys
+                    nextLike = !wasFav
+                    if (wasFav) {
+                        container.streamingRepository.removePlatformFavorite(key)
+                    } else {
+                        container.streamingRepository.bookmarkTrackToPlatformFavorites(item)
+                    }
                 } else {
-                    val item = OnlineTrackItem(
-                        id = trackId,
-                        platform = platform,
-                        title = track.title,
-                        artist = track.artist,
-                        album = track.album,
-                        coverUrl = track.artworkPath,
-                        durationMs = track.durationMs,
-                        streamUrl = track.uriString,
-                        platformUri = "platform://${platform.name.lowercase()}/$trackId",
-                        tagLabel = track.dsdRateLabel,
-                        extraId = track.platformExtraId.orEmpty(),
-                    )
-                    container.streamingRepository.bookmarkTrackToPlatformFavorites(item)
+                    val wasFav = track.uriString in favoriteLocalUris || track.isFavorite
+                    nextLike = !wasFav
+                    container.libraryRepository.setFavorite(track.uriString, nextLike)
                 }
+                container.streamingRepository.syncTrackLikeToPlatform(item, like = nextLike)
             } else {
                 val nowFav = track.uriString in favoriteLocalUris || track.isFavorite
                 container.libraryRepository.setFavorite(track.uriString, !nowFav)
