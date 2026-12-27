@@ -286,7 +286,7 @@ class PureDsfViewModel(
                 ),
             )
 
-            // 2. 我喜欢的音乐 (Decoupled from auto-syncing platform likes; only user-starred songs)
+            // 2. 我喜欢的音乐 (本地红心 + 各平台自动同步的喜欢歌曲)
             add(
                 FavoritePlaylistCard(
                     id = LIKED_MUSIC_CARD_ID,
@@ -463,6 +463,7 @@ class PureDsfViewModel(
         refreshCacheSize()
         appUpdateManager.checkForUpdates()
         validateAllPlatformSessions(showPromptOnExpire = true, showValidFeedback = false)
+        autoSyncLoggedInPlatformLikes()
         viewModelScope.launch {
             playerEngine.state
                 .distinctUntilChangedBy { it.currentTrack?.uriString }
@@ -752,6 +753,27 @@ class PureDsfViewModel(
         val p = track.platformSource
         val id = track.platformTrackId
         return if (!p.isNullOrBlank() && !id.isNullOrBlank()) "$p:$id" else track.uriString
+    }
+
+    suspend fun prepareAudioForShare(
+        context: android.content.Context,
+        track: DsfTrackEntity,
+    ): Result<com.example.share.PreparedTrackShare> {
+        val isLocal = track.uriString.startsWith("file://") || track.uriString.startsWith("content://")
+        return if (isLocal) {
+            com.example.share.TrackShareHelper.prepareLocalTrackShare(context, track)
+        } else {
+            runCatching {
+                val quality = playbackQuality.value
+                val resolved = streamingRepository.resolvePlayableStream(track, quality)
+                com.example.share.TrackShareHelper.downloadOnlineTrackForShare(
+                    context = context,
+                    track = track,
+                    resolved = resolved,
+                    httpClient = streamingRepository.sharedHttpClient,
+                ).getOrThrow()
+            }
+        }
     }
 
     fun togglePlayPause() = playerEngine.togglePlayPause()
@@ -1138,6 +1160,18 @@ class PureDsfViewModel(
         }
     }
 
+    private fun autoSyncLoggedInPlatformLikes() {
+        viewModelScope.launch {
+            val sessions = streamingRepository.accountSessions.first()
+            MusicPlatform.entries.forEach { platform ->
+                val s = sessions[platform]
+                if (s != null && s.isLoggedIn && !s.isSessionExpired) {
+                    runCatching { streamingRepository.syncPlatformFavoritesAndLikes(platform) }
+                }
+            }
+        }
+    }
+
     fun refreshMinePlaylists() {
         if (_isRefreshingMine.value) return
         viewModelScope.launch {
@@ -1146,11 +1180,15 @@ class PureDsfViewModel(
                 val expired = streamingRepository.validateAllLoggedInSessions()
                 val sessions = streamingRepository.accountSessions.first()
                 var totalSynced = 0
+                var totalLikes = 0
                 MusicPlatform.entries.forEach { platform ->
                     val s = sessions[platform]
                     if (s != null && s.isLoggedIn && platform !in expired) {
-                        streamingRepository.syncPlatformFavorites(platform)
-                            .onSuccess { totalSynced += it }
+                        streamingRepository.syncPlatformFavoritesAndLikes(platform)
+                            .onSuccess { (plCount, likeCount) ->
+                                totalSynced += plCount
+                                totalLikes += likeCount
+                            }
                     }
                 }
                 _syncedPlaylistTracksCache.value = emptyMap()
@@ -1161,7 +1199,7 @@ class PureDsfViewModel(
                     controls.update {
                         it.copy(
                             statusMessage = if (loggedCount > 0) {
-                                "歌单已更新，共同步 $totalSynced 个平台自定义歌单。"
+                                "歌单已更新：同步 $totalSynced 个歌单、$totalLikes 首喜欢音乐。"
                             } else {
                                 "本地歌单列表已刷新。"
                             },
@@ -1268,10 +1306,16 @@ class PureDsfViewModel(
 
     fun syncPlatformFavorites(platform: MusicPlatform) {
         viewModelScope.launch {
-            streamingRepository.syncPlatformFavorites(platform)
-                .onSuccess { count ->
+            streamingRepository.syncPlatformFavoritesAndLikes(platform)
+                .onSuccess { (plCount, likeCount) ->
                     controls.update {
-                        it.copy(statusMessage = "${platform.displayName} 已同步 $count 个自定义歌单。")
+                        it.copy(
+                            statusMessage = if (likeCount > 0) {
+                                "${platform.displayName} 已同步 $plCount 个歌单及 $likeCount 首喜欢音乐到「我喜欢的音乐」。"
+                            } else {
+                                "${platform.displayName} 已同步 $plCount 个自定义歌单。"
+                            },
+                        )
                     }
                 }
                 .onFailure { err ->
@@ -1287,6 +1331,19 @@ class PureDsfViewModel(
             streamingRepository.logoutPlatform(platform)
             controls.update { it.copy(statusMessage = "已退出 ${platform.displayName} 账号。") }
         }
+    }
+
+    fun setAppleStorefront(storefront: String) {
+        viewModelScope.launch {
+            val updated = streamingRepository.updateAppleStorefront(storefront)
+            controls.update {
+                it.copy(statusMessage = "Apple Music 地区已切换为 ${updated.formatAppleStorefrontBadge()}。")
+            }
+        }
+    }
+
+    fun attachAppleWebHostContainer(container: android.view.ViewGroup?) {
+        playerEngine.attachAppleWebHostContainer(container)
     }
 
     fun isTrackCurrentlyActive(track: DsfTrackEntity): Boolean {

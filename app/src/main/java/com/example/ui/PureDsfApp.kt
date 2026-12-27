@@ -75,6 +75,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import android.widget.FrameLayout
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -88,6 +90,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
@@ -439,6 +442,19 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                     },
                 ),
         ) {
+            // Hardware-accelerated window-attached 1dp host container for Apple Music DRM WebView playback
+            AndroidView(
+                modifier = Modifier
+                    .size(1.dp)
+                    .alpha(0f),
+                factory = { ctx ->
+                    FrameLayout(ctx).also { viewModel.attachAppleWebHostContainer(it) }
+                },
+                onRelease = {
+                    viewModel.attachAppleWebHostContainer(null)
+                },
+            )
+
             if (hasCustomLightBackdrop) {
                 AsyncImage(
                     model = File(lightBackgroundImagePath!!),
@@ -835,6 +851,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                         showValidFeedback = true,
                                                     )
                                                 },
+                                                onChangeAppleStorefront = viewModel::setAppleStorefront,
                                             )
                                         }
                                     }
@@ -855,6 +872,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                             viewModel.completeWebLogin(platform, cookies)
                                             navController.popBackStack()
                                         },
+                                        initialAppleStorefront = accountSessions[MusicPlatform.APPLE_MUSIC]?.effectiveStorefront() ?: "cn",
                                     )
                                 }
 
@@ -1297,6 +1315,9 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                                             lyricsState = lyricsState,
                                                             positionMs = effectivePlayerState.positionMs,
                                                             onClose = { activeOverlay = null },
+                                                            onPrepareAudioShare = { t ->
+                                                                viewModel.prepareAudioForShare(context, t)
+                                                            },
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
                                                                 .heightIn(max = 500.dp)
@@ -1469,9 +1490,175 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                     onCancel = viewModel::cancelVipSwitch,
                 )
             }
+
+            var dismissedUpdateVersion by rememberSaveable { mutableStateOf<String?>(null) }
+            val newerRelease = appUpdateState.newerRelease
+            if (newerRelease != null && dismissedUpdateVersion != newerRelease.versionName) {
+                AppUpdatePromptDialog(
+                    currentVersion = appUpdateState.currentVersionName,
+                    remoteRelease = newerRelease,
+                    downloadState = appUpdateState.downloadState,
+                    onConfirmUpdate = { viewModel.startGithubAppUpdate() },
+                    onRetryInstall = { viewModel.retryAppInstall() },
+                    onOpenUnknownSourceSettings = { viewModel.openUnknownSourceInstallSettings() },
+                    onDismiss = {
+                        dismissedUpdateVersion = newerRelease.versionName
+                    },
+                )
+            }
         }
         }
     }
+}
+
+@Composable
+internal fun AppUpdatePromptDialog(
+    currentVersion: String,
+    remoteRelease: com.example.update.RemoteApkRelease,
+    downloadState: com.example.update.UpdateDownloadState,
+    onConfirmUpdate: () -> Unit,
+    onRetryInstall: () -> Unit,
+    onOpenUnknownSourceSettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RectangleShape,
+        modifier = Modifier.testTag("app_update_prompt_dialog"),
+        title = {
+            Text(
+                text = "发现新版本 v${remoteRelease.versionName}",
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "当前版本：v$currentVersion  →  最新版本：v${remoteRelease.versionName}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BlushPink,
+                )
+                if (!remoteRelease.releaseNotes.isNullOrBlank()) {
+                    Text(
+                        text = remoteRelease.releaseNotes.take(400),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        text = "检测到 GitHub 发布了新版本安装包，是否立即下载并更新？",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                when (downloadState) {
+                    is com.example.update.UpdateDownloadState.Resolving -> {
+                        Text("正在解析下载地址...", style = MaterialTheme.typography.labelSmall, color = BlushPink)
+                    }
+                    is com.example.update.UpdateDownloadState.Downloading -> {
+                        androidx.compose.material3.LinearProgressIndicator(
+                            progress = { (downloadState.progressPercent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = BlushPink,
+                        )
+                        Text(
+                            text = "正在下载更新：${downloadState.progressPercent}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    is com.example.update.UpdateDownloadState.AwaitingUnknownSourcePermission -> {
+                        Text(
+                            text = "已下载完成，请允许安装未知应用后继续安装。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = BlushPink,
+                        )
+                    }
+                    is com.example.update.UpdateDownloadState.ReadyToInstall -> {
+                        Text(
+                            text = "安装包已就绪，点击「立即安装」完成更新。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = BlushPink,
+                        )
+                    }
+                    is com.example.update.UpdateDownloadState.Failed -> {
+                        Text(
+                            text = "更新失败：${downloadState.message}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    else -> Unit
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("app_update_dismiss_button"),
+            ) {
+                Text("稍后提醒")
+            }
+        },
+        confirmButton = {
+            when (downloadState) {
+                is com.example.update.UpdateDownloadState.Downloading,
+                is com.example.update.UpdateDownloadState.Resolving,
+                -> {
+                    Button(
+                        onClick = {},
+                        enabled = false,
+                        shape = RectangleShape,
+                    ) {
+                        Text("下载中...")
+                    }
+                }
+                is com.example.update.UpdateDownloadState.AwaitingUnknownSourcePermission -> {
+                    Button(
+                        onClick = onOpenUnknownSourceSettings,
+                        shape = RectangleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BlushPink,
+                            contentColor = Color(0xFF3E101D),
+                        ),
+                        modifier = Modifier.minimumInteractiveComponentSize(),
+                    ) {
+                        Text("去授权安装")
+                    }
+                }
+                is com.example.update.UpdateDownloadState.ReadyToInstall -> {
+                    Button(
+                        onClick = onRetryInstall,
+                        shape = RectangleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BlushPink,
+                            contentColor = Color(0xFF3E101D),
+                        ),
+                        modifier = Modifier.minimumInteractiveComponentSize(),
+                    ) {
+                        Text("立即安装")
+                    }
+                }
+                else -> {
+                    Button(
+                        onClick = onConfirmUpdate,
+                        shape = RectangleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BlushPink,
+                            contentColor = Color(0xFF3E101D),
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("app_update_confirm_button"),
+                    ) {
+                        Text("立即更新")
+                    }
+                }
+            }
+        },
+    )
 }
 
 @Composable

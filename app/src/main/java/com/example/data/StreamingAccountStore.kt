@@ -28,6 +28,7 @@ class StreamingAccountStore(private val context: Context) {
     private fun keyIsVip(p: MusicPlatform) = booleanPreferencesKey("${p.name}_is_vip")
     private fun keyVipLevelLabel(p: MusicPlatform) = stringPreferencesKey("${p.name}_vip_level_label")
     private fun keyVipCheckedAt(p: MusicPlatform) = longPreferencesKey("${p.name}_vip_checked_at")
+    private fun keyStorefront(p: MusicPlatform) = stringPreferencesKey("${p.name}_storefront")
 
     val sessions: Flow<Map<MusicPlatform, PlatformAccountSession>> =
         context.streamingAccountsDataStore.data.map { prefs ->
@@ -56,6 +57,7 @@ class StreamingAccountStore(private val context: Context) {
             prefs[keyIsVip(p)] = session.isVip
             prefs[keyVipLevelLabel(p)] = session.vipLevelLabel
             prefs[keyVipCheckedAt(p)] = session.vipCheckedAtMs
+            prefs[keyStorefront(p)] = session.storefrontCode
         }
     }
 
@@ -93,6 +95,14 @@ class StreamingAccountStore(private val context: Context) {
         }
     }
 
+    suspend fun updateStorefront(platform: MusicPlatform, storefrontCode: String) {
+        val clean = storefrontCode.trim().lowercase()
+        if (clean.isBlank()) return
+        context.streamingAccountsDataStore.edit { prefs ->
+            prefs[keyStorefront(platform)] = clean
+        }
+    }
+
     suspend fun clearSession(platform: MusicPlatform) {
         context.streamingAccountsDataStore.edit { prefs ->
             prefs[keyLoggedIn(platform)] = false
@@ -107,6 +117,7 @@ class StreamingAccountStore(private val context: Context) {
             prefs.remove(keyIsVip(platform))
             prefs.remove(keyVipLevelLabel(platform))
             prefs.remove(keyVipCheckedAt(platform))
+            prefs.remove(keyStorefront(platform))
         }
     }
 
@@ -125,6 +136,7 @@ class StreamingAccountStore(private val context: Context) {
             isVip = prefs[keyIsVip(p)] ?: false,
             vipLevelLabel = prefs[keyVipLevelLabel(p)] ?: "",
             vipCheckedAtMs = prefs[keyVipCheckedAt(p)] ?: 0L,
+            storefrontCode = prefs[keyStorefront(p)] ?: "",
         )
     }
 }

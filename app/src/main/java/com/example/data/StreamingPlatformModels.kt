@@ -66,7 +66,26 @@ data class PlatformAccountSession(
     val isVip: Boolean = false,
     val vipLevelLabel: String = "",
     val vipCheckedAtMs: Long = 0L,
+    val storefrontCode: String = "",
 ) {
+    fun effectiveStorefront(): String {
+        val cleaned = storefrontCode.trim().lowercase()
+        return if (cleaned.length == 2 && cleaned.all { it in 'a'..'z' }) cleaned else "cn"
+    }
+
+    fun formatAppleStorefrontBadge(): String {
+        val code = effectiveStorefront()
+        return when (code) {
+            "cn" -> "国区 CN"
+            "us" -> "美区 US"
+            "hk" -> "港区 HK"
+            "tw" -> "台区 TW"
+            "jp" -> "日区 JP"
+            "gb" -> "英区 UK"
+            else -> "${code.uppercase()}区"
+        }
+    }
+
     fun formatVipBadgeText(): String? {
         if (!isLoggedIn || isSessionExpired || !isVip) return null
         val raw = vipLevelLabel.trim().ifBlank { "${platform.shortName}VIP" }

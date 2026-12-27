@@ -53,6 +53,7 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.MusicPlatform
 import com.example.data.PlatformAccountSession
+import com.example.player.AppleMusicWebViewConfig
 import com.example.ui.components.AppIcons
 import com.example.ui.components.PlatformBrandIcon
 import com.example.ui.theme.BlushPink
@@ -67,6 +68,7 @@ fun PlatformsScreen(
     onLogoutPlatform: (MusicPlatform) -> Unit,
     onOpenPlatformPlaylists: (MusicPlatform) -> Unit = {},
     onCheckSessionsValidity: () -> Unit = {},
+    onChangeAppleStorefront: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val loggedInSessions = remember(accountSessions) {
@@ -79,6 +81,7 @@ fun PlatformsScreen(
         loggedInSessions.firstOrNull { !it.avatarUrl.isNullOrBlank() } ?: loggedInSessions.firstOrNull()
     }
     var showEditSourcesDialog by remember { mutableStateOf(false) }
+    var showAppleRegionDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier
@@ -187,9 +190,69 @@ fun PlatformsScreen(
                     onLogin = { onLoginPlatform(platform) },
                     onSync = { onSyncPlatform(platform) },
                     onLogout = { onLogoutPlatform(platform) },
+                    onOpenAppleRegionPicker = { showAppleRegionDialog = true },
                 )
             }
         }
+    }
+
+    if (showAppleRegionDialog) {
+        val currentSf = accountSessions[MusicPlatform.APPLE_MUSIC]?.effectiveStorefront() ?: "cn"
+        AlertDialog(
+            onDismissRequest = { showAppleRegionDialog = false },
+            shape = RectangleShape,
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+            title = {
+                Text(
+                    text = "Apple Music 订阅地区",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "请与 Apple ID 订阅所在国家/地区一致（否则会被强制降级为 30 秒试听）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    AppleMusicWebViewConfig.STOREFRONT_OPTIONS.forEach { option ->
+                        val selected = currentSf == option.code
+                        Surface(
+                            shape = RectangleShape,
+                            color = if (selected) BlushPink.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (selected) BlushPink else MaterialTheme.colorScheme.outlineVariant,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onChangeAppleStorefront(option.code)
+                                    showAppleRegionDialog = false
+                                },
+                        ) {
+                            Text(
+                                text = option.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                color = if (selected) BlushPink else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAppleRegionDialog = false }) {
+                    Text("关闭", color = BlushPink, fontWeight = FontWeight.SemiBold)
+                }
+            },
+        )
     }
 
     if (showEditSourcesDialog) {
@@ -287,6 +350,7 @@ private fun CompactPlatformRow(
     onLogin: () -> Unit,
     onSync: () -> Unit,
     onLogout: () -> Unit,
+    onOpenAppleRegionPicker: () -> Unit = {},
 ) {
     val isExpired = session.isLoggedIn && session.isSessionExpired
 
@@ -379,36 +443,61 @@ private fun CompactPlatformRow(
                 if (session.isLoggedIn && !isExpired) {
                     val vipBadge = session.formatVipBadgeText()
                     val isVipActive = vipBadge != null
-                    Surface(
-                        shape = RectangleShape,
-                        color = if (isVipActive) {
-                            Color(0xFFFFC107).copy(alpha = 0.16f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        },
-                        border = BorderStroke(
-                            width = 0.8.dp,
-                            color = if (isVipActive) {
-                                Color(0xFFFFB300).copy(alpha = 0.65f)
-                            } else {
-                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
-                            },
-                        ),
-                        modifier = Modifier.testTag("platform_vip_badge_${platform.name.lowercase()}"),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            text = vipBadge ?: "未开通会员",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (isVipActive) FontWeight.SemiBold else FontWeight.Normal,
+                        Surface(
+                            shape = RectangleShape,
                             color = if (isVipActive) {
-                                Color(0xFFD98200)
+                                Color(0xFFFFC107).copy(alpha = 0.16f)
                             } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                                MaterialTheme.colorScheme.surfaceContainerHigh
                             },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                        )
+                            border = BorderStroke(
+                                width = 0.8.dp,
+                                color = if (isVipActive) {
+                                    Color(0xFFFFB300).copy(alpha = 0.65f)
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                                },
+                            ),
+                            modifier = Modifier.testTag("platform_vip_badge_${platform.name.lowercase()}"),
+                        ) {
+                            Text(
+                                text = vipBadge ?: "未开通会员",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (isVipActive) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isVipActive) {
+                                    Color(0xFFD98200)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                        if (platform == MusicPlatform.APPLE_MUSIC) {
+                            Surface(
+                                shape = RectangleShape,
+                                color = BlushPink.copy(alpha = 0.14f),
+                                border = BorderStroke(0.8.dp, BlushPink.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clickable(onClick = onOpenAppleRegionPicker)
+                                    .testTag("apple_storefront_badge"),
+                            ) {
+                                Text(
+                                    text = session.formatAppleStorefrontBadge(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = BlushPink,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }

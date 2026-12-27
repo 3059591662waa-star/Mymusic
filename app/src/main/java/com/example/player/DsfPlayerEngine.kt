@@ -23,10 +23,13 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
+import android.view.ViewGroup
 import androidx.core.content.ContextCompat
 import com.example.data.DsfLibraryRepository
 import com.example.data.DsfTrackEntity
 import com.example.data.DspPreferencesRepository
+import com.example.data.MusicPlatform
+import com.example.data.PlatformAccountSession
 import com.example.data.PlaybackResolutionOutcome
 import com.example.data.RepeatMode
 import com.example.data.ResolvedStreamInfo
@@ -104,6 +107,8 @@ class DsfPlayerEngine(
     private val libraryRepository: DsfLibraryRepository,
     private val dspPreferencesRepository: DspPreferencesRepository,
     private val streamingRepository: StreamingPlatformRepository,
+    private val queueStore: com.example.data.PlaybackQueueStore? = null,
+    private val appleCredentialStore: AppleCredentialStore? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val audioExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -149,11 +154,26 @@ class DsfPlayerEngine(
     @Volatile
     private var activeMediaPlayer: MediaPlayer? = null
 
+    private val appleWebPlayer = AppleMusicWebPlayer(
+        context = context,
+        credentialStore = appleCredentialStore,
+    )
+
+    @Volatile
+    private var lastQueuePersistMs: Long = 0L
+
+    @Volatile
+    private var isAppleWebPlaybackActive: Boolean = false
+
     @Volatile
     private var pausedByTransientFocusLoss: Boolean = false
 
     @Volatile
     private var isAudioFocusDucked: Boolean = false
+
+    fun attachAppleWebHostContainer(container: ViewGroup?) {
+        appleWebPlayer.attachHostContainer(container)
+    }
 
     private var vipSwitchCountdownJob: Job? = null
     private val nextVipPromptId = AtomicLong(1L)
@@ -186,6 +206,7 @@ class DsfPlayerEngine(
     init {
         registerAudioRouteListeners()
         refreshOutputDeviceInfo()
+        restorePersistedQueue()
         scope.launch {
             var hasInitialEmission = false
             dspPreferencesRepository.dspSettings.collect { settings ->
@@ -213,6 +234,9 @@ class DsfPlayerEngine(
                     abandonAudioFocus()
                     runCatching { activeAudioTrack?.setVolume(1.0f) }
                     runCatching { activeMediaPlayer?.setVolume(1.0f, 1.0f) }
+                    if (isAppleWebPlaybackActive) {
+                        appleWebPlayer.setVolume(1.0f)
+                    }
                     if (settings.audioFocusMode != AudioFocusMode.NONE && _state.value.isPlaying) {
                         requestAudioFocus()
                     }
@@ -333,6 +357,9 @@ class DsfPlayerEngine(
                 if (mp.isPlaying) mp.pause()
             }
         }
+        if (isAppleWebPlaybackActive) {
+            appleWebPlayer.pause()
+        }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             pause()
         } else {
@@ -340,7 +367,41 @@ class DsfPlayerEngine(
         }
     }
 
+    fun persistQueueNow() {
+        val current = _state.value
+        lastQueuePersistMs = SystemClock.elapsedRealtime()
+        queueStore?.save(current.queue, current.currentIndex, current.positionMs)
+    }
+
+    private fun maybePersistQueueThrottled() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastQueuePersistMs >= 5_000L) {
+            persistQueueNow()
+        }
+    }
+
+    private fun restorePersistedQueue() {
+        val restored = queueStore?.load() ?: return
+        val tracks = restored.tracks
+        if (tracks.isEmpty()) return
+        val idx = restored.currentIndex.coerceIn(0, tracks.lastIndex)
+        val track = tracks[idx]
+        _state.update {
+            it.copy(
+                queue = tracks,
+                currentIndex = idx,
+                currentTrack = track,
+                isPlaying = false,
+                isBuffering = false,
+                positionMs = restored.positionMs.coerceIn(0L, track.durationMs.coerceAtLeast(restored.positionMs)),
+                durationMs = track.durationMs,
+                errorMessage = null,
+            )
+        }
+    }
+
     fun release() {
+        persistQueueNow()
         if (becomingNoisyRegistered) {
             runCatching { context.unregisterReceiver(becomingNoisyReceiver) }
             becomingNoisyRegistered = false
@@ -350,6 +411,7 @@ class DsfPlayerEngine(
             audioDeviceCallbackRegistered = false
         }
         stopAndClear()
+        appleWebPlayer.release()
     }
 
     private fun findPreferredUsbDevice(): AudioDeviceInfo? {
@@ -437,6 +499,7 @@ class DsfPlayerEngine(
                 errorMessage = null,
             )
         }
+        persistQueueNow()
         startPlaybackOfTrack(tracks[startIndex], startPositionMs = 0L, autoPlay = true)
     }
 
@@ -449,6 +512,7 @@ class DsfPlayerEngine(
         if (currentQueue.none { it.uriString == track.uriString }) {
             currentQueue.add(track)
             _state.update { it.copy(queue = currentQueue) }
+            persistQueueNow()
         }
     }
 
@@ -477,6 +541,7 @@ class DsfPlayerEngine(
                 currentTrack = queue[newIndex],
             )
         }
+        persistQueueNow()
         if (removedCurrent) {
             startPlaybackOfTrack(queue[newIndex], 0L, autoPlay = current.isPlaying)
         }
@@ -491,7 +556,7 @@ class DsfPlayerEngine(
         if (_state.value.isPlaying) {
             pause()
         } else {
-            if (activeAudioTrack == null && activeMediaPlayer == null) {
+            if (activeAudioTrack == null && activeMediaPlayer == null && !isAppleWebPlaybackActive) {
                 startPlaybackOfTrack(track, _state.value.positionMs, autoPlay = true)
             } else {
                 resume()
@@ -511,6 +576,9 @@ class DsfPlayerEngine(
                 if (mp.isPlaying) mp.pause()
             }
         }
+        if (isAppleWebPlaybackActive) {
+            appleWebPlayer.pause()
+        }
         _state.update {
             it.copy(
                 isPlaying = false,
@@ -519,6 +587,7 @@ class DsfPlayerEngine(
                 peakDbRight = -60f,
             )
         }
+        persistQueueNow()
         DsfPlaybackService.sync(context, _state.value)
     }
 
@@ -548,6 +617,10 @@ class DsfPlayerEngine(
                 }
             }
         }
+        if (isAppleWebPlaybackActive) {
+            appleWebPlayer.setVolume(vol)
+            appleWebPlayer.resume()
+        }
         _state.update { it.copy(isPlaying = true, errorMessage = null) }
         DsfPlaybackService.sync(context, _state.value)
     }
@@ -559,7 +632,9 @@ class DsfPlayerEngine(
         val clamped = positionMs.coerceIn(0L, maxDur)
         pendingSeekMs.set(clamped)
         _state.update { it.copy(positionMs = clamped) }
-        if (activeAudioTrack == null && activeMediaPlayer == null) {
+        if (isAppleWebPlaybackActive) {
+            appleWebPlayer.seekTo(clamped)
+        } else if (activeAudioTrack == null && activeMediaPlayer == null) {
             startPlaybackOfTrack(track, clamped, autoPlay = current.isPlaying)
         }
     }
@@ -615,6 +690,7 @@ class DsfPlayerEngine(
                 errorMessage = null,
             )
         }
+        persistQueueNow()
         startPlaybackOfTrack(track, 0L, autoPlay = true)
     }
 
@@ -646,6 +722,7 @@ class DsfPlayerEngine(
         releasePlaybackLocks()
         releaseActiveOutputs()
         abandonAudioFocus()
+        queueStore?.clear()
         _state.update {
             it.copy(
                 queue = emptyList(),
@@ -840,6 +917,26 @@ class DsfPlayerEngine(
                     runDsdPlaybackLoop(taskId, cancelFlag, track, startPositionMs, autoPlay)
                 } else {
                     val isRemoteTrack = isRemoteSource(track)
+                    val isAppleTrack = track.platformSource == MusicPlatform.APPLE_MUSIC.name &&
+                        (preResolvedStream == null || preResolvedStream.url.startsWith("applemusic-drm://")) &&
+                        !track.platformTrackId.isNullOrBlank()
+                    if (isAppleTrack) {
+                        val appleSession = runBlocking { streamingRepository.getApplePlaybackSession() }
+                        if (isTaskCancelled(taskId, cancelFlag)) return@execute
+                        if (appleSession.isLoggedIn && !appleSession.isSessionExpired && appleSession.authCookieOrToken.isNotBlank()) {
+                            startAppleMusicWebPlayback(
+                                taskId = taskId,
+                                cancelFlag = cancelFlag,
+                                track = track,
+                                appleSession = appleSession,
+                                startPositionMs = startPositionMs,
+                                autoPlay = autoPlay,
+                                allowVipSearchFallback = allowVipSearchFallback,
+                            )
+                            return@execute
+                        }
+                    }
+
                     var resolvedUrl: String? = null
                     var headers: Map<String, String> = emptyMap()
                     var activeStreamInfo: ResolvedStreamInfo? = preResolvedStream
@@ -944,6 +1041,164 @@ class DsfPlayerEngine(
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
             }
         }
+    }
+
+    private fun startAppleMusicWebPlayback(
+        taskId: Long,
+        cancelFlag: AtomicBoolean,
+        track: DsfTrackEntity,
+        appleSession: PlatformAccountSession,
+        startPositionMs: Long,
+        autoPlay: Boolean,
+        allowVipSearchFallback: Boolean,
+    ) {
+        val storefront = appleSession.effectiveStorefront()
+        val trackId = track.platformTrackId.orEmpty()
+        isAppleWebPlaybackActive = true
+        var appleTick = 0L
+        var lastSyncedPlaying: Boolean? = null
+
+        appleWebPlayer.setVolume(if (isAudioFocusDucked) 0.25f else 1.0f)
+        appleWebPlayer.playTrack(
+            sessionId = taskId,
+            trackId = trackId,
+            title = track.title,
+            artist = track.artist,
+            expectedDurationMs = track.durationMs,
+            storefront = storefront,
+            developerToken = appleSession.refreshToken,
+            userToken = appleSession.authCookieOrToken,
+            startPositionMs = startPositionMs,
+            autoPlay = autoPlay,
+            listener = object : AppleMusicWebPlayer.Listener {
+                override fun onStateChanged(
+                    sessionId: Long,
+                    isPlaying: Boolean,
+                    positionMs: Long,
+                    durationMs: Long,
+                    storefront: String,
+                ) {
+                    if (sessionId != activeTrackTaskId || cancelFlag.get()) return
+                    if (isPausedFlag.get() && isPlaying) {
+                        appleWebPlayer.pause()
+                    }
+                    val effectivePlaying = !isPausedFlag.get() && isPlaying
+                    val effectiveDuration = durationMs.takeIf { it > 0L } ?: track.durationMs
+                    val bars = if (effectivePlaying) {
+                        val phase = appleTick * 0.28
+                        appleTick++
+                        List(28) { i ->
+                            (0.28f + 0.44f * abs(sin(phase + i * 0.37)).toFloat()).coerceIn(0.08f, 0.90f)
+                        }
+                    } else {
+                        List(28) { 0.04f }
+                    }
+                    _state.update { cur ->
+                        cur.copy(
+                            isBuffering = false,
+                            isPlaying = effectivePlaying,
+                            positionMs = positionMs.coerceIn(0L, effectiveDuration.coerceAtLeast(positionMs)),
+                            durationMs = effectiveDuration,
+                            outputPcmSampleRateHz = 44_100,
+                            decimationRatio = 1,
+                            lpfCutoffHz = 0,
+                            sacdGainBoost6Db = false,
+                            activeStreamQualityLabel = "Apple Music · DRM 完整播放 (${storefront.uppercase()})",
+                            actualSourceBitrateBps = 256_000,
+                            actualSourceSampleRateHz = 44_100,
+                            actualSourceMime = "audio/mp4",
+                            waveformLevels = bars,
+                            peakDbLeft = if (effectivePlaying) -8f else -60f,
+                            peakDbRight = if (effectivePlaying) -8f else -60f,
+                            errorMessage = null,
+                        )
+                    }
+                    if (effectivePlaying) {
+                        maybePersistQueueThrottled()
+                    }
+                    if (lastSyncedPlaying != effectivePlaying) {
+                        lastSyncedPlaying = effectivePlaying
+                        DsfPlaybackService.sync(context, _state.value)
+                    }
+                }
+
+                override fun onAuthMessage(sessionId: Long, message: String) {
+                    if (sessionId != activeTrackTaskId || cancelFlag.get()) return
+                    _state.update {
+                        it.copy(
+                            isPlaying = false,
+                            isBuffering = false,
+                            errorMessage = message,
+                        )
+                    }
+                }
+
+                override fun onEnded(sessionId: Long) {
+                    if (sessionId != activeTrackTaskId || cancelFlag.get()) return
+                    isAppleWebPlaybackActive = false
+                    scope.launch { handleTrackCompleted(taskId) }
+                }
+
+                override fun onFailure(sessionId: Long, reason: String, previewOnly: Boolean) {
+                    if (sessionId != activeTrackTaskId || cancelFlag.get()) return
+                    isAppleWebPlaybackActive = false
+                    if (!allowVipSearchFallback) {
+                        releasePlaybackLocks()
+                        _state.update {
+                            it.copy(
+                                isPlaying = false,
+                                isBuffering = false,
+                                errorMessage = reason,
+                            )
+                        }
+                        DsfPlaybackService.sync(context, _state.value)
+                        return
+                    }
+                    audioExecutor.execute {
+                        if (isTaskCancelled(taskId, cancelFlag)) return@execute
+                        val outcome = runBlocking {
+                            streamingRepository.resolveForPlaybackWithVipFallback(track, activePlaybackQuality)
+                        }
+                        if (isTaskCancelled(taskId, cancelFlag)) return@execute
+                        when (outcome) {
+                            is PlaybackResolutionOutcome.Playable -> {
+                                scope.launch {
+                                    startPlaybackOfTrack(
+                                        track = track,
+                                        startPositionMs = startPositionMs,
+                                        autoPlay = autoPlay,
+                                        preResolvedStream = outcome.stream,
+                                        allowVipSearchFallback = false,
+                                    )
+                                }
+                            }
+                            is PlaybackResolutionOutcome.NeedsVipSwitch -> {
+                                scope.launch {
+                                    presentVipSwitchPrompt(
+                                        taskId = taskId,
+                                        originalTrack = track,
+                                        reasonText = reason,
+                                        candidates = outcome.candidates,
+                                        fallbackTrialStream = outcome.fallbackTrialStream,
+                                    )
+                                }
+                            }
+                            is PlaybackResolutionOutcome.Failed -> {
+                                releasePlaybackLocks()
+                                _state.update {
+                                    it.copy(
+                                        isPlaying = false,
+                                        isBuffering = false,
+                                        errorMessage = reason,
+                                    )
+                                }
+                                DsfPlaybackService.sync(context, _state.value)
+                            }
+                        }
+                    }
+                }
+            },
+        )
     }
 
     private fun runDsdPlaybackLoop(
@@ -2501,6 +2756,10 @@ class DsfPlayerEngine(
                 mp.release()
             }
         }
+        if (isAppleWebPlaybackActive) {
+            isAppleWebPlaybackActive = false
+            appleWebPlayer.stop()
+        }
     }
 
     private fun releaseActiveOutputs() {
@@ -2536,6 +2795,9 @@ class DsfPlayerEngine(
                 isAudioFocusDucked = true
                 runCatching { activeAudioTrack?.setVolume(0.25f) }
                 runCatching { activeMediaPlayer?.setVolume(0.25f, 0.25f) }
+                if (isAppleWebPlaybackActive) {
+                    appleWebPlayer.setVolume(0.25f)
+                }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 // 重新获得焦点，恢复音量或继续播放
@@ -2545,10 +2807,13 @@ class DsfPlayerEngine(
                     isAudioFocusDucked = false
                     runCatching { activeAudioTrack?.setVolume(1.0f) }
                     runCatching { activeMediaPlayer?.setVolume(1.0f, 1.0f) }
+                    if (isAppleWebPlaybackActive) {
+                        appleWebPlayer.setVolume(1.0f)
+                    }
                     if (resumeNeeded && !_state.value.isPlaying) {
                         val track = _state.value.currentTrack
                         if (track != null) {
-                            if (activeAudioTrack == null && activeMediaPlayer == null) {
+                            if (activeAudioTrack == null && activeMediaPlayer == null && !isAppleWebPlaybackActive) {
                                 startPlaybackOfTrack(track, _state.value.positionMs, autoPlay = true)
                             } else {
                                 resume()

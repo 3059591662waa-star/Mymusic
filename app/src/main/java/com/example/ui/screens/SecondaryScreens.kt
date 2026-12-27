@@ -49,6 +49,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.runtime.rememberCoroutineScope
+import com.example.share.PreparedTrackShare
+import com.example.share.TrackShareHelper
+import kotlinx.coroutines.launch
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -778,10 +783,14 @@ fun ShareTrackContent(
     positionMs: Long,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    onPrepareAudioShare: (suspend (DsfTrackEntity) -> Result<PreparedTrackShare>)? = null,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
+    var isPreparingAudio by remember { mutableStateOf(false) }
+    var shareStatusText by remember { mutableStateOf<String?>(null) }
 
     if (track == null) {
         Box(
@@ -807,25 +816,59 @@ fun ShareTrackContent(
         buildShareLinkText(track, qualityLabel, activeLyricExcerpt)
     }
 
+    fun startShareIntent(intent: Intent, targetPackage: String?, appDisplayName: String) {
+        if (targetPackage != null) {
+            val directIntent = Intent(intent).setPackage(targetPackage)
+            val launched = runCatching { context.startActivity(directIntent) }.isSuccess
+            if (!launched) {
+                Toast.makeText(context, "未检测到${appDisplayName}，已打开系统分享面板", Toast.LENGTH_SHORT).show()
+                runCatching {
+                    context.startActivity(Intent.createChooser(intent, "分享「${track.title}」"))
+                }
+            }
+        } else {
+            runCatching {
+                context.startActivity(Intent.createChooser(intent, "分享「${track.title}」"))
+            }
+        }
+    }
+
     fun launchShare(targetPackage: String?, appDisplayName: String) {
-        val baseIntent = Intent(Intent.ACTION_SEND).apply {
+        if (isPreparingAudio) return
+        val fallbackTextIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, "分享歌曲：${track.title}")
             putExtra(Intent.EXTRA_TEXT, shareText)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        if (targetPackage != null) {
-            val directIntent = Intent(baseIntent).setPackage(targetPackage)
-            val launched = runCatching { context.startActivity(directIntent) }.isSuccess
-            if (!launched) {
-                Toast.makeText(context, "未检测到${appDisplayName}，已打开系统分享面板", Toast.LENGTH_SHORT).show()
-                runCatching {
-                    context.startActivity(Intent.createChooser(baseIntent, "分享「${track.title}」到社交软件"))
-                }
+        val preparer = onPrepareAudioShare
+        if (preparer == null) {
+            startShareIntent(fallbackTextIntent, targetPackage, appDisplayName)
+            return
+        }
+        scope.launch {
+            isPreparingAudio = true
+            shareStatusText = if (track.uriString.startsWith("file://") || track.uriString.startsWith("content://")) {
+                "正在准备本地音频文件..."
+            } else {
+                "正在下载音频文件以便一并分享..."
             }
-        } else {
-            runCatching {
-                context.startActivity(Intent.createChooser(baseIntent, "分享「${track.title}」到社交软件"))
+            val result = preparer(track)
+            isPreparingAudio = false
+            result.onSuccess { prepared ->
+                shareStatusText = "已准备音频文件：${prepared.fileName}"
+                val audioIntent = TrackShareHelper.buildShareAudioIntent(
+                    audioUri = prepared.contentUri,
+                    mimeType = prepared.mimeType,
+                    subject = "分享歌曲：${track.title}",
+                    shareText = shareText,
+                )
+                startShareIntent(audioIntent, targetPackage, appDisplayName)
+            }.onFailure { err ->
+                val reason = err.message ?: "无法下载音频文件"
+                shareStatusText = reason
+                Toast.makeText(context, "$reason，已改为分享文案", Toast.LENGTH_SHORT).show()
+                startShareIntent(fallbackTextIntent, targetPackage, appDisplayName)
             }
         }
     }
@@ -881,11 +924,42 @@ fun ShareTrackContent(
             shape = RectangleShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = shareText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "分享时将自动附带音频文件与上述文案（本地音乐直接打包原文件）。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = BlushPink.copy(alpha = 0.9f),
+                )
+            }
+        }
+
+        if (isPreparingAudio) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = BlushPink,
+                )
+                Text(
+                    text = shareStatusText ?: "正在准备音频文件...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BlushPink,
+                )
+            }
+        } else if (!shareStatusText.isNullOrBlank()) {
             Text(
-                text = shareText,
+                text = shareStatusText!!,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(14.dp),
             )
         }
 

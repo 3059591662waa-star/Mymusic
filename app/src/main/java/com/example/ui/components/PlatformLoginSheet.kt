@@ -7,9 +7,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -18,6 +18,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -82,17 +83,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.example.data.MusicPlatform
 import com.example.data.StreamingPlatformRepository
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.example.player.AppleCredentialStore
+import com.example.player.AppleLoginPageDetector
+import com.example.player.AppleMusicWebViewConfig
 import com.example.ui.LibresodaLoginUiState
 import com.example.ui.theme.BlushPink
 import com.example.ui.theme.MonoTimeStyle
 import com.example.ui.theme.SignalTeal
 import org.json.JSONArray
-
-private const val DESKTOP_CHROME_UA =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
-private const val MOBILE_CHROME_UA =
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+import org.json.JSONObject
 
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
@@ -104,12 +106,23 @@ fun PlatformLoginScreen(
     onCheckLibresodaQr: () -> Unit,
     onBack: () -> Unit,
     onCompleteWithCookies: (MusicPlatform, String) -> Unit,
+    initialAppleStorefront: String = "cn",
 ) {
     BackHandler { onBack() }
 
-    val context = LocalContext.current
+    var selectedStorefront by remember(platform, initialAppleStorefront) {
+        mutableStateOf(AppleMusicWebViewConfig.normalizeStorefront(initialAppleStorefront))
+    }
+    val initialUrl = remember(platform, initialAppleStorefront) {
+        if (platform == MusicPlatform.APPLE_MUSIC) {
+            AppleMusicWebViewConfig.buildStorefrontUrl(selectedStorefront)
+        } else {
+            platform.loginUrl
+        }
+    }
+
     var loadProgress by remember(platform) { mutableIntStateOf(0) }
-    var currentUrl by remember(platform) { mutableStateOf(platform.loginUrl) }
+    var currentUrl by remember(platform) { mutableStateOf(initialUrl) }
     var canGoBack by remember(platform) { mutableStateOf(false) }
     var webViewRef by remember(platform) { mutableStateOf<WebView?>(null) }
 
@@ -119,6 +132,16 @@ fun PlatformLoginScreen(
     // Soda Music supports libresoda QR login + Desktop web fallback
     var sodaUseApiMode by remember(platform) { mutableStateOf(true) }
     var sodaServerUrl by remember(platform) { mutableStateOf(libresodaLoginState.serverUrl) }
+
+    val context = LocalContext.current
+    val appleCredentialStore = remember(platform) {
+        if (platform == MusicPlatform.APPLE_MUSIC) AppleCredentialStore(context) else null
+    }
+    var hasSavedAppleCreds by remember(platform) {
+        mutableStateOf(appleCredentialStore?.hasCredentials() == true)
+    }
+    var showAppleCredDialog by remember { mutableStateOf(false) }
+    var appleAutoFillNotice by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -222,8 +245,9 @@ fun PlatformLoginScreen(
                                     extractAppleTempTokensAndComplete(
                                         webView = webViewRef,
                                         currentUrl = currentUrl,
-                                        loginUrl = platform.loginUrl,
+                                        loginUrl = AppleMusicWebViewConfig.buildStorefrontUrl(selectedStorefront),
                                         cookieDomainHint = platform.cookieDomainHint,
+                                        selectedStorefront = selectedStorefront,
                                         onResult = { payload ->
                                             onCompleteWithCookies(MusicPlatform.APPLE_MUSIC, payload)
                                         },
@@ -316,22 +340,83 @@ fun PlatformLoginScreen(
                         color = MaterialTheme.colorScheme.surfaceContainer,
                         border = BorderStroke(1.dp, platform.accentColor.copy(alpha = 0.35f)),
                     ) {
-                        Text(
-                            text = "登录说明：本页面直接访问 Apple Music 官方网页端，登录后点击下方「完成同步」自动提取临时网页凭证（无需固定 Developer Token），并在凭证失效时自动提醒重新登录。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(12.dp),
-                        )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "请确保所选地区与 Apple ID 订阅地区一致（如美区选 US，国区选 CN），不一致会被强制降级为 30 秒试听。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = appleAutoFillNotice
+                                        ?: if (hasSavedAppleCreds) {
+                                            "已保存加密凭证（${appleCredentialStore?.getMaskedAppleId().orEmpty()}）"
+                                        } else {
+                                            "可选：加密保存账号以在过期时自动填充（验证码需手动输入）"
+                                        },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (appleAutoFillNotice != null) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = { showAppleCredDialog = true },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("apple_autofill_config_button"),
+                                ) {
+                                    Text(
+                                        text = if (hasSavedAppleCreds) "管理凭证" else "自动填充",
+                                        color = BlushPink,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                AppleMusicWebViewConfig.STOREFRONT_OPTIONS.forEach { option ->
+                                    val isSelected = selectedStorefront == option.code
+                                    FilterChip(
+                                        selected = isSelected,
+                                        onClick = {
+                                            selectedStorefront = option.code
+                                            val targetUrl = AppleMusicWebViewConfig.buildStorefrontUrl(option.code)
+                                            currentUrl = targetUrl
+                                            webViewRef?.loadUrl(targetUrl)
+                                        },
+                                        shape = RectangleShape,
+                                        label = { Text(option.label, maxLines = 1) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = BlushPink.copy(alpha = 0.2f),
+                                            selectedLabelColor = BlushPink,
+                                        ),
+                                        modifier = Modifier.testTag("apple_storefront_chip_${option.code}"),
+                                    )
+                                }
+                            }
+                        }
                     }
                     DesktopAwareWebViewSection(
                         platform = platform,
+                        initialUrl = initialUrl,
                         useDesktopMode = useDesktopMode,
                         onToggleDesktopMode = { desktop ->
                             useDesktopMode = desktop
                             webViewRef?.apply {
-                                settings.userAgentString = if (desktop) DESKTOP_CHROME_UA else MOBILE_CHROME_UA
-                                settings.useWideViewPort = desktop
-                                settings.loadWithOverviewMode = desktop
+                                AppleMusicWebViewConfig.configureDrmWebView(this, desktopMode = desktop)
                                 reload()
                             }
                         },
@@ -340,9 +425,71 @@ fun PlatformLoginScreen(
                         onPageStateChange = { url, back ->
                             currentUrl = url
                             canGoBack = back
+                            AppleMusicWebViewConfig.flushCookies()
+                            AppleMusicWebViewConfig.extractStorefrontFromUrl(url)?.let { detected ->
+                                selectedStorefront = detected
+                            }
+                            val wv = webViewRef
+                            val store = appleCredentialStore
+                            if (wv != null && store != null && AppleLoginPageDetector.isAppleLoginUrl(url)) {
+                                if (store.hasCredentials() && store.rateLimiter.tryAcquire()) {
+                                    store.load()?.let { creds ->
+                                        val emailJs = JSONObject.quote(creds.appleId)
+                                        val pwdJs = JSONObject.quote(creds.password)
+                                        val js = """
+                                            (function(){
+                                              try {
+                                                var txt = (document.body && document.body.innerText || "").toLowerCase();
+                                                var has2fa = !!document.querySelector('input[autocomplete="one-time-code"], input[id*="verify"], input[name*="securityCode"]');
+                                                if (has2fa || txt.indexOf("验证码") >= 0 || txt.indexOf("two-factor") >= 0 || txt.indexOf("verification code") >= 0) {
+                                                  return "TWO_FACTOR";
+                                                }
+                                                var e = document.querySelector('input[type="email"], input#account_name_text_field, input[autocomplete="username"]');
+                                                var p = document.querySelector('input[type="password"], input#password_text_field');
+                                                if (!e && !p) return "NO_FORM";
+                                                function sv(el, v) {
+                                                  var s = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+                                                  if (s) s.call(el, v); else el.value = v;
+                                                  el.dispatchEvent(new Event("input", { bubbles: true }));
+                                                  el.dispatchEvent(new Event("change", { bubbles: true }));
+                                                }
+                                                if (e && !e.value) sv(e, $emailJs);
+                                                if (p && !p.value) sv(p, $pwdJs);
+                                                return "FILLED";
+                                              } catch (err) { return "ERR"; }
+                                            })();
+                                        """.trimIndent()
+                                        wv.evaluateJavascript(js) { raw ->
+                                            when (raw.orEmpty().replace("\"", "")) {
+                                                "TWO_FACTOR" -> appleAutoFillNotice = "检测到验证码步骤，请手动输入验证码"
+                                                "FILLED" -> appleAutoFillNotice = "已自动填充 Apple ID，请继续确认或输入验证码"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         },
                         onWebViewReady = { webViewRef = it },
                     )
+                    if (showAppleCredDialog && appleCredentialStore != null) {
+                        AppleCredentialsDialog(
+                            hasExisting = hasSavedAppleCreds,
+                            maskedId = appleCredentialStore.getMaskedAppleId(),
+                            onSave = { email, password ->
+                                val ok = appleCredentialStore.save(email, password)
+                                hasSavedAppleCreds = ok
+                                appleAutoFillNotice = if (ok) "凭证已通过 Android Keystore 加密保存" else "保存失败，请检查输入"
+                                showAppleCredDialog = false
+                            },
+                            onClear = {
+                                appleCredentialStore.clear()
+                                hasSavedAppleCreds = false
+                                appleAutoFillNotice = "已清除本地保存的 Apple ID 凭证"
+                                showAppleCredDialog = false
+                            },
+                            onDismiss = { showAppleCredDialog = false },
+                        )
+                    }
                 }
 
                 MusicPlatform.SODA -> {
@@ -391,13 +538,12 @@ fun PlatformLoginScreen(
                     } else {
                         DesktopAwareWebViewSection(
                             platform = platform,
+                            initialUrl = platform.loginUrl,
                             useDesktopMode = useDesktopMode,
                             onToggleDesktopMode = { desktop ->
                                 useDesktopMode = desktop
                                 webViewRef?.apply {
-                                    settings.userAgentString = if (desktop) DESKTOP_CHROME_UA else MOBILE_CHROME_UA
-                                    settings.useWideViewPort = desktop
-                                    settings.loadWithOverviewMode = desktop
+                                    AppleMusicWebViewConfig.configureDrmWebView(this, desktopMode = desktop)
                                     reload()
                                 }
                             },
@@ -415,13 +561,12 @@ fun PlatformLoginScreen(
                 else -> {
                     DesktopAwareWebViewSection(
                         platform = platform,
+                        initialUrl = platform.loginUrl,
                         useDesktopMode = useDesktopMode,
                         onToggleDesktopMode = { desktop ->
                             useDesktopMode = desktop
                             webViewRef?.apply {
-                                settings.userAgentString = if (desktop) DESKTOP_CHROME_UA else MOBILE_CHROME_UA
-                                settings.useWideViewPort = desktop
-                                settings.loadWithOverviewMode = desktop
+                                AppleMusicWebViewConfig.configureDrmWebView(this, desktopMode = desktop)
                                 reload()
                             }
                         },
@@ -702,6 +847,7 @@ private fun LibresodaQrPreview(qr: StreamingPlatformRepository.LibresodaQrSessio
 @Composable
 private fun DesktopAwareWebViewSection(
     platform: MusicPlatform,
+    initialUrl: String,
     useDesktopMode: Boolean,
     onToggleDesktopMode: (Boolean) -> Unit,
     loadProgress: Int,
@@ -764,25 +910,19 @@ private fun DesktopAwareWebViewSection(
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
-                    val cm = CookieManager.getInstance()
-                    cm.setAcceptCookie(true)
                     WebView(ctx).apply {
                         layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT,
                         )
-                        cm.setAcceptThirdPartyCookies(this, true)
+                        AppleMusicWebViewConfig.configureDrmWebView(
+                            webView = this,
+                            desktopMode = useDesktopMode,
+                        )
                         settings.apply {
-                            javaScriptEnabled = true
-                            domStorageEnabled = true
-                            userAgentString = if (useDesktopMode) DESKTOP_CHROME_UA else MOBILE_CHROME_UA
-                            useWideViewPort = useDesktopMode
-                            loadWithOverviewMode = useDesktopMode
-                            layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
                             setSupportZoom(true)
                             builtInZoomControls = true
                             displayZoomControls = false
-                            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                         }
                         isVerticalScrollBarEnabled = true
                         isHorizontalScrollBarEnabled = true
@@ -801,6 +941,12 @@ private fun DesktopAwareWebViewSection(
                             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                 onProgressChange(newProgress)
                             }
+
+                            override fun onPermissionRequest(request: PermissionRequest?) {
+                                if (!AppleMusicWebViewConfig.handlePermissionRequest(request, this@apply)) {
+                                    super.onPermissionRequest(request)
+                                }
+                            }
                         }
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(
@@ -815,7 +961,7 @@ private fun DesktopAwareWebViewSection(
                                 onPageStateChange(url.orEmpty(), view?.canGoBack() == true)
                             }
                         }
-                        loadUrl(platform.loginUrl)
+                        loadUrl(initialUrl)
                         onWebViewReady(this)
                     }
                 },
@@ -829,19 +975,23 @@ private fun extractAppleTempTokensAndComplete(
     currentUrl: String,
     loginUrl: String,
     cookieDomainHint: String,
+    selectedStorefront: String,
     onResult: (String) -> Unit,
 ) {
     val cm = CookieManager.getInstance()
     cm.flush()
+    val urlStorefront = AppleMusicWebViewConfig.extractStorefrontFromUrl(currentUrl)
+    val fallbackStorefront = AppleMusicWebViewConfig.normalizeStorefront(urlStorefront, fallback = selectedStorefront)
     val cookies = listOfNotNull(
         cm.getCookie(currentUrl),
         cm.getCookie(loginUrl),
         cm.getCookie("https://music.apple.com"),
+        cm.getCookie("https://music.apple.com/$fallbackStorefront/"),
         cm.getCookie("https://$cookieDomainHint"),
     ).filter { it.isNotBlank() }.joinToString("; ")
 
     if (webView == null) {
-        onResult("APPLE_WEB_TEMP::::::$cookies")
+        onResult("APPLE_WEB_TEMP_V2::::::$fallbackStorefront:::$cookies")
         return
     }
 
@@ -850,11 +1000,13 @@ private fun extractAppleTempTokensAndComplete(
           try {
             var dev = "";
             var usr = "";
+            var sf = "";
             if (window.MusicKit && typeof window.MusicKit.getInstance === "function") {
               var inst = window.MusicKit.getInstance();
               if (inst) {
                 if (inst.developerToken) dev = String(inst.developerToken);
                 if (inst.musicUserToken) usr = String(inst.musicUserToken);
+                if (inst.storefrontId) sf = String(inst.storefrontId);
               }
             }
             if (!dev) {
@@ -862,7 +1014,12 @@ private fun extractAppleTempTokensAndComplete(
               if (meta && meta.content) {
                 var cfg = JSON.parse(decodeURIComponent(meta.content));
                 if (cfg && cfg.MEDIA_API && cfg.MEDIA_API.token) dev = String(cfg.MEDIA_API.token);
+                if (!sf && cfg && cfg.APP && cfg.APP.defaultStorefront) sf = String(cfg.APP.defaultStorefront);
               }
+            }
+            if (!sf && window.location && window.location.pathname) {
+              var seg = window.location.pathname.replace(/^\/+/, '').split('/')[0] || "";
+              if (/^[a-zA-Z]{2}$/.test(seg)) sf = seg.toLowerCase();
             }
             if (!usr && window.localStorage) {
               for (var i = 0; i < window.localStorage.length; i++) {
@@ -874,9 +1031,9 @@ private fun extractAppleTempTokensAndComplete(
                 }
               }
             }
-            return JSON.stringify([dev, usr]);
+            return JSON.stringify([dev, usr, sf]);
           } catch (e) {
-            return JSON.stringify(["", ""]);
+            return JSON.stringify(["", "", ""]);
           }
         })();
     """.trimIndent()
@@ -884,6 +1041,7 @@ private fun extractAppleTempTokensAndComplete(
     webView.evaluateJavascript(js) { rawJson ->
         var devTok = ""
         var userTok = ""
+        var jsStorefront = ""
         if (!rawJson.isNullOrBlank() && rawJson != "null") {
             runCatching {
                 val unwrapped = if (rawJson.startsWith("\"") && rawJson.endsWith("\"")) {
@@ -894,8 +1052,94 @@ private fun extractAppleTempTokensAndComplete(
                 val arr = JSONArray(unwrapped)
                 devTok = arr.optString(0).orEmpty().trim()
                 userTok = arr.optString(1).orEmpty().trim()
+                jsStorefront = arr.optString(2).orEmpty().trim()
             }
         }
-        onResult("APPLE_WEB_TEMP:::$devTok:::$userTok:::$cookies")
+        val finalStorefront = AppleMusicWebViewConfig.normalizeStorefront(
+            jsStorefront.ifBlank { urlStorefront },
+            fallback = fallbackStorefront,
+        )
+        AppleMusicWebViewConfig.flushCookies()
+        onResult("APPLE_WEB_TEMP_V2:::$devTok:::$userTok:::$finalStorefront:::$cookies")
     }
+}
+
+@Composable
+private fun AppleCredentialsDialog(
+    hasExisting: Boolean,
+    maskedId: String?,
+    onSave: (String, String) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var appleId by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RectangleShape,
+        title = { Text("Apple ID 加密自动填充") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = if (hasExisting && !maskedId.isNullOrBlank()) {
+                        "当前已加密保存：$maskedId。密码由 Android Keystore 加密存储，仅在检测到 Apple 登录页或会话过期时自动填充，验证码需由您手动输入。"
+                    } else {
+                        "密码将使用 Android Keystore（AES-GCM）加密保存，仅在检测到 Apple 登录页或会话过期时自动填充；普通播放失败不会自动重登，验证码需您手动输入。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = appleId,
+                    onValueChange = { appleId = it },
+                    singleLine = true,
+                    label = { Text("Apple ID 邮箱/手机号") },
+                    shape = RectangleShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("apple_cred_email_input"),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    singleLine = true,
+                    label = { Text("密码") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    shape = RectangleShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("apple_cred_password_input"),
+                )
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (hasExisting) {
+                    TextButton(
+                        onClick = onClear,
+                        modifier = Modifier.testTag("apple_cred_clear_button"),
+                    ) {
+                        Text("清除", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("取消")
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(appleId, password) },
+                enabled = appleId.isNotBlank() && password.isNotEmpty(),
+                shape = RectangleShape,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BlushPink,
+                    contentColor = Color(0xFF3E101D),
+                ),
+                modifier = Modifier.testTag("apple_cred_save_button"),
+            ) {
+                Text("加密保存")
+            }
+        },
+    )
 }

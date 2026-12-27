@@ -28,11 +28,15 @@ class AppContainer(context: Context) {
     )
     val overlayManager = DesktopLyricsOverlayManager(context)
     val appUpdateManager = AppUpdateManager(context)
+    val appleCredentialStore = com.example.player.AppleCredentialStore(context)
+    val playbackQueueStore = com.example.data.PlaybackQueueStore(context)
     val playerEngine = DsfPlayerEngine(
         context = context,
         libraryRepository = libraryRepository,
         dspPreferencesRepository = dspPreferences,
         streamingRepository = streamingRepository,
+        queueStore = playbackQueueStore,
+        appleCredentialStore = appleCredentialStore,
     )
 }
 

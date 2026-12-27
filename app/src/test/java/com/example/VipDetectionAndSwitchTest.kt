@@ -197,6 +197,58 @@ class VipDetectionAndSwitchTest {
         assertTrue("Expected high score for exact match, got $exactScore", exactScore >= 90)
         assertEquals(0, StreamingPlatformRepository.scoreTrackMatch("晴天", "周杰伦", karaokeMatch))
         assertEquals(0, StreamingPlatformRepository.scoreTrackMatch("晴天", "周杰伦", unrelatedMatch))
+
+        val studioExact = OnlineTrackItem(
+            id = "qq_studio",
+            platform = MusicPlatform.QQ_MUSIC,
+            title = "晴天",
+            artist = "周杰伦",
+            album = "叶惠美",
+            coverUrl = null,
+            durationMs = 269_000L,
+            streamUrl = "",
+            platformUri = "platform://qq_music/qq_studio",
+        )
+        val liveVersion = studioExact.copy(
+            id = "qq_live",
+            title = "晴天 (Live)",
+            album = "地表最强世界巡回演唱会",
+            durationMs = 310_000L,
+        )
+        val coverVersion = studioExact.copy(
+            id = "qq_cover",
+            title = "晴天 (女生版翻唱)",
+            artist = "周杰伦",
+            durationMs = 210_000L,
+        )
+        val wrongArtistSameTitle = studioExact.copy(
+            id = "qq_wrong_artist",
+            artist = "某翻唱网红",
+            album = "翻唱合集",
+            durationMs = 220_000L,
+        )
+        val shortSnippet = studioExact.copy(
+            id = "qq_snippet",
+            durationMs = 28_000L,
+        )
+        val diffAlbumSameArtist = studioExact.copy(
+            id = "qq_other_album",
+            album = "热门精选集",
+            durationMs = 268_000L,
+        )
+
+        val studioScore = StreamingPlatformRepository.scoreTrackMatch("晴天", "周杰伦", "叶惠美", 269_000L, studioExact)
+        val diffAlbumScore = StreamingPlatformRepository.scoreTrackMatch("晴天", "周杰伦", "叶惠美", 269_000L, diffAlbumSameArtist)
+        val liveScore = StreamingPlatformRepository.scoreTrackMatch("晴天", "周杰伦", "叶惠美", 269_000L, liveVersion)
+        val coverScore = StreamingPlatformRepository.scoreTrackMatch("晴天", "周杰伦", "叶惠美", 269_000L, coverVersion)
+        val wrongArtistScore = StreamingPlatformRepository.scoreTrackMatch("晴天", "周杰伦", "叶惠美", 269_000L, wrongArtistSameTitle)
+        val snippetScore = StreamingPlatformRepository.scoreTrackMatch("晴天", "周杰伦", "叶惠美", 269_000L, shortSnippet)
+
+        assertTrue("Exact studio + album + duration must beat different album ($studioScore vs $diffAlbumScore)", studioScore > diffAlbumScore)
+        assertTrue("Exact studio must beat Live version ($studioScore vs $liveScore)", studioScore > liveScore)
+        assertTrue("Studio must heavily beat derivative cover ($studioScore vs $coverScore)", coverScore < 60)
+        assertTrue("Same-title different-artist song must be rejected ($wrongArtistScore)", wrongArtistScore < 60)
+        assertTrue("Short snippet must score lower than full track ($snippetScore vs $studioScore)", snippetScore < studioScore)
     }
 
     @Test

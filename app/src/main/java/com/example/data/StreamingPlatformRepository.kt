@@ -1,6 +1,7 @@
 package com.example.data
 
 import com.example.dsf.PlaybackQualityPreference
+import com.example.player.AppleMusicWebViewConfig
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -43,7 +44,10 @@ class StreamingPlatformRepository(
     @Volatile
     private var cachedAppleWebDevTokenAtMs: Long = 0L
 
-    private fun fetchAppleWebDeveloperToken(forceRefresh: Boolean = false): String {
+    private fun fetchAppleWebDeveloperToken(
+        forceRefresh: Boolean = false,
+        preferredStorefront: String = "cn",
+    ): String {
         val now = System.currentTimeMillis()
         if (!forceRefresh && cachedAppleWebDevToken.isNotBlank() && (now - cachedAppleWebDevTokenAtMs) < 6 * 3600_000L) {
             return cachedAppleWebDevToken
@@ -59,7 +63,14 @@ class StreamingPlatformRepository(
         )
         val scriptRegex = Regex("""(?:src|href)=["']([^"']*?/assets/[^"']+\.js)["']""", RegexOption.IGNORE_CASE)
 
-        for (pageUrl in listOf("https://music.apple.com/cn", "https://music.apple.com/us")) {
+        val sf = AppleMusicWebViewConfig.normalizeStorefront(preferredStorefront)
+        val candidatePages = listOf(
+            "https://music.apple.com/$sf/",
+            "https://music.apple.com/cn/",
+            "https://music.apple.com/us/",
+        ).distinct()
+
+        for (pageUrl in candidatePages) {
             val html = runCatching {
                 val req = Request.Builder()
                     .url(pageUrl)
@@ -127,7 +138,63 @@ class StreamingPlatformRepository(
         if (!forceRefresh && fromSession.startsWith("eyJ") && !fromSession.contains("PLACEHOLDER")) {
             return fromSession
         }
-        return fetchAppleWebDeveloperToken(forceRefresh = forceRefresh)
+        return fetchAppleWebDeveloperToken(
+            forceRefresh = forceRefresh,
+            preferredStorefront = session?.effectiveStorefront() ?: "cn",
+        )
+    }
+
+    private fun fetchAppleAccountStorefront(
+        developerToken: String,
+        userToken: String,
+    ): String? {
+        if (developerToken.isBlank() || userToken.isBlank()) return null
+        val req = Request.Builder()
+            .url("https://api.music.apple.com/v1/me/storefront")
+            .header("Authorization", "Bearer $developerToken")
+            .header("Music-User-Token", userToken)
+            .header("Origin", "https://music.apple.com")
+            .header("Referer", "https://music.apple.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+        val (code, json) = executeJsonWithStatus(req)
+        if (code !in 200..299 || json == null) return null
+        val rawId = json.optJSONArray("data")
+            ?.optJSONObject(0)
+            ?.optString("id")
+            .orEmpty()
+            .trim()
+        return rawId.takeIf { it.length == 2 && it.all { c -> c in 'a'..'z' || c in 'A'..'Z' } }?.lowercase()
+    }
+
+    suspend fun updateAppleStorefront(storefront: String): PlatformAccountSession = withContext(Dispatchers.IO) {
+        val normalized = AppleMusicWebViewConfig.normalizeStorefront(storefront)
+        accountStore.updateStorefront(MusicPlatform.APPLE_MUSIC, normalized)
+        accountStore.getSession(MusicPlatform.APPLE_MUSIC)
+    }
+
+    suspend fun getApplePlaybackSession(): PlatformAccountSession = withContext(Dispatchers.IO) {
+        val session = accountStore.getSession(MusicPlatform.APPLE_MUSIC)
+        if (!session.isLoggedIn || session.isSessionExpired || session.authCookieOrToken.isBlank()) {
+            return@withContext session
+        }
+        var updated = session
+        var devTok = effectiveAppleDeveloperToken(session)
+        if (devTok.isBlank()) {
+            devTok = fetchAppleWebDeveloperToken(forceRefresh = true, preferredStorefront = session.effectiveStorefront())
+        }
+        if (devTok.isNotBlank() && session.refreshToken != devTok) {
+            updated = updated.copy(refreshToken = devTok)
+            accountStore.saveSession(updated)
+        }
+        if (updated.storefrontCode.isBlank() && devTok.isNotBlank()) {
+            val apiSf = fetchAppleAccountStorefront(devTok, updated.authCookieOrToken)
+            if (!apiSf.isNullOrBlank()) {
+                accountStore.updateStorefront(MusicPlatform.APPLE_MUSIC, apiSf)
+                updated = accountStore.getSession(MusicPlatform.APPLE_MUSIC)
+            }
+        }
+        updated
     }
 
     suspend fun completeWebLogin(
@@ -143,6 +210,7 @@ class StreamingPlatformRepository(
             var avatarUrl: String? = null
             var storedToken = cookie
             var storedRefresh = ""
+            var storedStorefront = ""
 
             when (platform) {
                 MusicPlatform.NETEASE -> {
@@ -179,13 +247,18 @@ class StreamingPlatformRepository(
                 }
 
                 MusicPlatform.APPLE_MUSIC -> {
-                    val (parsedDev, parsedUser, _) = parseAppleWebAuthPayload(cookie)
-                    storedToken = parsedUser
-                    storedRefresh = parsedDev.ifBlank { fetchAppleWebDeveloperToken(forceRefresh = true) }
+                    val parsed = parseAppleWebAuthPayloadWithStorefront(cookie)
+                    storedToken = parsed.userToken
+                    val hintSf = AppleMusicWebViewConfig.normalizeStorefront(parsed.storefrontCode)
+                    storedRefresh = parsed.developerToken.ifBlank {
+                        fetchAppleWebDeveloperToken(forceRefresh = true, preferredStorefront = hintSf)
+                    }
                     require(storedToken.isNotBlank()) {
                         "未获取到 Apple Music 网页会话凭证，请先在页面内登录 Apple ID 后再点击完成同步。"
                     }
-                    displayName = "Apple Music 网页会话"
+                    val apiStorefront = fetchAppleAccountStorefront(storedRefresh, storedToken)
+                    storedStorefront = AppleMusicWebViewConfig.normalizeStorefront(apiStorefront ?: hintSf)
+                    displayName = "Apple Music (${storedStorefront.uppercase()})"
                 }
 
                 MusicPlatform.SODA -> {
@@ -206,6 +279,7 @@ class StreamingPlatformRepository(
                 refreshToken = storedRefresh,
                 lastSyncedAtMs = System.currentTimeMillis(),
                 isSessionExpired = false,
+                storefrontCode = storedStorefront,
             )
             accountStore.saveSession(session)
             runCatching { refreshPlatformVipStatus(platform) }
@@ -416,14 +490,22 @@ class StreamingPlatformRepository(
                 MusicPlatform.APPLE_MUSIC -> {
                     var devTok = effectiveAppleDeveloperToken(session)
                     if (devTok.isBlank()) {
-                        devTok = fetchAppleWebDeveloperToken(forceRefresh = true)
+                        devTok = fetchAppleWebDeveloperToken(
+                            forceRefresh = true,
+                            preferredStorefront = session.effectiveStorefront(),
+                        )
                     }
                     if (devTok.isNotBlank()) {
+                        val apiStorefront = fetchAppleAccountStorefront(devTok, token)
+                        if (!apiStorefront.isNullOrBlank() && apiStorefront != session.storefrontCode) {
+                            accountStore.updateStorefront(MusicPlatform.APPLE_MUSIC, apiStorefront)
+                        }
                         val req = Request.Builder()
                             .url("https://api.music.apple.com/v1/me/account?meta=subscription")
                             .header("Authorization", "Bearer $devTok")
                             .header("Music-User-Token", token)
                             .header("Origin", "https://music.apple.com")
+                            .header("Referer", AppleMusicWebViewConfig.buildStorefrontUrl(apiStorefront ?: session.effectiveStorefront()))
                             .build()
                         val (code, json) = executeJsonWithStatus(req)
                         if (code in 200..299 && json != null) {
@@ -1034,21 +1116,223 @@ class StreamingPlatformRepository(
     }
 
     /**
-     * Syncs only the platform's custom playlists into UserPlaylistStore.
-     * Deliberately keeps "我喜欢的音乐" decoupled from platform auto-likes.
+     * Syncs both the platform's custom playlists into [UserPlaylistStore] and the platform's
+     * liked/favorite tracks into [PlatformFavoriteDao] (which backs the in-app "我喜欢的音乐" playlist).
      */
-    suspend fun syncPlatformFavorites(platform: MusicPlatform): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
-            val session = accountStore.getSession(platform)
-            require(session.isLoggedIn) { "请先登录 ${platform.displayName}" }
+    suspend fun syncPlatformFavorites(platform: MusicPlatform): Result<Int> =
+        syncPlatformFavoritesAndLikes(platform).map { it.first }
 
-            runCatching { refreshPlatformVipStatus(platform) }
-            val refreshedSession = accountStore.getSession(platform)
-            val playlists = fetchPlatformCustomPlaylistsOnly(platform, refreshedSession)
-            userPlaylistStore.replacePlatformPlaylists(platform, playlists)
-            accountStore.updateSyncedCount(platform, playlists.size)
-            playlists.size
+    suspend fun syncPlatformFavoritesAndLikes(platform: MusicPlatform): Result<Pair<Int, Int>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val session = accountStore.getSession(platform)
+                require(session.isLoggedIn) { "请先登录 ${platform.displayName}" }
+
+                runCatching { refreshPlatformVipStatus(platform) }
+                val refreshedSession = accountStore.getSession(platform)
+                val playlists = fetchPlatformCustomPlaylistsOnly(platform, refreshedSession)
+                userPlaylistStore.replacePlatformPlaylists(platform, playlists)
+                accountStore.updateSyncedCount(platform, playlists.size)
+
+                val likedTracks = runCatching {
+                    fetchPlatformLikedTracks(platform, refreshedSession, playlists)
+                }.getOrDefault(emptyList())
+                val mergedCount = upsertSyncedLikedTracks(likedTracks)
+                playlists.size to mergedCount
+            }
         }
+
+    internal suspend fun upsertSyncedLikedTracks(items: List<OnlineTrackItem>): Int {
+        if (items.isEmpty()) return 0
+        val now = System.currentTimeMillis()
+        val entities = buildLikedFavoriteEntities(items, now)
+        if (entities.isEmpty()) return 0
+        platformFavoriteDao.upsertAll(entities)
+        return entities.size
+    }
+
+    private suspend fun fetchPlatformLikedTracks(
+        platform: MusicPlatform,
+        session: PlatformAccountSession,
+        cachedPlaylists: List<PlatformQuickPlaylist>,
+    ): List<OnlineTrackItem> = when (platform) {
+        MusicPlatform.NETEASE -> fetchNeteaseLikedTracks(session, cachedPlaylists)
+        MusicPlatform.QQ_MUSIC -> fetchQqLikedTracks(session, cachedPlaylists)
+        MusicPlatform.APPLE_MUSIC -> {
+            val devTok = effectiveAppleDeveloperToken(session)
+            fetchAppleLikedTracks(session, devTok, cachedPlaylists)
+        }
+        MusicPlatform.SODA -> {
+            if (session.refreshToken.startsWith("http")) {
+                fetchLibresodaLikedTracks(session.refreshToken.trimEnd('/'), session.authCookieOrToken, cachedPlaylists)
+            } else {
+                emptyList()
+            }
+        }
+        MusicPlatform.KUGOU -> emptyList()
+    }
+
+    private fun fetchNeteaseLikedTracks(
+        session: PlatformAccountSession,
+        cachedPlaylists: List<PlatformQuickPlaylist>,
+    ): List<OnlineTrackItem> {
+        val cookie = session.authCookieOrToken
+        val uid = session.accountUid
+        if (cookie.isBlank()) return emptyList()
+
+        // Prefer the user's explicit "喜欢的音乐" playlist from NetEase (ordered newest first)
+        val likedPlaylist = cachedPlaylists.firstOrNull {
+            it.title.contains("喜欢") || it.title.contains("红心")
+        }
+        if (likedPlaylist != null) {
+            val plTracks = fetchNeteasePlaylist(likedPlaylist.id, 100, cookie)
+            if (plTracks.isNotEmpty()) return plTracks
+        }
+
+        if (uid.isBlank()) return emptyList()
+        val likeListReq = Request.Builder()
+            .url("https://music.163.com/api/song/like/get?uid=$uid")
+            .header("Cookie", cookie)
+            .header("Referer", "https://music.163.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+        val idsJson = executeJson(likeListReq) ?: return emptyList()
+        val idsArr = idsJson.optJSONArray("ids") ?: return emptyList()
+        val ids = buildList {
+            for (i in 0 until idsArr.length().coerceAtMost(100)) {
+                val id = idsArr.optLong(i, 0L)
+                if (id > 0L) add(id)
+            }
+        }
+        if (ids.isEmpty()) return emptyList()
+        val cParam = URLEncoder.encode(ids.joinToString(",", "[", "]") { "{\"id\":$it}" }, "UTF-8")
+        val detailReq = Request.Builder()
+            .url("https://music.163.com/api/v3/song/detail?c=$cParam")
+            .header("Cookie", cookie)
+            .header("Referer", "https://music.163.com/")
+            .header("User-Agent", DESKTOP_UA)
+            .build()
+        val detailJson = executeJson(detailReq) ?: return emptyList()
+        val songs = detailJson.optJSONArray("songs") ?: return emptyList()
+        return parseNeteaseTracksArray(songs, 100)
+    }
+
+    private fun fetchQqLikedTracks(
+        session: PlatformAccountSession,
+        cachedPlaylists: List<PlatformQuickPlaylist>,
+    ): List<OnlineTrackItem> {
+        val cookie = session.authCookieOrToken
+        if (cookie.isBlank()) return emptyList()
+        val likedPlaylist = cachedPlaylists.firstOrNull {
+            it.title.contains("喜欢") || it.title.contains("红心") || it.title.equals("Favorites", ignoreCase = true)
+        } ?: return emptyList()
+        return fetchQqPlaylistTracksById(likedPlaylist.id, cookie)
+    }
+
+    private suspend fun fetchAppleLikedTracks(
+        session: PlatformAccountSession,
+        developerToken: String,
+        cachedPlaylists: List<PlatformQuickPlaylist>,
+    ): List<OnlineTrackItem> {
+        val userToken = session.authCookieOrToken
+        if (developerToken.isBlank() || userToken.isBlank()) return emptyList()
+
+        val favPlaylist = cachedPlaylists.firstOrNull {
+            it.title.contains("喜欢") ||
+                it.title.contains("favorite", ignoreCase = true) ||
+                it.title.contains("favourite", ignoreCase = true)
+        }
+        if (favPlaylist != null) {
+            val fromPl = fetchApplePlaylistTracks(favPlaylist.id, userToken, developerToken)
+            if (fromPl.isNotEmpty()) return fromPl
+        }
+
+        val req = Request.Builder()
+            .url("https://api.music.apple.com/v1/me/library/songs?limit=100")
+            .header("Authorization", "Bearer $developerToken")
+            .header("Music-User-Token", userToken)
+            .build()
+        val json = executeJson(req) ?: return emptyList()
+        val arr = json.optJSONArray("data") ?: return emptyList()
+        val out = mutableListOf<OnlineTrackItem>()
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val id = item.optString("id").ifBlank { continue }
+            val attr = item.optJSONObject("attributes") ?: continue
+            val title = attr.optString("name").ifBlank { continue }
+            val artUrl = attr.optJSONObject("artwork")?.optString("url")
+                ?.replace("{w}", "600")?.replace("{h}", "600")
+            val catalogId = attr.optJSONObject("playParams")?.optString("catalogId")?.takeIf { it.isNotBlank() } ?: id
+            out.add(
+                OnlineTrackItem(
+                    id = catalogId,
+                    platform = MusicPlatform.APPLE_MUSIC,
+                    title = title,
+                    artist = attr.optString("artistName").ifBlank { "未知艺术家" },
+                    album = attr.optString("albumName").ifBlank { "Apple Music" },
+                    coverUrl = artUrl,
+                    durationMs = attr.optLong("durationInMillis", 180_000L),
+                    streamUrl = "",
+                    platformUri = "platform://apple/$catalogId",
+                    tagLabel = "Apple Music",
+                ),
+            )
+        }
+        return out
+    }
+
+    private fun fetchLibresodaLikedTracks(
+        baseUrl: String,
+        cookie: String,
+        cachedPlaylists: List<PlatformQuickPlaylist>,
+    ): List<OnlineTrackItem> {
+        val likedPlaylist = cachedPlaylists.firstOrNull {
+            it.title.contains("喜欢") || it.title.contains("红心") || it.title.contains("favorite", ignoreCase = true)
+        }
+        if (likedPlaylist != null) {
+            val tracks = fetchLibresodaPlaylistTracks(baseUrl, likedPlaylist.id, cookie)
+            if (tracks.isNotEmpty()) return tracks
+        }
+        val endpoints = listOf(
+            "$baseUrl/api/user/liked",
+            "$baseUrl/api/user/favorites",
+            "$baseUrl/user/liked",
+        )
+        for (ep in endpoints) {
+            val json = executeJson(
+                Request.Builder()
+                    .url(ep)
+                    .header("Cookie", cookie)
+                    .header("Authorization", "Bearer $cookie")
+                    .header("User-Agent", DESKTOP_UA)
+                    .build(),
+            ) ?: continue
+            val arr = json.optJSONArray("tracks")
+                ?: json.optJSONObject("data")?.optJSONArray("tracks")
+                ?: continue
+            val out = mutableListOf<OnlineTrackItem>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").ifBlank { continue }
+                val title = obj.optString("title").ifBlank { obj.optString("name") }.ifBlank { continue }
+                out.add(
+                    OnlineTrackItem(
+                        id = id,
+                        platform = MusicPlatform.SODA,
+                        title = title,
+                        artist = obj.optString("artist").ifBlank { "汽水音乐" },
+                        album = obj.optString("album").ifBlank { "汽水音乐" },
+                        coverUrl = obj.optString("cover").ifBlank { obj.optString("pic") }.ifBlank { null },
+                        durationMs = obj.optLong("duration_ms", obj.optLong("duration", 180L) * 1000L),
+                        streamUrl = "",
+                        platformUri = "platform://soda/$id",
+                        tagLabel = "汽水音乐",
+                    ),
+                )
+            }
+            if (out.isNotEmpty()) return out
+        }
+        return emptyList()
     }
 
     suspend fun fetchHomeFeed(
@@ -1379,27 +1663,42 @@ class StreamingPlatformRepository(
 
         if (vipSessions.isEmpty()) return@withContext emptyList()
 
-        val searchQuery = "${track.title} ${track.artist}".trim().ifBlank { track.title }
+        val cleanTitle = cleanTitleForSearchQuery(track.title)
+        val cleanArtist = cleanPrimaryArtistForSearch(track.artist)
+        val primaryQuery = listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" ").ifBlank { track.title }
+        val secondaryTitleQuery = cleanTitle.ifBlank { track.title }
+
         supervisorScope {
             vipSessions.map { session ->
                 async {
-                    val rawItems = runCatching {
-                        search(searchQuery, session.platform, MusicPlatform.entries.toSet())
-                    }.getOrDefault(emptyList()).ifEmpty {
-                        runCatching {
-                            search(track.title, session.platform, MusicPlatform.entries.toSet())
+                    val primaryItems = runCatching {
+                        search(primaryQuery, session.platform, MusicPlatform.entries.toSet())
+                    }.getOrDefault(emptyList())
+
+                    val topPrimaryScore = primaryItems.maxOfOrNull { scoreTrackMatch(track, it) } ?: 0
+                    val mergedItems = if (topPrimaryScore >= 105 || secondaryTitleQuery == primaryQuery) {
+                        primaryItems
+                    } else {
+                        val titleOnlyItems = runCatching {
+                            search(secondaryTitleQuery, session.platform, MusicPlatform.entries.toSet())
                         }.getOrDefault(emptyList())
+                        (primaryItems + titleOnlyItems).distinctBy { "${it.platform.name}:${it.id}" }
                     }
-                    val ranked = rawItems
-                        .map { it to scoreTrackMatch(track.title, track.artist, it) }
-                        .filter { it.second >= 45 }
-                        .sortedByDescending { it.second }
-                        .take(3)
+
+                    val ranked = mergedItems
+                        .map { it to scoreTrackMatch(track, it) }
+                        .filter { it.second >= MIN_MATCH_SCORE_THRESHOLD }
+                        .sortedWith(
+                            compareByDescending<Pair<OnlineTrackItem, Int>> { it.second }
+                                .thenBy { candidateDurationDeltaMs(track.durationMs, it.first.durationMs) },
+                        )
+                        .take(8)
 
                     for ((candidateItem, score) in ranked) {
                         val resolved = resolveDirectPlatformStream(
-                            candidateItem.toPlayableTrackEntity(),
-                            qualityPreference,
+                            track = candidateItem.toPlayableTrackEntity(),
+                            qualityPreference = qualityPreference,
+                            allowDrmWebStream = true,
                         )
                         if (resolved != null && !resolved.isTrialPreview) {
                             return@async VipSwitchCandidate(
@@ -1416,6 +1715,7 @@ class StreamingPlatformRepository(
                 }
             }.awaitAll().filterNotNull().sortedWith(
                 compareByDescending<VipSwitchCandidate> { it.matchScore }
+                    .thenBy { candidateDurationDeltaMs(track.durationMs, it.track.durationMs) }
                     .thenByDescending { qualityRank(it.streamInfo) },
             )
         }
@@ -1424,6 +1724,7 @@ class StreamingPlatformRepository(
     private suspend fun resolveDirectPlatformStream(
         track: DsfTrackEntity,
         qualityPreference: PlaybackQualityPreference,
+        allowDrmWebStream: Boolean = false,
     ): ResolvedStreamInfo? {
         val platform = track.platformSource?.let { name ->
             runCatching { MusicPlatform.valueOf(name) }.getOrNull()
@@ -1488,6 +1789,24 @@ class StreamingPlatformRepository(
                     sourcePlatform = MusicPlatform.KUGOU,
                 )
             }
+        }
+
+        if (platform == MusicPlatform.APPLE_MUSIC &&
+            allowDrmWebStream &&
+            trackId.isNotBlank() &&
+            session?.isLoggedIn == true &&
+            !session.isSessionExpired &&
+            session.isVip
+        ) {
+            return ResolvedStreamInfo(
+                url = "applemusic-drm://$trackId",
+                headers = baseHeaders,
+                qualityLabel = "Apple Music · DRM 完整播放 (${session.effectiveStorefront().uppercase()})",
+                codecFormat = "ALAC/AAC",
+                bitrateBps = 256_000,
+                isTrialPreview = false,
+                sourcePlatform = MusicPlatform.APPLE_MUSIC,
+            )
         }
 
         if (platform == MusicPlatform.QQ_MUSIC && trackId.isNotBlank()) {
@@ -1560,10 +1879,26 @@ class StreamingPlatformRepository(
             runCatching { MusicPlatform.valueOf(name) }.getOrNull()
         }
         val baseHeaders = mutableMapOf("User-Agent" to DESKTOP_UA)
-        val fallbackQuery = "${track.title} ${track.artist}".trim()
+        val cleanTitle = cleanTitleForSearchQuery(track.title)
+        val cleanArtist = cleanPrimaryArtistForSearch(track.artist)
+        val fallbackQuery = listOf(cleanTitle, cleanArtist).filter { it.isNotBlank() }.joinToString(" ").ifBlank { track.title }
+
         val kugouSession = accountStore.getSession(MusicPlatform.KUGOU)
-        val kugouCandidate = searchKugou(fallbackQuery).firstOrNull()
-        if (kugouCandidate != null) {
+        val kugouPrimary = searchKugou(fallbackQuery)
+        val kugouPool = if (kugouPrimary.maxOfOrNull { scoreTrackMatch(track, it) } ?: 0 >= 100 || cleanTitle == fallbackQuery) {
+            kugouPrimary
+        } else {
+            (kugouPrimary + searchKugou(cleanTitle)).distinctBy { "${it.platform.name}:${it.id}" }
+        }
+        val kugouRanked = kugouPool
+            .map { it to scoreTrackMatch(track, it) }
+            .filter { it.second >= MIN_MATCH_SCORE_THRESHOLD }
+            .sortedWith(
+                compareByDescending<Pair<OnlineTrackItem, Int>> { it.second }
+                    .thenBy { candidateDurationDeltaMs(track.durationMs, it.first.durationMs) },
+            )
+            .take(5)
+        for ((kugouCandidate, _) in kugouRanked) {
             val kgResolved = resolveKugouStreamInfo(
                 hash = kugouCandidate.id,
                 extraId = kugouCandidate.extraId,
@@ -1586,18 +1921,28 @@ class StreamingPlatformRepository(
             }
         }
 
-        val applePreview = searchAppleMusic(fallbackQuery).firstOrNull { it.streamUrl.startsWith("http") }
-        if (applePreview != null && isUrlPlayableAudio(applePreview.streamUrl, baseHeaders)) {
-            return ResolvedStreamInfo(
-                url = applePreview.streamUrl,
-                headers = baseHeaders,
-                qualityLabel = "${platform?.displayName ?: "Apple Music"} · AAC M4A 试听匹配",
-                codecFormat = "M4A",
-                bitrateBps = 256_000,
-                isTrialPreview = true,
-                trialReason = "Apple Music 30 秒试听预览",
-                sourcePlatform = MusicPlatform.APPLE_MUSIC,
+        val appleRanked = searchAppleMusic(fallbackQuery)
+            .filter { it.streamUrl.startsWith("http") }
+            .map { it to scoreTrackMatch(track, it) }
+            .filter { it.second >= MIN_MATCH_SCORE_THRESHOLD }
+            .sortedWith(
+                compareByDescending<Pair<OnlineTrackItem, Int>> { it.second }
+                    .thenBy { candidateDurationDeltaMs(track.durationMs, it.first.durationMs) },
             )
+            .take(3)
+        for ((applePreview, _) in appleRanked) {
+            if (isUrlPlayableAudio(applePreview.streamUrl, baseHeaders)) {
+                return ResolvedStreamInfo(
+                    url = applePreview.streamUrl,
+                    headers = baseHeaders,
+                    qualityLabel = "${platform?.displayName ?: "Apple Music"} · AAC M4A 试听匹配",
+                    codecFormat = "M4A",
+                    bitrateBps = 256_000,
+                    isTrialPreview = true,
+                    trialReason = "Apple Music 30 秒试听预览",
+                    sourcePlatform = MusicPlatform.APPLE_MUSIC,
+                )
+            }
         }
         return null
     }
@@ -2395,8 +2740,10 @@ class StreamingPlatformRepository(
     // ==================== Apple Music / iTunes ====================
 
     private suspend fun fetchAppleMusicTopChart(limit: Int): List<OnlineTrackItem> {
+        val session = runCatching { accountStore.getSession(MusicPlatform.APPLE_MUSIC) }.getOrNull()
+        val sf = session?.takeIf { it.isLoggedIn }?.effectiveStorefront() ?: "cn"
         val rssReq = Request.Builder()
-            .url("https://rss.applemarketingtools.com/api/v2/cn/music/most-played/$limit/songs.json")
+            .url("https://rss.applemarketingtools.com/api/v2/$sf/music/most-played/$limit/songs.json")
             .header("User-Agent", DESKTOP_UA)
             .build()
         val rssJson = executeJson(rssReq) ?: return searchAppleMusic("热门华语")
@@ -2408,7 +2755,7 @@ class StreamingPlatformRepository(
         }
         if (ids.isEmpty()) return emptyList()
 
-        val lookupUrl = "https://itunes.apple.com/lookup?id=${ids.take(20).joinToString(",")}&country=cn"
+        val lookupUrl = "https://itunes.apple.com/lookup?id=${ids.take(20).joinToString(",")}&country=$sf"
         val lookupJson = executeJson(Request.Builder().url(lookupUrl).header("User-Agent", DESKTOP_UA).build())
         val lookupArr = lookupJson?.optJSONArray("results")
         if (lookupArr != null && lookupArr.length() > 0) {
@@ -2430,7 +2777,7 @@ class StreamingPlatformRepository(
                     coverUrl = cover.ifBlank { null },
                     durationMs = 30_000L,
                     streamUrl = "",
-                    platformUri = "platform://apple/$id",
+                    platformUri = "platform://apple_music/$id",
                     tagLabel = "Apple",
                 ),
             )
@@ -2446,14 +2793,19 @@ class StreamingPlatformRepository(
 
         // 1) 优先尝试 Apple Music Web Catalog Search API (amp-api.music.apple.com)
         val session = runCatching { accountStore.getSession(MusicPlatform.APPLE_MUSIC) }.getOrNull()
+        val preferredSf = session?.takeIf { it.isLoggedIn }?.effectiveStorefront() ?: "cn"
         var devTok = effectiveAppleDeveloperToken(session)
         if (devTok.isNotBlank()) {
             val catalogResults = searchAppleWebCatalog(
                 encodedQuery = encodedPct,
                 devToken = devTok,
                 userToken = session?.takeIf { it.isLoggedIn }?.authCookieOrToken,
+                preferredStorefront = preferredSf,
                 onUnauthorized = {
-                    devTok = fetchAppleWebDeveloperToken(forceRefresh = true)
+                    devTok = fetchAppleWebDeveloperToken(
+                        forceRefresh = true,
+                        preferredStorefront = preferredSf,
+                    )
                     devTok
                 },
             )
@@ -2462,13 +2814,11 @@ class StreamingPlatformRepository(
             }
         }
 
-        // 2) 多区域 iTunes Search API 兜底（cn 区部分华语/版权曲目缺失时自动扩展 hk / tw / us / 默认区）
-        val itunesUrls = listOf(
-            "https://itunes.apple.com/search?term=$encodedPlus&media=music&entity=song&limit=25&country=cn&lang=zh_cn",
-            "https://itunes.apple.com/search?term=$encodedPlus&media=music&entity=song&limit=25&country=hk&lang=zh_cn",
-            "https://itunes.apple.com/search?term=$encodedPlus&media=music&entity=song&limit=25&country=us",
-            "https://itunes.apple.com/search?term=$encodedPlus&media=music&entity=song&limit=25",
-        )
+        // 2) 多区域 iTunes Search API 兜底（优先用户订阅区，再扩展 cn / hk / us / 默认区）
+        val itunesRegions = listOf(preferredSf, "cn", "hk", "us").distinct()
+        val itunesUrls = itunesRegions.map { sf ->
+            "https://itunes.apple.com/search?term=$encodedPlus&media=music&entity=song&limit=25&country=$sf"
+        } + listOf("https://itunes.apple.com/search?term=$encodedPlus&media=music&entity=song&limit=25")
         for (url in itunesUrls) {
             val req = Request.Builder()
                 .url(url)
@@ -2486,10 +2836,17 @@ class StreamingPlatformRepository(
         encodedQuery: String,
         devToken: String,
         userToken: String?,
+        preferredStorefront: String = "cn",
         onUnauthorized: () -> String,
     ): List<OnlineTrackItem> {
         var activeToken = devToken
-        for (storefront in listOf("cn", "hk", "us")) {
+        val storefronts = listOf(
+            AppleMusicWebViewConfig.normalizeStorefront(preferredStorefront),
+            "cn",
+            "hk",
+            "us",
+        ).distinct()
+        for (storefront in storefronts) {
             val url = "https://amp-api.music.apple.com/v1/catalog/$storefront/search" +
                 "?term=$encodedQuery&types=songs&limit=25&l=zh-Hans-CN"
             var attempt = 0
@@ -2498,7 +2855,7 @@ class StreamingPlatformRepository(
                     .url(url)
                     .header("Authorization", "Bearer $activeToken")
                     .header("Origin", "https://music.apple.com")
-                    .header("Referer", "https://music.apple.com/")
+                    .header("Referer", AppleMusicWebViewConfig.buildStorefrontUrl(storefront))
                     .header("User-Agent", DESKTOP_UA)
                     .header("Accept", "application/json")
                 if (!userToken.isNullOrBlank()) {
@@ -3714,8 +4071,31 @@ class StreamingPlatformRepository(
             return null
         }
 
-        fun parseAppleWebAuthPayload(raw: String): Triple<String, String, String> {
+        data class AppleWebAuthPayload(
+            val developerToken: String,
+            val userToken: String,
+            val storefrontCode: String,
+            val rawCookies: String,
+        )
+
+        fun parseAppleWebAuthPayloadWithStorefront(raw: String): AppleWebAuthPayload {
             val trimmed = raw.trim()
+            if (trimmed.startsWith("APPLE_WEB_TEMP_V2:::")) {
+                val parts = trimmed.split(":::", limit = 5)
+                val devTok = parts.getOrNull(1).orEmpty().trim()
+                val directUser = parts.getOrNull(2).orEmpty().trim()
+                val sf = parts.getOrNull(3).orEmpty().trim()
+                val rawCookies = parts.getOrNull(4).orEmpty().trim()
+                val userTok = directUser.ifBlank {
+                    extractCookieValue(rawCookies, "media-user-token").orEmpty()
+                }
+                return AppleWebAuthPayload(
+                    developerToken = devTok,
+                    userToken = userTok,
+                    storefrontCode = AppleMusicWebViewConfig.normalizeStorefront(sf),
+                    rawCookies = rawCookies,
+                )
+            }
             if (trimmed.startsWith("APPLE_WEB_TEMP:::")) {
                 val parts = trimmed.split(":::", limit = 4)
                 val devTok = parts.getOrNull(1).orEmpty().trim()
@@ -3724,14 +4104,34 @@ class StreamingPlatformRepository(
                 val userTok = directUser.ifBlank {
                     extractCookieValue(rawCookies, "media-user-token").orEmpty()
                 }
-                return Triple(devTok, userTok, rawCookies)
+                return AppleWebAuthPayload(
+                    developerToken = devTok,
+                    userToken = userTok,
+                    storefrontCode = "cn",
+                    rawCookies = rawCookies,
+                )
             }
             if (trimmed.startsWith("MUSICKIT_AUTH:::")) {
                 val parts = trimmed.split(":::", limit = 3)
-                return Triple(parts.getOrNull(1).orEmpty().trim(), parts.getOrNull(2).orEmpty().trim(), "")
+                return AppleWebAuthPayload(
+                    developerToken = parts.getOrNull(1).orEmpty().trim(),
+                    userToken = parts.getOrNull(2).orEmpty().trim(),
+                    storefrontCode = "cn",
+                    rawCookies = "",
+                )
             }
             val userFromCookie = extractCookieValue(trimmed, "media-user-token").orEmpty()
-            return Triple("", userFromCookie.ifBlank { trimmed }, trimmed)
+            return AppleWebAuthPayload(
+                developerToken = "",
+                userToken = userFromCookie.ifBlank { trimmed },
+                storefrontCode = "cn",
+                rawCookies = trimmed,
+            )
+        }
+
+        fun parseAppleWebAuthPayload(raw: String): Triple<String, String, String> {
+            val parsed = parseAppleWebAuthPayloadWithStorefront(raw)
+            return Triple(parsed.developerToken, parsed.userToken, parsed.rawCookies)
         }
 
         fun parseNeteaseVipInfo(
@@ -4074,53 +4474,310 @@ class StreamingPlatformRepository(
             return Triple(vip, nickname, avatar)
         }
 
+        private const val MIN_MATCH_SCORE_THRESHOLD = 60
+
+        private val ACCOMPANIMENT_TAGS = listOf(
+            "伴奏", "instrumental", "off vocal", "karaoke", "ktv", "纯伴奏", "消音", "backing track",
+        )
+        private val DERIVATIVE_REMIX_COVER_TAGS = listOf(
+            "翻唱", "cover", "女生版", "男生版", "戏腔版", "烟嗓版", "弹唱",
+            "吉他版", "钢琴版", "古风版", "尤克里里", "改编", "二创",
+            "remix", "dj版", "dj", "电音", "mashup", "串烧", "rework", "舞曲", "慢摇",
+            "0.8x", "0.9x", "1.1x", "1.2x", "1.5x", "降速", "加速", "slowed", "sped up", "nightcore",
+            "铃声", "片段", "试听",
+        )
+        private val LIVE_TAGS = listOf(
+            "live", "现场", "演唱会", "巡演", "音乐节", "unplugged", "不插电",
+        )
+        private val GENERIC_ALBUM_NAMES = setOf(
+            "", "qq音乐", "网易云音乐", "酷狗音乐", "apple music", "apple", "汽水音乐", "未知专辑", "unknown", "unknownalbum",
+        )
+
+        fun cleanTitleForSearchQuery(rawTitle: String): String {
+            return rawTitle
+                .replace(Regex("""[（(【\[][^）)】\]]*[）)】\]]"""), " ")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+                .ifBlank { rawTitle.trim() }
+        }
+
+        fun cleanPrimaryArtistForSearch(rawArtist: String): String {
+            val trimmed = rawArtist.trim()
+            if (trimmed.isBlank() || trimmed == "未知艺术家") return ""
+            return trimmed
+                .split('/', ',', '、', '&', ';')
+                .firstOrNull { it.isNotBlank() }
+                ?.trim()
+                .orEmpty()
+        }
+
+        fun candidateDurationDeltaMs(targetDurationMs: Long, candidateDurationMs: Long): Long {
+            if (targetDurationMs <= 35_000L || candidateDurationMs <= 0L) return 30_000L
+            return kotlin.math.abs(targetDurationMs - candidateDurationMs)
+        }
+
+        fun scoreTrackMatch(
+            target: DsfTrackEntity,
+            candidate: OnlineTrackItem,
+        ): Int = scoreTrackMatch(
+            targetTitle = target.title,
+            targetArtist = target.artist,
+            targetAlbum = target.album,
+            targetDurationMs = target.durationMs,
+            candidate = candidate,
+        )
+
         fun scoreTrackMatch(
             targetTitle: String,
             targetArtist: String,
             candidate: OnlineTrackItem,
-        ): Int {
-            val normTargetTitle = normalizeSearchToken(targetTitle)
-            val normCandTitle = normalizeSearchToken(candidate.title)
-            if (normTargetTitle.isBlank() || normCandTitle.isBlank()) return 0
+        ): Int = scoreTrackMatch(
+            targetTitle = targetTitle,
+            targetArtist = targetArtist,
+            targetAlbum = "",
+            targetDurationMs = 0L,
+            candidate = candidate,
+        )
 
-            // Reject instrumental/karaoke/accompaniment versions unless target asks for them
-            val penaltyTags = listOf("伴奏", "instrumental", "off vocal", "karaoke", "ktv", "dj版", "dj")
-            val targetHasPenalty = penaltyTags.any { targetTitle.contains(it, ignoreCase = true) }
-            val candHasPenalty = penaltyTags.any { candidate.title.contains(it, ignoreCase = true) }
-            if (!targetHasPenalty && candHasPenalty) return 0
+        fun scoreTrackMatch(
+            targetTitle: String,
+            targetArtist: String,
+            targetAlbum: String,
+            targetDurationMs: Long,
+            candidate: OnlineTrackItem,
+        ): Int {
+            val normTargetBase = normalizeSearchToken(targetTitle, stripBrackets = true)
+            val normCandBase = normalizeSearchToken(candidate.title, stripBrackets = true)
+            if (normTargetBase.isBlank() || normCandBase.isBlank()) return 0
+
+            val targetHasAccomp = ACCOMPANIMENT_TAGS.any { targetTitle.contains(it, ignoreCase = true) }
+            val candHasAccomp = ACCOMPANIMENT_TAGS.any { candidate.title.contains(it, ignoreCase = true) }
+            if (!targetHasAccomp && candHasAccomp) return 0
+
+            val normTargetFull = normalizeSearchToken(targetTitle, stripBrackets = false)
+            val normCandFull = normalizeSearchToken(candidate.title, stripBrackets = false)
 
             var score = when {
-                normCandTitle == normTargetTitle -> 70
-                normCandTitle.contains(normTargetTitle) || normTargetTitle.contains(normCandTitle) -> 52
-                else -> 0
+                normCandBase == normTargetBase -> {
+                    if (normCandFull == normTargetFull) 75 else 70
+                }
+                normCandBase.contains(normTargetBase) || normTargetBase.contains(normCandBase) -> {
+                    val minLen = minOf(normCandBase.length, normTargetBase.length).toDouble()
+                    val maxLen = maxOf(normCandBase.length, normTargetBase.length).toDouble().coerceAtLeast(1.0)
+                    val ratio = minLen / maxLen
+                    if (ratio >= 0.50) {
+                        (34.0 + 30.0 * ratio).toInt()
+                    } else {
+                        val sim = maxOf(bigramDiceSimilarity(normTargetBase, normCandBase), levenshteinSimilarity(normTargetBase, normCandBase))
+                        if (sim >= 0.62) (sim * 55.0).toInt() else 0
+                    }
+                }
+                else -> {
+                    val sim = maxOf(bigramDiceSimilarity(normTargetBase, normCandBase), levenshteinSimilarity(normTargetBase, normCandBase))
+                    if (sim >= 0.62) (sim * 55.0).toInt() else 0
+                }
             }
             if (score == 0) return 0
 
-            val normTargetArtist = normalizeSearchToken(targetArtist)
-            val normCandArtist = normalizeSearchToken(candidate.artist)
-            if (normTargetArtist.isNotBlank() && normCandArtist.isNotBlank() &&
-                normTargetArtist != "未知艺术家"
+            // Variant qualifier accuracy (Cover/Remix/DJ/Speed/Live)
+            val targetDerivative = DERIVATIVE_REMIX_COVER_TAGS.filter { targetTitle.contains(it, ignoreCase = true) }
+            val candDerivative = DERIVATIVE_REMIX_COVER_TAGS.filter { candidate.title.contains(it, ignoreCase = true) }
+            if (targetDerivative.isEmpty() && candDerivative.isNotEmpty()) {
+                score -= 65
+            } else if (targetDerivative.isNotEmpty() && candDerivative.any { it in targetDerivative }) {
+                score += 12
+            }
+
+            val targetLive = LIVE_TAGS.any {
+                targetTitle.contains(it, ignoreCase = true) || targetAlbum.contains(it, ignoreCase = true)
+            }
+            val candLive = LIVE_TAGS.any {
+                candidate.title.contains(it, ignoreCase = true) || candidate.album.contains(it, ignoreCase = true)
+            }
+            when {
+                !targetLive && candLive -> score -= 32
+                targetLive && candLive -> score += 12
+                targetLive && !candLive -> score -= 18
+            }
+
+            // Artist similarity + mismatch penalty
+            val normTargetArtist = normalizeSearchToken(targetArtist, stripBrackets = true)
+            val normCandArtist = normalizeSearchToken(candidate.artist, stripBrackets = true)
+            if (normTargetArtist.isNotBlank() &&
+                normCandArtist.isNotBlank() &&
+                normTargetArtist != "未知艺术家" &&
+                normCandArtist != "未知艺术家"
             ) {
-                val targetArtists = targetArtist.split('/', ',', '、', '&')
-                    .map { normalizeSearchToken(it) }
-                    .filter { it.isNotBlank() }
+                val targetArtists = splitArtistTokens(targetArtist)
+                val candArtists = splitArtistTokens(candidate.artist)
                 if (normCandArtist == normTargetArtist) {
-                    score += 30
-                } else if (targetArtists.any { normCandArtist.contains(it) || it.contains(normCandArtist) }) {
-                    score += 22
+                    score += 35
+                } else {
+                    val matchedCount = targetArtists.count { t ->
+                        candArtists.any { c ->
+                            c == t || (minOf(c.length, t.length) >= 2 && (c.contains(t) || t.contains(c)))
+                        }
+                    }
+                    val unionCount = maxOf(targetArtists.size, candArtists.size).coerceAtLeast(1)
+                    if (matchedCount > 0) {
+                        score += when {
+                            matchedCount == unionCount -> 33
+                            matchedCount.toDouble() / unionCount >= 0.5 -> 26
+                            else -> 18
+                        }
+                    } else {
+                        val artistSim = maxOf(
+                            bigramDiceSimilarity(normTargetArtist, normCandArtist),
+                            levenshteinSimilarity(normTargetArtist, normCandArtist),
+                        )
+                        if (artistSim >= 0.72) {
+                            score += 18
+                        } else {
+                            score -= 55
+                        }
+                    }
                 }
             } else {
                 score += 10
             }
-            return score
+
+            // Duration proximity when original track duration is reliable (> 35s)
+            if (targetDurationMs > 35_000L && candidate.durationMs > 0L) {
+                if (candidate.durationMs < 35_000L) {
+                    score -= 45
+                } else {
+                    val diffMs = kotlin.math.abs(targetDurationMs - candidate.durationMs)
+                    val ratio = minOf(targetDurationMs, candidate.durationMs).toDouble() /
+                        maxOf(targetDurationMs, candidate.durationMs).toDouble().coerceAtLeast(1.0)
+                    score += when {
+                        diffMs <= 3_000L -> 25
+                        diffMs <= 8_000L -> 18
+                        diffMs <= 15_000L -> 10
+                        diffMs <= 28_000L -> 0
+                        diffMs > 45_000L || ratio < 0.60 -> -35
+                        else -> -12
+                    }
+                }
+            }
+
+            // Album similarity bonus
+            val normTargetAlbum = normalizeSearchToken(targetAlbum, stripBrackets = true)
+            val normCandAlbum = normalizeSearchToken(candidate.album, stripBrackets = true)
+            if (normTargetAlbum.isNotBlank() &&
+                normCandAlbum.isNotBlank() &&
+                normTargetAlbum !in GENERIC_ALBUM_NAMES &&
+                normCandAlbum !in GENERIC_ALBUM_NAMES
+            ) {
+                if (normCandAlbum == normTargetAlbum) {
+                    score += 15
+                } else {
+                    val minLen = minOf(normCandAlbum.length, normTargetAlbum.length).toDouble()
+                    val maxLen = maxOf(normCandAlbum.length, normTargetAlbum.length).toDouble().coerceAtLeast(1.0)
+                    val albumContain = (normCandAlbum.contains(normTargetAlbum) || normTargetAlbum.contains(normCandAlbum)) &&
+                        (minLen / maxLen >= 0.5)
+                    val albumSim = bigramDiceSimilarity(normTargetAlbum, normCandAlbum)
+                    if (albumContain || albumSim >= 0.72) {
+                        score += 9
+                    }
+                }
+            }
+
+            return score.coerceAtLeast(0)
         }
 
-        private fun normalizeSearchToken(raw: String): String {
+        private fun splitArtistTokens(raw: String): List<String> {
             return raw
-                .replace(Regex("""[（(【\[][^）)】\]]*[）)】\]]"""), "")
-                .replace(Regex("""[\s\-_·.,!?'"`~:：;；/\\]"""), "")
+                .replace(Regex("""\b(?:feat\.?|ft\.?|with)\b""", RegexOption.IGNORE_CASE), "/")
+                .split('/', ',', '、', '&', ';', '×')
+                .map { normalizeSearchToken(it, stripBrackets = true) }
+                .filter { it.isNotBlank() && it != "未知艺术家" }
+                .distinct()
+        }
+
+        private fun bigramDiceSimilarity(a: String, b: String): Double {
+            if (a == b) return 1.0
+            if (a.isEmpty() || b.isEmpty()) return 0.0
+            if (a.length == 1 || b.length == 1) {
+                val common = a.toSet().intersect(b.toSet()).size
+                return (2.0 * common) / (a.length + b.length)
+            }
+            val aBigrams = HashMap<String, Int>()
+            for (i in 0 until a.length - 1) {
+                val bg = a.substring(i, i + 2)
+                aBigrams[bg] = (aBigrams[bg] ?: 0) + 1
+            }
+            var intersection = 0
+            for (i in 0 until b.length - 1) {
+                val bg = b.substring(i, i + 2)
+                val count = aBigrams[bg] ?: 0
+                if (count > 0) {
+                    intersection++
+                    aBigrams[bg] = count - 1
+                }
+            }
+            val total = (a.length - 1) + (b.length - 1)
+            return if (total <= 0) 0.0 else (2.0 * intersection) / total
+        }
+
+        private fun levenshteinSimilarity(a: String, b: String): Double {
+            if (a == b) return 1.0
+            val maxLen = maxOf(a.length, b.length)
+            if (maxLen == 0) return 1.0
+            var prev = IntArray(b.length + 1) { it }
+            var curr = IntArray(b.length + 1)
+            for (i in 1..a.length) {
+                curr[0] = i
+                for (j in 1..b.length) {
+                    val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                    curr[j] = minOf(
+                        curr[j - 1] + 1,
+                        prev[j] + 1,
+                        prev[j - 1] + cost,
+                    )
+                }
+                val tmp = prev
+                prev = curr
+                curr = tmp
+            }
+            return 1.0 - (prev[b.length].toDouble() / maxLen)
+        }
+
+        private fun normalizeSearchToken(raw: String, stripBrackets: Boolean = true): String {
+            var cleaned = raw
+                .replace(Regex("""\b(?:feat\.?|ft\.?)\s+.*$""", RegexOption.IGNORE_CASE), "")
+            if (stripBrackets) {
+                cleaned = cleaned.replace(Regex("""[（(【\[][^）)】\]]*[）)】\]]"""), "")
+            }
+            return cleaned
+                .replace(Regex("""[\s\-_·.,!?'"`~:：;；/\\&+()\[\]【】（）]"""), "")
                 .lowercase()
                 .trim()
+        }
+
+        internal fun buildLikedFavoriteEntities(
+            items: List<OnlineTrackItem>,
+            baseTimestampMs: Long = System.currentTimeMillis(),
+        ): List<PlatformFavoriteEntity> {
+            return items
+                .filter { it.id.isNotBlank() && it.title.isNotBlank() }
+                .distinctBy { "${it.platform.name}:${it.id}" }
+                .mapIndexed { index, item ->
+                    PlatformFavoriteEntity(
+                        idKey = "${item.platform.name}:${item.id}",
+                        platformName = item.platform.name,
+                        trackId = item.id,
+                        title = item.title,
+                        artist = item.artist,
+                        album = item.album,
+                        coverUrl = item.coverUrl,
+                        durationMs = item.durationMs,
+                        streamUrl = item.streamUrl,
+                        extraId = item.extraId,
+                        tagLabel = item.tagLabel.ifBlank { item.platform.shortName },
+                        // Preserve platform order (index 0 newest)
+                        addedAtMs = (baseTimestampMs - index).coerceAtLeast(1L),
+                    )
+                }
         }
     }
 }

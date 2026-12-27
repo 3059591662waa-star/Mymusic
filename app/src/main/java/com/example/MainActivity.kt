@@ -29,6 +29,12 @@ class MainActivity : ComponentActivity() {
         (application as PureDsfApplication).container.appUpdateManager.refreshInstallPermissionAndResumePending()
     }
 
+    override fun onPause() {
+        super.onPause()
+        com.example.player.AppleMusicWebViewConfig.flushCookies()
+        (application as PureDsfApplication).container.playerEngine.persistQueueNow()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingIntent(intent)
