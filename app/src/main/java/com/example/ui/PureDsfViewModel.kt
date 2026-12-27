@@ -410,7 +410,7 @@ class PureDsfViewModel(
     val enabledPlatforms: StateFlow<Set<MusicPlatform>> = dspPreferences.enabledPlatforms.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
-        initialValue = MusicPlatform.entries.toSet(),
+        initialValue = MusicPlatform.DEFAULT_ENABLED_PLATFORMS,
     )
 
     val desktopLyricsEnabled: StateFlow<Boolean> = dspPreferences.desktopLyricsEnabled.stateIn(
@@ -477,6 +477,15 @@ class PureDsfViewModel(
                         matchLyricsForTrack(track, forceRefresh = false)
                     }
                 }
+        }
+        viewModelScope.launch {
+            playerEngine.appleLoginExpiredEvent.collect { seq ->
+                if (seq > 0L) {
+                    _expiredPlatformsPrompt.update { current ->
+                        if (MusicPlatform.APPLE_MUSIC in current) current else current + MusicPlatform.APPLE_MUSIC
+                    }
+                }
+            }
         }
     }
 
@@ -760,19 +769,36 @@ class PureDsfViewModel(
         track: DsfTrackEntity,
     ): Result<com.example.share.PreparedTrackShare> {
         val isLocal = track.uriString.startsWith("file://") || track.uriString.startsWith("content://")
-        return if (isLocal) {
-            com.example.share.TrackShareHelper.prepareLocalTrackShare(context, track)
-        } else {
-            runCatching {
-                val quality = playbackQuality.value
-                val resolved = streamingRepository.resolvePlayableStream(track, quality)
-                com.example.share.TrackShareHelper.downloadOnlineTrackForShare(
-                    context = context,
+        if (isLocal) {
+            return com.example.share.TrackShareHelper.prepareLocalTrackShare(context, track)
+        }
+        return runCatching {
+            val quality = playbackQuality.value
+            val isAppleSource = track.platformSource == MusicPlatform.APPLE_MUSIC.name
+            val resolved = if (isAppleSource) {
+                val vipMatch = streamingRepository.searchPlayableVipAlternatives(
                     track = track,
-                    resolved = resolved,
-                    httpClient = streamingRepository.sharedHttpClient,
-                ).getOrThrow()
+                    qualityPreference = quality,
+                    excludePlatform = MusicPlatform.APPLE_MUSIC,
+                ).firstOrNull {
+                    !it.streamInfo.isTrialPreview &&
+                        (it.streamInfo.url.startsWith("http://") || it.streamInfo.url.startsWith("https://"))
+                }
+                vipMatch?.streamInfo
+                    ?: streamingRepository.resolvePlayableStream(track, quality)
+                        .takeIf { !it.isTrialPreview && !it.url.startsWith("applemusic-drm://", ignoreCase = true) }
+                    ?: throw IllegalStateException("Apple Music 完整音源受 DRM 保护且暂无可匹配的无加密完整音源")
+            } else {
+                streamingRepository.resolvePlayableStream(track, quality)
             }
+            val notice = if (isAppleSource) "已自动匹配完整无加密音源" else null
+            com.example.share.TrackShareHelper.downloadOnlineTrackForShare(
+                context = context,
+                track = track,
+                resolved = resolved,
+                httpClient = streamingRepository.sharedHttpClient,
+                noticeMessage = notice,
+            ).getOrThrow()
         }
     }
 
@@ -1020,7 +1046,7 @@ class PureDsfViewModel(
     fun resetEocoEq() {
         viewModelScope.launch {
             dspPreferences.setEocoEqSettings(EocoEqSettings())
-            controls.update { it.copy(statusMessage = "已恢复默认 EocoEQ 原声直通曲线。") }
+            controls.update { it.copy(statusMessage = "已恢复默认 EocoEQ 哈曼参考预设。") }
         }
     }
 

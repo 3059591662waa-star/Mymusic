@@ -157,14 +157,14 @@ class DspPreferencesRepository(private val context: Context) {
     val eocoEqSettings: Flow<EocoEqSettings> = context.dataStore.data.map { prefs ->
         val preset = prefs[Keys.EOCO_EQ_PRESET]?.let { name ->
             EocoEqPreset.entries.find { it.name == name }
-        } ?: EocoEqPreset.BYPASS
+        } ?: EocoEqPreset.EOCO_HARMAN
         val bandCount = EOCO_EQ_CENTER_FREQS_HZ.size
         val rawBands = prefs[Keys.EOCO_EQ_BANDS]?.split(",")
             ?.mapNotNull { it.toFloatOrNull()?.coerceIn(-12f, 12f) }
             ?.takeIf { it.size == bandCount }
             ?: preset.bandGainsDb
         EocoEqSettings(
-            enabled = prefs[Keys.EOCO_EQ_ENABLED] ?: false,
+            enabled = prefs[Keys.EOCO_EQ_ENABLED] ?: true,
             preset = preset,
             bandGainsDb = rawBands,
             preampDb = (prefs[Keys.EOCO_EQ_PREAMP] ?: preset.preampDb).coerceIn(-12f, 12f),
@@ -177,12 +177,12 @@ class DspPreferencesRepository(private val context: Context) {
     val enabledPlatforms: Flow<Set<MusicPlatform>> = context.dataStore.data.map { prefs ->
         val raw = prefs[Keys.ENABLED_PLATFORMS]
         if (raw.isNullOrBlank()) {
-            MusicPlatform.entries.toSet()
+            MusicPlatform.DEFAULT_ENABLED_PLATFORMS
         } else {
             val parsed = raw.split(",")
                 .mapNotNull { token -> runCatching { MusicPlatform.valueOf(token.trim()) }.getOrNull() }
                 .toSet()
-            parsed.ifEmpty { MusicPlatform.entries.toSet() }
+            parsed.ifEmpty { MusicPlatform.DEFAULT_ENABLED_PLATFORMS }
         }
     }
 
@@ -319,7 +319,7 @@ class DspPreferencesRepository(private val context: Context) {
     }
 
     suspend fun setEnabledPlatforms(platforms: Set<MusicPlatform>) {
-        val safe = platforms.ifEmpty { MusicPlatform.entries.toSet() }
+        val safe = platforms.ifEmpty { MusicPlatform.DEFAULT_ENABLED_PLATFORMS }
         context.dataStore.edit { prefs ->
             prefs[Keys.ENABLED_PLATFORMS] = MusicPlatform.entries
                 .filter { it in safe }

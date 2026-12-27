@@ -86,7 +86,7 @@ import com.example.ui.theme.SignalTeal
 fun SearchScreen(
     searchState: OnlineSearchUiState,
     discoverState: SearchDiscoverState,
-    enabledPlatforms: Set<MusicPlatform> = MusicPlatform.entries.toSet(),
+    enabledPlatforms: Set<MusicPlatform> = MusicPlatform.DEFAULT_ENABLED_PLATFORMS,
     bookmarkedIds: Set<String>,
     downloadedKeys: Set<String>,
     downloadingIds: Set<String>,

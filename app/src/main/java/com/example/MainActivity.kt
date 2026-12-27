@@ -6,8 +6,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.lifecycle.lifecycleScope
+import com.example.share.TrackShareHelper
 import com.example.ui.PureDsfApp
 import com.example.ui.PureDsfViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -18,6 +22,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) {
+            val appCtx = applicationContext
+            lifecycleScope.launch(Dispatchers.IO) {
+                TrackShareHelper.cleanupAllSharedAudio(appCtx)
+            }
+        }
         handleIncomingIntent(intent)
         setContent {
             PureDsfApp(viewModel = viewModel)
@@ -27,10 +37,15 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         (application as PureDsfApplication).container.appUpdateManager.refreshInstallPermissionAndResumePending()
+        val appCtx = applicationContext
+        lifecycleScope.launch(Dispatchers.IO) {
+            TrackShareHelper.consumeAndDeletePendingShares(appCtx)
+        }
     }
 
     override fun onPause() {
         super.onPause()
+        TrackShareHelper.onHostPaused()
         com.example.player.AppleMusicWebViewConfig.flushCookies()
         (application as PureDsfApplication).container.playerEngine.persistQueueNow()
     }

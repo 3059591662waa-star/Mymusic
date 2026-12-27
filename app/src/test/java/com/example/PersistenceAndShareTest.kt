@@ -13,14 +13,16 @@ import com.example.data.DsfTrackEntity
 import com.example.data.MusicPlatform
 import com.example.data.OnlineTrackItem
 import com.example.data.PlaybackQueueStore
+import com.example.data.ResolvedStreamInfo
 import com.example.data.StreamingPlatformRepository
-import com.example.player.AppleAutoFillRateLimiter
-import com.example.player.AppleLoginPageDetector
+import com.example.player.ApplePreviewRetryTracker
 import com.example.share.TrackShareHelper
 import com.example.ui.AppUpdatePromptDialog
 import com.example.ui.theme.PureDsfTheme
 import com.example.update.RemoteApkRelease
 import com.example.update.UpdateDownloadState
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -111,24 +113,72 @@ class PersistenceAndShareTest {
     }
 
     @Test
-    fun `apple login detector and rate limiter guard auto fill strictly`() {
-        assertTrue(AppleLoginPageDetector.isAppleLoginUrl("https://idmsa.apple.com/appleauth/auth/signin"))
-        assertTrue(AppleLoginPageDetector.isAppleLoginUrl("https://music.apple.com/account/sign-in"))
-        assertFalse(AppleLoginPageDetector.isAppleLoginUrl("https://music.apple.com/cn/song/12345"))
-        assertTrue(AppleLoginPageDetector.isTwoFactorText("请输入双重认证验证码"))
-        assertTrue(AppleLoginPageDetector.isOrdinaryPlaybackFailure("Apple Music 仅返回 30 秒试听流"))
-        assertFalse(AppleLoginPageDetector.isOrdinaryPlaybackFailure("Unauthorized 401"))
+    fun `apple preview retry tracker retries exactly 3 times before signaling expiry`() {
+        val tracker = ApplePreviewRetryTracker(maxRetries = 3)
+        assertEquals(1, tracker.recordFailureAndNextRetry("song_1"))
+        assertEquals(2, tracker.recordFailureAndNextRetry("song_1"))
+        assertEquals(3, tracker.recordFailureAndNextRetry("song_1"))
+        assertEquals(null, tracker.recordFailureAndNextRetry("song_1"))
 
-        var now = 1_000L
-        val limiter = AppleAutoFillRateLimiter(cooldownMs = 60_000L, maxAttemptsPerSession = 2) { now }
-        assertTrue(limiter.tryAcquire())
-        assertFalse(limiter.tryAcquire()) // within cooldown
-        now += 61_000L
-        assertTrue(limiter.tryAcquire())
-        now += 61_000L
-        assertFalse(limiter.tryAcquire()) // max attempts reached
-        limiter.reset()
-        assertTrue(limiter.tryAcquire())
+        assertEquals(1, tracker.recordFailureAndNextRetry("song_2"))
+        tracker.reset("song_2")
+        assertEquals(0, tracker.attemptsFor("song_2"))
+        assertEquals(1, tracker.recordFailureAndNextRetry("song_2"))
+    }
+
+    @Test
+    fun `share filename has no random hash prefix and rejects 30s preview downloads`() {
+        val context = ApplicationProvider.getApplicationContext<PureDsfApplication>()
+        val fileName = TrackShareHelper.sanitizeFileName("七里香", "周杰伦", "mp3")
+        assertEquals("七里香 - 周杰伦.mp3", fileName)
+        val outputFile = TrackShareHelper.createConfinedOutputFile(context, "a1b2c3d4e5", fileName)
+        assertEquals("七里香 - 周杰伦.mp3", outputFile.name)
+        assertEquals("a1b2c3d4e5", outputFile.parentFile?.name)
+
+        val res = runBlocking {
+            TrackShareHelper.downloadOnlineTrackForShare(
+                context = context,
+                track = sampleTrack("platform://apple/123", "七里香", MusicPlatform.APPLE_MUSIC.name, "123"),
+                resolved = ResolvedStreamInfo(
+                    url = "https://audio-ssl.itunes.apple.com/preview.m4a",
+                    qualityLabel = "30s试听",
+                    codecFormat = "M4A",
+                    bitrateBps = 256_000,
+                    isTrialPreview = true,
+                ),
+                httpClient = OkHttpClient(),
+            )
+        }
+        assertTrue(res.isFailure)
+        assertTrue(res.exceptionOrNull()?.message.orEmpty().contains("试听"))
+    }
+
+    @Test
+    fun `pending shared audio file is deleted after host pauses and resumes`() {
+        val context = ApplicationProvider.getApplicationContext<PureDsfApplication>()
+        val file = TrackShareHelper.createConfinedOutputFile(context, "cleanup123", "测试歌曲 - 歌手.mp3")
+        file.writeBytes(ByteArray(128) { 1 })
+        assertTrue(file.exists())
+
+        TrackShareHelper.markPendingDeleteAfterShare(file)
+        // Must NOT delete before leaving foreground
+        assertEquals(0, TrackShareHelper.consumeAndDeletePendingShares(context))
+        assertTrue(file.exists())
+
+        TrackShareHelper.onHostPaused()
+        assertEquals(1, TrackShareHelper.consumeAndDeletePendingShares(context))
+        assertTrue(!file.exists())
+        assertTrue(file.parentFile?.exists() != true)
+    }
+
+    @Test
+    fun `soda music is disabled by default while other platforms stay enabled`() {
+        val defaults = MusicPlatform.DEFAULT_ENABLED_PLATFORMS
+        assertTrue(MusicPlatform.SODA !in defaults)
+        assertTrue(MusicPlatform.NETEASE in defaults)
+        assertTrue(MusicPlatform.QQ_MUSIC in defaults)
+        assertTrue(MusicPlatform.KUGOU in defaults)
+        assertTrue(MusicPlatform.APPLE_MUSIC in defaults)
     }
 
     @Test

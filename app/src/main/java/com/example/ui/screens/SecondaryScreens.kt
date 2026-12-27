@@ -835,6 +835,8 @@ fun ShareTrackContent(
 
     fun launchShare(targetPackage: String?, appDisplayName: String) {
         if (isPreparingAudio) return
+        // Automatically copy share text so users can paste it directly in WeChat/QQ/etc.
+        clipboard.setText(AnnotatedString(shareText))
         val fallbackTextIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, "分享歌曲：${track.title}")
@@ -843,31 +845,35 @@ fun ShareTrackContent(
         }
         val preparer = onPrepareAudioShare
         if (preparer == null) {
+            Toast.makeText(context, "已复制分享文案到剪贴板", Toast.LENGTH_SHORT).show()
             startShareIntent(fallbackTextIntent, targetPackage, appDisplayName)
             return
         }
         scope.launch {
             isPreparingAudio = true
             shareStatusText = if (track.uriString.startsWith("file://") || track.uriString.startsWith("content://")) {
-                "正在准备本地音频文件..."
+                "正在准备本地音频文件（文案已复制到剪贴板）..."
             } else {
-                "正在下载音频文件以便一并分享..."
+                "正在下载完整音频文件（文案已复制到剪贴板）..."
             }
             val result = preparer(track)
             isPreparingAudio = false
             result.onSuccess { prepared ->
-                shareStatusText = "已准备音频文件：${prepared.fileName}"
+                val note = prepared.noticeMessage?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                shareStatusText = "已准备：${prepared.fileName}$note · 文案已复制到剪贴板"
+                Toast.makeText(context, "分享文案已复制，发送音频后可直接粘贴", Toast.LENGTH_SHORT).show()
                 val audioIntent = TrackShareHelper.buildShareAudioIntent(
                     audioUri = prepared.contentUri,
                     mimeType = prepared.mimeType,
                     subject = "分享歌曲：${track.title}",
                     shareText = shareText,
                 )
+                TrackShareHelper.markPendingDeleteAfterShare(prepared.localCacheFile)
                 startShareIntent(audioIntent, targetPackage, appDisplayName)
             }.onFailure { err ->
-                val reason = err.message ?: "无法下载音频文件"
-                shareStatusText = reason
-                Toast.makeText(context, "$reason，已改为分享文案", Toast.LENGTH_SHORT).show()
+                val reason = err.message ?: "无法下载完整音频文件"
+                shareStatusText = "$reason（文案已复制到剪贴板）"
+                Toast.makeText(context, "$reason，已复制文案并改为分享文字", Toast.LENGTH_LONG).show()
                 startShareIntent(fallbackTextIntent, targetPackage, appDisplayName)
             }
         }
@@ -936,7 +942,7 @@ fun ShareTrackContent(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    text = "分享时将自动附带音频文件与上述文案（本地音乐直接打包原文件）。",
+                    text = "分享时将自动复制文案到剪贴板并附带纯净文件名音频，分享返回后自动删除临时文件。",
                     style = MaterialTheme.typography.labelSmall,
                     color = BlushPink.copy(alpha = 0.9f),
                 )

@@ -10,6 +10,7 @@ import com.example.data.ResolvedStreamInfo
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -20,22 +21,28 @@ data class PreparedTrackShare(
     val mimeType: String,
     val fileName: String,
     val fileSizeBytes: Long,
+    val noticeMessage: String? = null,
+    val localCacheFile: File? = null,
 )
 
 object TrackShareHelper {
     private const val SHARED_AUDIO_DIR = "shared_audio"
     private const val STALE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
     private const val MIN_AUDIO_BYTES = 4_096L
+    private val pendingDeleteSubDirs = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var shareLeftForeground = false
 
     fun sanitizeFileName(title: String, artist: String, ext: String): String {
         val cleanExt = ext.lowercase().filter { it.isLetterOrDigit() }.ifBlank { "mp3" }
         val base = listOf(title, artist)
             .map { it.trim() }
             .filter { it.isNotBlank() }
-            .joinToString("_")
-            .replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_")
-            .trim('_', '.')
-            .take(48)
+            .joinToString(" - ")
+            .replace(Regex("[\\\\/:*?\"<>|]+"), "_")
+            .replace(Regex("\\s+"), " ")
+            .trim(' ', '_', '.')
+            .take(56)
             .ifBlank { "track" }
         return "$base.$cleanExt"
     }
@@ -85,7 +92,7 @@ object TrackShareHelper {
             putExtra(Intent.EXTRA_STREAM, audioUri)
             putExtra(Intent.EXTRA_SUBJECT, subject)
             putExtra(Intent.EXTRA_TEXT, shareText)
-            clipData = ClipData.newRawUri("audio", audioUri)
+            clipData = ClipData.newRawUri(subject.ifBlank { "audio" }, audioUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (!targetPackage.isNullOrBlank()) {
@@ -105,7 +112,9 @@ object TrackShareHelper {
                 ?: track.fileName.substringAfterLast('.', "mp3").lowercase()
             val fileName = sanitizeFileName(track.title, track.artist, ext)
             val mimeType = inferMimeType(ext, track.mimeType)
-            val outFile = createConfinedOutputFile(context, "${shortHash(track.uriString)}_$fileName")
+            val cacheKey = shortHash(track.uriString)
+            // Keep the clean filename without any hash prefix by isolating inside a hash subdirectory
+            val outFile = createConfinedOutputFile(context, subDir = cacheKey, rawLeafName = fileName)
 
             if (!outFile.exists() || outFile.length() == 0L) {
                 when (rawUri.scheme?.lowercase()) {
@@ -136,7 +145,7 @@ object TrackShareHelper {
                 throw IllegalStateException("本地音频文件为空")
             }
 
-            cleanupOldShareFiles(context, keepFileName = outFile.name)
+            cleanupOldShareDirs(context, keepSubDir = cacheKey)
             val contentUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
@@ -147,6 +156,7 @@ object TrackShareHelper {
                 mimeType = mimeType,
                 fileName = fileName,
                 fileSizeBytes = outFile.length(),
+                localCacheFile = outFile,
             )
         }
     }
@@ -156,11 +166,15 @@ object TrackShareHelper {
         track: DsfTrackEntity,
         resolved: ResolvedStreamInfo,
         httpClient: OkHttpClient,
+        noticeMessage: String? = null,
     ): Result<PreparedTrackShare> = withContext(Dispatchers.IO) {
         runCatching {
             val streamUrl = resolved.url.trim()
             if (streamUrl.startsWith("applemusic-drm://", ignoreCase = true)) {
-                throw IllegalStateException("Apple Music 曲目受 DRM 保护，无法导出音频文件，已切换为文案分享")
+                throw IllegalStateException("Apple Music 完整音源受 DRM 保护，无法直接抓取导出")
+            }
+            if (resolved.isTrialPreview) {
+                throw IllegalStateException("仅检测到 30 秒试听流，已跳过下载以免发出试听片段")
             }
             if (!streamUrl.startsWith("http://", ignoreCase = true) &&
                 !streamUrl.startsWith("https://", ignoreCase = true)
@@ -172,8 +186,8 @@ object TrackShareHelper {
             val mimeType = inferMimeType(ext, track.mimeType)
             val fileName = sanitizeFileName(track.title, track.artist, ext)
             val cacheKey = shortHash("${track.platformSource.orEmpty()}:${track.platformTrackId ?: track.uriString}:$ext")
-            val outFile = createConfinedOutputFile(context, "${cacheKey}_$fileName")
-            val tmpFile = createConfinedOutputFile(context, "${cacheKey}_$fileName.part")
+            val outFile = createConfinedOutputFile(context, subDir = cacheKey, rawLeafName = fileName)
+            val tmpFile = createConfinedOutputFile(context, subDir = cacheKey, rawLeafName = "$fileName.part")
 
             try {
                 val reqBuilder = Request.Builder().url(streamUrl)
@@ -207,7 +221,7 @@ object TrackShareHelper {
                 if (tmpFile.exists()) tmpFile.delete()
             }
 
-            cleanupOldShareFiles(context, keepFileName = outFile.name)
+            cleanupOldShareDirs(context, keepSubDir = cacheKey)
             val contentUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
@@ -218,28 +232,89 @@ object TrackShareHelper {
                 mimeType = mimeType,
                 fileName = fileName,
                 fileSizeBytes = outFile.length(),
+                noticeMessage = noticeMessage,
+                localCacheFile = outFile,
             )
         }
     }
 
-    private fun createConfinedOutputFile(context: Context, rawName: String): File {
-        val dir = File(context.cacheDir, SHARED_AUDIO_DIR).apply { mkdirs() }
-        val baseCanonical = dir.canonicalFile
-        val safeLeaf = rawName.replace(Regex("[\\\\/:*?\"<>|]+"), "_").ifBlank { "shared_track.mp3" }
-        val target = File(baseCanonical, safeLeaf).canonicalFile
-        require(target.path.startsWith(baseCanonical.path + File.separator)) {
+    internal fun createConfinedOutputFile(context: Context, subDir: String, rawLeafName: String): File {
+        val rootCanonical = File(context.cacheDir, SHARED_AUDIO_DIR).apply { mkdirs() }.canonicalFile
+        val safeSub = subDir.replace(Regex("[^a-zA-Z0-9_-]"), "").ifBlank { "default" }
+        val subCanonical = File(rootCanonical, safeSub).apply { mkdirs() }.canonicalFile
+        require(subCanonical.path.startsWith(rootCanonical.path + File.separator)) {
+            "Invalid share subdirectory"
+        }
+        val safeLeaf = rawLeafName.replace(Regex("[\\\\/:*?\"<>|]+"), "_").ifBlank { "track.mp3" }
+        val target = File(subCanonical, safeLeaf).canonicalFile
+        require(target.path.startsWith(subCanonical.path + File.separator)) {
             "Invalid share file path"
         }
         return target
     }
 
-    private fun cleanupOldShareFiles(context: Context, keepFileName: String) {
+    fun markPendingDeleteAfterShare(file: File?) {
+        val subDirName = file?.parentFile?.name ?: return
+        if (subDirName.isNotBlank()) {
+            pendingDeleteSubDirs.add(subDirName)
+            shareLeftForeground = false
+        }
+    }
+
+    fun onHostPaused() {
+        if (pendingDeleteSubDirs.isNotEmpty()) {
+            shareLeftForeground = true
+        }
+    }
+
+    fun consumeAndDeletePendingShares(context: Context): Int {
+        if (!shareLeftForeground || pendingDeleteSubDirs.isEmpty()) return 0
+        val toDelete = pendingDeleteSubDirs.toList()
+        pendingDeleteSubDirs.removeAll(toDelete.toSet())
+        shareLeftForeground = false
+        return deleteShareSubDirs(context, toDelete)
+    }
+
+    fun deleteShareSubDirs(context: Context, subDirs: Collection<String>): Int {
+        if (subDirs.isEmpty()) return 0
+        return runCatching {
+            val rootCanonical = File(context.cacheDir, SHARED_AUDIO_DIR).canonicalFile
+            if (!rootCanonical.exists()) return@runCatching 0
+            var removed = 0
+            for (sub in subDirs) {
+                val safeSub = sub.replace(Regex("[^a-zA-Z0-9_-]"), "")
+                if (safeSub.isBlank()) continue
+                val target = File(rootCanonical, safeSub).canonicalFile
+                if (target.path.startsWith(rootCanonical.path + File.separator) && target.exists()) {
+                    if (target.deleteRecursively()) {
+                        removed++
+                    }
+                }
+            }
+            removed
+        }.getOrDefault(0)
+    }
+
+    fun cleanupAllSharedAudio(context: Context) {
+        pendingDeleteSubDirs.clear()
+        shareLeftForeground = false
         runCatching {
-            val dir = File(context.cacheDir, SHARED_AUDIO_DIR)
+            val root = File(context.cacheDir, SHARED_AUDIO_DIR)
+            if (root.exists()) {
+                root.deleteRecursively()
+            }
+        }
+    }
+
+    private fun cleanupOldShareDirs(context: Context, keepSubDir: String) {
+        runCatching {
+            val root = File(context.cacheDir, SHARED_AUDIO_DIR)
             val cutoff = System.currentTimeMillis() - STALE_MAX_AGE_MS
-            dir.listFiles()?.forEach { file ->
-                if (file.name != keepFileName && (file.lastModified() < cutoff || file.name.endsWith(".part"))) {
-                    file.delete()
+            root.listFiles()?.forEach { child ->
+                if (child.name != keepSubDir && child.lastModified() < cutoff) {
+                    child.deleteRecursively()
+                } else if (child.isFile && child.name.endsWith(".part")) {
+                    child.delete()
                 }
             }
         }

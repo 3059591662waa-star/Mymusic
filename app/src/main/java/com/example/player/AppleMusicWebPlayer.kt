@@ -15,13 +15,42 @@ import android.webkit.WebViewClient
 import org.json.JSONObject
 
 /**
+ * Tracks consecutive Apple Music 30-second preview / auth-downgrade failures per track.
+ * Returns 1..maxRetries while automatic retry should occur, or null once retries are exhausted
+ * so the caller prompts the user to re-login.
+ */
+class ApplePreviewRetryTracker(
+    private val maxRetries: Int = 3,
+) {
+    private val failureCounts = HashMap<String, Int>()
+
+    @Synchronized
+    fun recordFailureAndNextRetry(trackKey: String): Int? {
+        val next = (failureCounts[trackKey] ?: 0) + 1
+        if (next > maxRetries) {
+            failureCounts.remove(trackKey)
+            return null
+        }
+        failureCounts[trackKey] = next
+        return next
+    }
+
+    @Synchronized
+    fun reset(trackKey: String) {
+        failureCounts.remove(trackKey)
+    }
+
+    @Synchronized
+    fun attemptsFor(trackKey: String): Int = failureCounts[trackKey] ?: 0
+}
+
+/**
  * Hardware-accelerated Widevine/DRM WebView MusicKit JS playback bridge for Apple Music full-track streaming.
  * WebView is created lazily on first Apple Music full-track playback so app startup and Robolectric UI tests
  * do not allocate WebView unless needed.
  */
 class AppleMusicWebPlayer(
     private val context: Context,
-    private val credentialStore: AppleCredentialStore? = null,
 ) {
     interface Listener {
         fun onStateChanged(
@@ -39,8 +68,6 @@ class AppleMusicWebPlayer(
             reason: String,
             previewOnly: Boolean,
         )
-
-        fun onAuthMessage(sessionId: Long, message: String) {}
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -120,6 +147,7 @@ class AppleMusicWebPlayer(
         startPositionMs: Long,
         autoPlay: Boolean,
         listener: Listener,
+        forceReload: Boolean = false,
     ) {
         val normalizedSf = AppleMusicWebViewConfig.normalizeStorefront(storefront)
         activeSessionId = sessionId
@@ -150,10 +178,10 @@ class AppleMusicWebPlayer(
             syncAppleCookies(normalizedSf, request.userToken)
             val wv = ensureWebView()
             val targetUrl = AppleMusicWebViewConfig.buildStorefrontUrl(normalizedSf)
-            if (!pageReady || loadedStorefront != normalizedSf || wv.url.isNullOrBlank()) {
+            if (forceReload || !pageReady || loadedStorefront != normalizedSf || wv.url.isNullOrBlank()) {
                 pageReady = false
                 loadedStorefront = normalizedSf
-                // Rebuild / cold-start always loads music.apple.com/{storefront}/ fresh; never reuse stale DRM URLs.
+                // Rebuild / cold-start / retry loads music.apple.com/{storefront}/ fresh; never reuse stale DRM URLs.
                 wv.loadUrl(targetUrl)
             } else {
                 dispatchPlayScript(wv, request, pendingCommandToken)
@@ -301,12 +329,6 @@ class AppleMusicWebPlayer(
                     val req = pendingRequest ?: return
                     if (req.sessionId != activeSessionId) return
 
-                    // Only trigger Keystore credential auto-fill when Apple actually redirects to a login page
-                    if (AppleLoginPageDetector.isAppleLoginUrl(currentUrl)) {
-                        tryAutoFillLoginPage(this@apply, req.sessionId)
-                        return
-                    }
-
                     val detectedSf = AppleMusicWebViewConfig.extractStorefrontFromUrl(currentUrl)
                     if (!detectedSf.isNullOrBlank() && detectedSf != req.storefront && !req.cookieReloadAttempted) {
                         req.cookieReloadAttempted = true
@@ -321,63 +343,6 @@ class AppleMusicWebPlayer(
         hostContainer?.addView(wv)
         webView = wv
         return wv
-    }
-
-    private fun tryAutoFillLoginPage(wv: WebView, sessionId: Long) {
-        val store = credentialStore ?: return
-        if (!store.hasCredentials()) {
-            activeListener?.onAuthMessage(sessionId, "Apple Music 登录会话已过期，请在平台管理页重新登录")
-            return
-        }
-        if (!store.rateLimiter.tryAcquire()) {
-            activeListener?.onAuthMessage(sessionId, "Apple ID 自动填充已触发限频，请稍后手动完成登录")
-            return
-        }
-        val creds = store.load() ?: return
-        val emailJs = JSONObject.quote(creds.appleId)
-        val pwdJs = JSONObject.quote(creds.password)
-        val fillScript = """
-            (function() {
-              try {
-                var bodyText = (document.body && document.body.innerText || "").toLowerCase();
-                var twoFaInput = document.querySelector('input[autocomplete="one-time-code"], input[id*="verify"], input[name*="securityCode"], input[class*="code"]');
-                if (twoFaInput || bodyText.indexOf("验证码") >= 0 || bodyText.indexOf("two-factor") >= 0 || bodyText.indexOf("verification code") >= 0) {
-                  return "TWO_FACTOR";
-                }
-                var emailInput = document.querySelector('input[type="email"], input#account_name_text_field, input[autocomplete="username"]');
-                var pwdInput = document.querySelector('input[type="password"], input#password_text_field');
-                if (!emailInput && !pwdInput) return "NO_FORM";
-                function setNativeValue(el, val) {
-                  var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-                  if (setter) setter.call(el, val); else el.value = val;
-                  el.dispatchEvent(new Event("input", { bubbles: true }));
-                  el.dispatchEvent(new Event("change", { bubbles: true }));
-                }
-                if (emailInput && !emailInput.value) {
-                  setNativeValue(emailInput, $emailJs);
-                }
-                if (pwdInput && !pwdInput.value) {
-                  setNativeValue(pwdInput, $pwdJs);
-                }
-                return "FILLED";
-              } catch (e) {
-                return "ERR";
-              }
-            })();
-        """.trimIndent()
-        wv.evaluateJavascript(fillScript) { raw ->
-            val result = raw.orEmpty().replace("\"", "")
-            when (result) {
-                "TWO_FACTOR" -> activeListener?.onAuthMessage(
-                    sessionId,
-                    "检测到 Apple 双重认证验证码，请手动打开 Apple Music 登录页输入验证码",
-                )
-                "FILLED" -> activeListener?.onAuthMessage(
-                    sessionId,
-                    "已使用本地加密凭证自动填充 Apple ID，如需验证码请手动输入",
-                )
-            }
-        }
     }
 
     private fun dispatchPlayScript(
@@ -575,7 +540,6 @@ class AppleMusicWebPlayer(
             if (playing && !flushedForCurrentSession) {
                 flushedForCurrentSession = true
                 AppleMusicWebViewConfig.flushCookies()
-                credentialStore?.rateLimiter?.reset()
             }
             activeListener?.onStateChanged(
                 sessionId = sessionId,

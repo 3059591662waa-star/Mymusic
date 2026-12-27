@@ -9,11 +9,14 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
@@ -664,57 +667,64 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                 startDestination = ROUTE_HOME,
                                 modifier = Modifier.weight(1f),
                                 enterTransition = {
+                                    val emphasized = CubicBezierEasing(0.2f, 0f, 0f, 1f)
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeIn(tween(180, easing = FastOutSlowInEasing))
+                                            fadeIn(tween(200, easing = emphasized)) +
+                                                scaleIn(tween(220, easing = emphasized), initialScale = 0.985f)
                                         to == ROUTE_NOW_PLAYING ->
-                                            slideInVertically(tween(280, easing = FastOutSlowInEasing)) { it / 2 } +
-                                                fadeIn(tween(220, easing = FastOutSlowInEasing))
+                                            slideInVertically(tween(300, easing = emphasized)) { it / 3 } +
+                                                fadeIn(tween(240, easing = emphasized))
                                         else ->
-                                            slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 3 } +
-                                                fadeIn(tween(220, easing = FastOutSlowInEasing))
+                                            slideInHorizontally(tween(260, easing = emphasized)) { it / 4 } +
+                                                fadeIn(tween(220, easing = emphasized))
                                     }
                                 },
                                 exitTransition = {
+                                    val emphasized = CubicBezierEasing(0.2f, 0f, 0f, 1f)
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeOut(tween(180, easing = FastOutSlowInEasing))
+                                            fadeOut(tween(150, easing = emphasized))
                                         to == ROUTE_NOW_PLAYING ->
-                                            fadeOut(tween(220, easing = FastOutSlowInEasing))
+                                            fadeOut(tween(220, easing = emphasized)) +
+                                                scaleOut(tween(240, easing = emphasized), targetScale = 0.96f)
                                         else ->
-                                            slideOutHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 5 } +
-                                                fadeOut(tween(180, easing = FastOutSlowInEasing))
+                                            slideOutHorizontally(tween(220, easing = emphasized)) { -it / 6 } +
+                                                fadeOut(tween(180, easing = emphasized))
                                     }
                                 },
                                 popEnterTransition = {
+                                    val emphasized = CubicBezierEasing(0.2f, 0f, 0f, 1f)
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeIn(tween(180, easing = FastOutSlowInEasing))
+                                            fadeIn(tween(180, easing = emphasized))
                                         from == ROUTE_NOW_PLAYING ->
-                                            fadeIn(tween(220, easing = FastOutSlowInEasing))
+                                            fadeIn(tween(240, easing = emphasized)) +
+                                                scaleIn(tween(260, easing = emphasized), initialScale = 0.96f)
                                         else ->
-                                            slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 5 } +
-                                                fadeIn(tween(200, easing = FastOutSlowInEasing))
+                                            slideInHorizontally(tween(240, easing = emphasized)) { -it / 6 } +
+                                                fadeIn(tween(200, easing = emphasized))
                                     }
                                 },
                                 popExitTransition = {
+                                    val emphasized = CubicBezierEasing(0.2f, 0f, 0f, 1f)
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeOut(tween(180, easing = FastOutSlowInEasing))
+                                            fadeOut(tween(150, easing = emphasized))
                                         from == ROUTE_NOW_PLAYING ->
-                                            slideOutVertically(tween(260, easing = FastOutSlowInEasing)) { it / 2 } +
-                                                fadeOut(tween(240, easing = FastOutSlowInEasing))
+                                            slideOutVertically(tween(260, easing = emphasized)) { it / 3 } +
+                                                fadeOut(tween(220, easing = emphasized))
                                         else ->
-                                            slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 3 } +
-                                                fadeOut(tween(220, easing = FastOutSlowInEasing))
+                                            slideOutHorizontally(tween(240, easing = emphasized)) { it / 4 } +
+                                                fadeOut(tween(200, easing = emphasized))
                                     }
                                 },
                             ) {
@@ -1539,11 +1549,26 @@ internal fun AppUpdatePromptDialog(
                     color = BlushPink,
                 )
                 if (!remoteRelease.releaseNotes.isNullOrBlank()) {
-                    Text(
-                        text = remoteRelease.releaseNotes.take(400),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Surface(
+                        shape = RectangleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(10.dp)
+                                .testTag("app_update_release_notes_scroll"),
+                        ) {
+                            Text(
+                                text = remoteRelease.releaseNotes,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 } else {
                     Text(
                         text = "检测到 GitHub 发布了新版本安装包，是否立即下载并更新？",

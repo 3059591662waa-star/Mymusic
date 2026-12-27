@@ -108,7 +108,6 @@ class DsfPlayerEngine(
     private val dspPreferencesRepository: DspPreferencesRepository,
     private val streamingRepository: StreamingPlatformRepository,
     private val queueStore: com.example.data.PlaybackQueueStore? = null,
-    private val appleCredentialStore: AppleCredentialStore? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val audioExecutor = Executors.newSingleThreadExecutor { runnable ->
@@ -154,10 +153,11 @@ class DsfPlayerEngine(
     @Volatile
     private var activeMediaPlayer: MediaPlayer? = null
 
-    private val appleWebPlayer = AppleMusicWebPlayer(
-        context = context,
-        credentialStore = appleCredentialStore,
-    )
+    private val appleWebPlayer = AppleMusicWebPlayer(context = context)
+    private val applePreviewRetryTracker = ApplePreviewRetryTracker(maxRetries = 3)
+
+    private val _appleLoginExpiredEvent = MutableStateFlow(0L)
+    val appleLoginExpiredEvent: StateFlow<Long> = _appleLoginExpiredEvent.asStateFlow()
 
     @Volatile
     private var lastQueuePersistMs: Long = 0L
@@ -1051,6 +1051,7 @@ class DsfPlayerEngine(
         startPositionMs: Long,
         autoPlay: Boolean,
         allowVipSearchFallback: Boolean,
+        forceReload: Boolean = false,
     ) {
         val storefront = appleSession.effectiveStorefront()
         val trackId = track.platformTrackId.orEmpty()
@@ -1070,6 +1071,7 @@ class DsfPlayerEngine(
             userToken = appleSession.authCookieOrToken,
             startPositionMs = startPositionMs,
             autoPlay = autoPlay,
+            forceReload = forceReload,
             listener = object : AppleMusicWebPlayer.Listener {
                 override fun onStateChanged(
                     sessionId: Long,
@@ -1115,21 +1117,13 @@ class DsfPlayerEngine(
                     }
                     if (effectivePlaying) {
                         maybePersistQueueThrottled()
+                        if (positionMs >= 1_500L && effectiveDuration >= 45_000L) {
+                            applePreviewRetryTracker.reset(track.platformTrackId ?: track.uriString)
+                        }
                     }
                     if (lastSyncedPlaying != effectivePlaying) {
                         lastSyncedPlaying = effectivePlaying
                         DsfPlaybackService.sync(context, _state.value)
-                    }
-                }
-
-                override fun onAuthMessage(sessionId: Long, message: String) {
-                    if (sessionId != activeTrackTaskId || cancelFlag.get()) return
-                    _state.update {
-                        it.copy(
-                            isPlaying = false,
-                            isBuffering = false,
-                            errorMessage = message,
-                        )
                     }
                 }
 
@@ -1142,6 +1136,47 @@ class DsfPlayerEngine(
                 override fun onFailure(sessionId: Long, reason: String, previewOnly: Boolean) {
                     if (sessionId != activeTrackTaskId || cancelFlag.get()) return
                     isAppleWebPlaybackActive = false
+                    if (previewOnly) {
+                        val key = track.platformTrackId ?: track.uriString
+                        val retryNum = applePreviewRetryTracker.recordFailureAndNextRetry(key)
+                        if (retryNum != null) {
+                            _state.update {
+                                it.copy(
+                                    isPlaying = false,
+                                    isBuffering = true,
+                                    errorMessage = "Apple Music 跳回试听，正在自动重试（$retryNum/3）...",
+                                )
+                            }
+                            scope.launch {
+                                delay(900L * retryNum)
+                                if (isTaskCancelled(taskId, cancelFlag)) return@launch
+                                startAppleMusicWebPlayback(
+                                    taskId = taskId,
+                                    cancelFlag = cancelFlag,
+                                    track = track,
+                                    appleSession = appleSession,
+                                    startPositionMs = startPositionMs,
+                                    autoPlay = autoPlay,
+                                    allowVipSearchFallback = allowVipSearchFallback,
+                                    forceReload = true,
+                                )
+                            }
+                            return
+                        }
+                        // All 3 retries failed: notify UI that Apple Music login session may have expired
+                        releasePlaybackLocks()
+                        applePreviewRetryTracker.reset(key)
+                        _appleLoginExpiredEvent.update { it + 1L }
+                        _state.update {
+                            it.copy(
+                                isPlaying = false,
+                                isBuffering = false,
+                                errorMessage = "Apple Music 连续 3 次跳回试听，登录可能已失效，请重新登录。",
+                            )
+                        }
+                        DsfPlaybackService.sync(context, _state.value)
+                        return
+                    }
                     if (!allowVipSearchFallback) {
                         releasePlaybackLocks()
                         _state.update {

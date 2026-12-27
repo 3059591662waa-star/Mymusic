@@ -50,6 +50,12 @@ enum class MusicPlatform(
         cookieDomainHint = "qishui.com",
         description = "抖音热歌推荐、心动歌单与账号登录",
     ),
+    ;
+
+    companion object {
+        val DEFAULT_ENABLED_PLATFORMS: Set<MusicPlatform> =
+            entries.filter { it != SODA }.toSet()
+    }
 }
 
 data class PlatformAccountSession(

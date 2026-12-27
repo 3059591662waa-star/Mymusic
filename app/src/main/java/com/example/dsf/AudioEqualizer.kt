@@ -178,13 +178,13 @@ enum class EocoEqPreset(
 }
 
 data class EocoEqSettings(
-    val enabled: Boolean = false,
-    val preset: EocoEqPreset = EocoEqPreset.BYPASS,
-    val bandGainsDb: List<Float> = List(EOCO_EQ_CENTER_FREQS_HZ.size) { 0f },
-    val preampDb: Float = 0f,
-    val bassBoost: Float = 0f,
-    val clarityBoost: Float = 0f,
-    val spatialWidening: Float = 0f,
+    val enabled: Boolean = true,
+    val preset: EocoEqPreset = EocoEqPreset.EOCO_HARMAN,
+    val bandGainsDb: List<Float> = EocoEqPreset.EOCO_HARMAN.bandGainsDb,
+    val preampDb: Float = EocoEqPreset.EOCO_HARMAN.preampDb,
+    val bassBoost: Float = EocoEqPreset.EOCO_HARMAN.bassBoost,
+    val clarityBoost: Float = EocoEqPreset.EOCO_HARMAN.clarityBoost,
+    val spatialWidening: Float = EocoEqPreset.EOCO_HARMAN.spatialWidening,
 ) {
     fun isFlatZero(): Boolean {
         return bandGainsDb.all { abs(it) < 0.05f } &&

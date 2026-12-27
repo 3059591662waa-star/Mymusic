@@ -61,7 +61,7 @@ import com.example.ui.theme.BlushPink
 @Composable
 fun PlatformsScreen(
     accountSessions: Map<MusicPlatform, PlatformAccountSession>,
-    enabledPlatforms: Set<MusicPlatform> = MusicPlatform.entries.toSet(),
+    enabledPlatforms: Set<MusicPlatform> = MusicPlatform.DEFAULT_ENABLED_PLATFORMS,
     onTogglePlatformEnabled: (MusicPlatform, Boolean) -> Unit = { _, _ -> },
     onLoginPlatform: (MusicPlatform) -> Unit,
     onSyncPlatform: (MusicPlatform) -> Unit,

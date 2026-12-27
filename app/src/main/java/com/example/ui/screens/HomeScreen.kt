@@ -244,11 +244,11 @@ fun HomeScreen(
             }
         }
 
-        // 根据你喜爱的歌曲推荐（3行一列横向分页列表）
+        // 根据你喜爱的歌曲推荐（4行一列横向分页列表）
         if (homeFeedState.recommendedTracks.isNotEmpty()) {
             item {
                 val trackColumns = remember(homeFeedState.recommendedTracks) {
-                    homeFeedState.recommendedTracks.chunked(3)
+                    homeFeedState.recommendedTracks.chunked(4)
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(

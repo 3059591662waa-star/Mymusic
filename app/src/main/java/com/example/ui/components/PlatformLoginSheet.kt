@@ -83,18 +83,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.example.data.MusicPlatform
 import com.example.data.StreamingPlatformRepository
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.TextButton
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import com.example.player.AppleCredentialStore
-import com.example.player.AppleLoginPageDetector
 import com.example.player.AppleMusicWebViewConfig
 import com.example.ui.LibresodaLoginUiState
 import com.example.ui.theme.BlushPink
 import com.example.ui.theme.MonoTimeStyle
 import com.example.ui.theme.SignalTeal
 import org.json.JSONArray
-import org.json.JSONObject
 
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
@@ -132,16 +126,6 @@ fun PlatformLoginScreen(
     // Soda Music supports libresoda QR login + Desktop web fallback
     var sodaUseApiMode by remember(platform) { mutableStateOf(true) }
     var sodaServerUrl by remember(platform) { mutableStateOf(libresodaLoginState.serverUrl) }
-
-    val context = LocalContext.current
-    val appleCredentialStore = remember(platform) {
-        if (platform == MusicPlatform.APPLE_MUSIC) AppleCredentialStore(context) else null
-    }
-    var hasSavedAppleCreds by remember(platform) {
-        mutableStateOf(appleCredentialStore?.hasCredentials() == true)
-    }
-    var showAppleCredDialog by remember { mutableStateOf(false) }
-    var appleAutoFillNotice by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -350,37 +334,6 @@ fun PlatformLoginScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = appleAutoFillNotice
-                                        ?: if (hasSavedAppleCreds) {
-                                            "已保存加密凭证（${appleCredentialStore?.getMaskedAppleId().orEmpty()}）"
-                                        } else {
-                                            "可选：加密保存账号以在过期时自动填充（验证码需手动输入）"
-                                        },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (appleAutoFillNotice != null) BlushPink else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(
-                                    onClick = { showAppleCredDialog = true },
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("apple_autofill_config_button"),
-                                ) {
-                                    Text(
-                                        text = if (hasSavedAppleCreds) "管理凭证" else "自动填充",
-                                        color = BlushPink,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .horizontalScroll(rememberScrollState()),
@@ -429,67 +382,9 @@ fun PlatformLoginScreen(
                             AppleMusicWebViewConfig.extractStorefrontFromUrl(url)?.let { detected ->
                                 selectedStorefront = detected
                             }
-                            val wv = webViewRef
-                            val store = appleCredentialStore
-                            if (wv != null && store != null && AppleLoginPageDetector.isAppleLoginUrl(url)) {
-                                if (store.hasCredentials() && store.rateLimiter.tryAcquire()) {
-                                    store.load()?.let { creds ->
-                                        val emailJs = JSONObject.quote(creds.appleId)
-                                        val pwdJs = JSONObject.quote(creds.password)
-                                        val js = """
-                                            (function(){
-                                              try {
-                                                var txt = (document.body && document.body.innerText || "").toLowerCase();
-                                                var has2fa = !!document.querySelector('input[autocomplete="one-time-code"], input[id*="verify"], input[name*="securityCode"]');
-                                                if (has2fa || txt.indexOf("验证码") >= 0 || txt.indexOf("two-factor") >= 0 || txt.indexOf("verification code") >= 0) {
-                                                  return "TWO_FACTOR";
-                                                }
-                                                var e = document.querySelector('input[type="email"], input#account_name_text_field, input[autocomplete="username"]');
-                                                var p = document.querySelector('input[type="password"], input#password_text_field');
-                                                if (!e && !p) return "NO_FORM";
-                                                function sv(el, v) {
-                                                  var s = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-                                                  if (s) s.call(el, v); else el.value = v;
-                                                  el.dispatchEvent(new Event("input", { bubbles: true }));
-                                                  el.dispatchEvent(new Event("change", { bubbles: true }));
-                                                }
-                                                if (e && !e.value) sv(e, $emailJs);
-                                                if (p && !p.value) sv(p, $pwdJs);
-                                                return "FILLED";
-                                              } catch (err) { return "ERR"; }
-                                            })();
-                                        """.trimIndent()
-                                        wv.evaluateJavascript(js) { raw ->
-                                            when (raw.orEmpty().replace("\"", "")) {
-                                                "TWO_FACTOR" -> appleAutoFillNotice = "检测到验证码步骤，请手动输入验证码"
-                                                "FILLED" -> appleAutoFillNotice = "已自动填充 Apple ID，请继续确认或输入验证码"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                         },
                         onWebViewReady = { webViewRef = it },
                     )
-                    if (showAppleCredDialog && appleCredentialStore != null) {
-                        AppleCredentialsDialog(
-                            hasExisting = hasSavedAppleCreds,
-                            maskedId = appleCredentialStore.getMaskedAppleId(),
-                            onSave = { email, password ->
-                                val ok = appleCredentialStore.save(email, password)
-                                hasSavedAppleCreds = ok
-                                appleAutoFillNotice = if (ok) "凭证已通过 Android Keystore 加密保存" else "保存失败，请检查输入"
-                                showAppleCredDialog = false
-                            },
-                            onClear = {
-                                appleCredentialStore.clear()
-                                hasSavedAppleCreds = false
-                                appleAutoFillNotice = "已清除本地保存的 Apple ID 凭证"
-                                showAppleCredDialog = false
-                            },
-                            onDismiss = { showAppleCredDialog = false },
-                        )
-                    }
                 }
 
                 MusicPlatform.SODA -> {
@@ -1062,84 +957,4 @@ private fun extractAppleTempTokensAndComplete(
         AppleMusicWebViewConfig.flushCookies()
         onResult("APPLE_WEB_TEMP_V2:::$devTok:::$userTok:::$finalStorefront:::$cookies")
     }
-}
-
-@Composable
-private fun AppleCredentialsDialog(
-    hasExisting: Boolean,
-    maskedId: String?,
-    onSave: (String, String) -> Unit,
-    onClear: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var appleId by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = RectangleShape,
-        title = { Text("Apple ID 加密自动填充") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = if (hasExisting && !maskedId.isNullOrBlank()) {
-                        "当前已加密保存：$maskedId。密码由 Android Keystore 加密存储，仅在检测到 Apple 登录页或会话过期时自动填充，验证码需由您手动输入。"
-                    } else {
-                        "密码将使用 Android Keystore（AES-GCM）加密保存，仅在检测到 Apple 登录页或会话过期时自动填充；普通播放失败不会自动重登，验证码需您手动输入。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                OutlinedTextField(
-                    value = appleId,
-                    onValueChange = { appleId = it },
-                    singleLine = true,
-                    label = { Text("Apple ID 邮箱/手机号") },
-                    shape = RectangleShape,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("apple_cred_email_input"),
-                )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    singleLine = true,
-                    label = { Text("密码") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    shape = RectangleShape,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("apple_cred_password_input"),
-                )
-            }
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (hasExisting) {
-                    TextButton(
-                        onClick = onClear,
-                        modifier = Modifier.testTag("apple_cred_clear_button"),
-                    ) {
-                        Text("清除", color = MaterialTheme.colorScheme.error)
-                    }
-                }
-                TextButton(onClick = onDismiss) {
-                    Text("取消")
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onSave(appleId, password) },
-                enabled = appleId.isNotBlank() && password.isNotEmpty(),
-                shape = RectangleShape,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = BlushPink,
-                    contentColor = Color(0xFF3E101D),
-                ),
-                modifier = Modifier.testTag("apple_cred_save_button"),
-            ) {
-                Text("加密保存")
-            }
-        },
-    )
 }

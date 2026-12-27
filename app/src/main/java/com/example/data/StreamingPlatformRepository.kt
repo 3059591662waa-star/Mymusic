@@ -1338,10 +1338,10 @@ class StreamingPlatformRepository(
     suspend fun fetchHomeFeed(
         preferredPlatform: MusicPlatform? = null,
         refreshSeed: Int = 0,
-        enabledPlatforms: Set<MusicPlatform> = MusicPlatform.entries.toSet(),
+        enabledPlatforms: Set<MusicPlatform> = MusicPlatform.DEFAULT_ENABLED_PLATFORMS,
     ): HomeFeedUiState =
         withContext(Dispatchers.IO) {
-            val activeEnabled = enabledPlatforms.ifEmpty { MusicPlatform.entries.toSet() }
+            val activeEnabled = enabledPlatforms.ifEmpty { MusicPlatform.DEFAULT_ENABLED_PLATFORMS }
             val effectivePreferred = preferredPlatform?.takeIf { it in activeEnabled }
 
             supervisorScope {
@@ -1541,11 +1541,11 @@ class StreamingPlatformRepository(
     suspend fun search(
         query: String,
         platform: MusicPlatform? = null,
-        enabledPlatforms: Set<MusicPlatform> = MusicPlatform.entries.toSet(),
+        enabledPlatforms: Set<MusicPlatform> = MusicPlatform.DEFAULT_ENABLED_PLATFORMS,
     ): List<OnlineTrackItem> = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return@withContext emptyList()
-        val activeEnabled = enabledPlatforms.ifEmpty { MusicPlatform.entries.toSet() }
+        val activeEnabled = enabledPlatforms.ifEmpty { MusicPlatform.DEFAULT_ENABLED_PLATFORMS }
 
         if (platform != null) {
             if (platform !in activeEnabled) return@withContext emptyList()
@@ -2010,9 +2010,9 @@ class StreamingPlatformRepository(
     // ==================== 搜索页国际热榜与语种方格 (网易云实时抓取) ====================
 
     suspend fun fetchSearchDiscoverBoards(
-        enabledPlatforms: Set<MusicPlatform> = MusicPlatform.entries.toSet(),
+        enabledPlatforms: Set<MusicPlatform> = MusicPlatform.DEFAULT_ENABLED_PLATFORMS,
     ): SearchDiscoverState = withContext(Dispatchers.IO) {
-        val activeEnabled = enabledPlatforms.ifEmpty { MusicPlatform.entries.toSet() }
+        val activeEnabled = enabledPlatforms.ifEmpty { MusicPlatform.DEFAULT_ENABLED_PLATFORMS }
         val neteaseEnabled = MusicPlatform.NETEASE in activeEnabled
         val qqEnabled = MusicPlatform.QQ_MUSIC in activeEnabled
         val kugouEnabled = MusicPlatform.KUGOU in activeEnabled

@@ -389,7 +389,8 @@ class DsfEngineUnitTest {
         assertEquals(com.example.dsf.AudioFocusMode.NONE, defaultDsp.audioFocusMode)
 
         val defaultEq = com.example.dsf.EocoEqSettings()
-        assertFalse(defaultEq.enabled)
+        assertTrue(defaultEq.enabled)
+        assertEquals(com.example.dsf.EocoEqPreset.EOCO_HARMAN, defaultEq.preset)
         assertEquals(10, defaultEq.bandGainsDb.size)
         assertTrue(com.example.dsf.PlaybackQualityPreference.entries.size >= 4)
 
