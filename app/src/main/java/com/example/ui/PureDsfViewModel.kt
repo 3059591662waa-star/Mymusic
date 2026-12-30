@@ -201,6 +201,9 @@ class PureDsfViewModel(
     private val _expiredPlatformsPrompt = MutableStateFlow<List<MusicPlatform>>(emptyList())
     val expiredPlatformsPrompt: StateFlow<List<MusicPlatform>> = _expiredPlatformsPrompt.asStateFlow()
 
+    private val _forceCleanAppleRelogin = MutableStateFlow(false)
+    val forceCleanAppleRelogin: StateFlow<Boolean> = _forceCleanAppleRelogin.asStateFlow()
+
     private val _isRefreshingMine = MutableStateFlow(false)
     val isRefreshingMine: StateFlow<Boolean> = _isRefreshingMine.asStateFlow()
 
@@ -451,6 +454,7 @@ class PureDsfViewModel(
 
     init {
         viewModelScope.launch {
+            dspPreferences.ensureDefaultPlatformsMigrated()
             val initialEnabled = dspPreferences.enabledPlatforms.first()
             if (_onlineSearchState.value.selectedPlatform !in initialEnabled) {
                 _onlineSearchState.update {
@@ -1154,10 +1158,25 @@ class PureDsfViewModel(
         }
     }
 
-    fun selectLoginPlatform(platform: MusicPlatform) {
+    fun selectLoginPlatform(
+        platform: MusicPlatform,
+        forceCleanRelogin: Boolean = false,
+    ) {
         _activeLoginPlatform.value = platform
+        _forceCleanAppleRelogin.value = if (platform == MusicPlatform.APPLE_MUSIC) {
+            forceCleanRelogin || accountSessions.value[platform]?.isSessionExpired == true
+        } else {
+            false
+        }
         if (platform == MusicPlatform.SODA) {
             _libresodaLoginState.update { it.copy(qrSession = null, statusMessage = null) }
+        }
+    }
+
+    fun prepareAppleCleanRelogin(keepStorefront: String? = null) {
+        playerEngine.resetAppleMusicWebSession(clearAuthData = false)
+        viewModelScope.launch {
+            streamingRepository.clearAppleAuthOnly(keepStorefront)
         }
     }
 
@@ -1241,23 +1260,36 @@ class PureDsfViewModel(
         }
     }
 
-    fun completeWebLogin(platform: MusicPlatform, cookiesOrToken: String) {
+    fun completeWebLogin(
+        platform: MusicPlatform,
+        cookiesOrToken: String,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {},
+    ) {
         viewModelScope.launch {
             controls.update { it.copy(statusMessage = "正在验证 ${platform.displayName} 登录并同步自定义歌单...") }
             streamingRepository.completeWebLogin(platform, cookiesOrToken)
                 .onSuccess { session ->
+                    if (platform == MusicPlatform.APPLE_MUSIC) {
+                        _forceCleanAppleRelogin.value = false
+                        // Destroy stale playback WebView so next track starts fresh with synced cookies
+                        playerEngine.resetAppleMusicWebSession(clearAuthData = false)
+                    }
                     controls.update {
                         it.copy(
                             statusMessage = "已登录 ${session.displayName}，已同步 ${session.syncedFavoriteCount} 个平台歌单。",
                         )
                     }
+                    onSuccess()
                 }
                 .onFailure { err ->
+                    val message = err.message ?: "未获取到登录凭证"
                     controls.update {
                         it.copy(
-                            statusMessage = "${platform.displayName} 登录同步提示：${err.message ?: "未获取到登录凭证"}",
+                            statusMessage = "${platform.displayName} 登录同步提示：$message",
                         )
                     }
+                    onError(message)
                 }
         }
     }
@@ -1354,12 +1386,17 @@ class PureDsfViewModel(
 
     fun logoutPlatform(platform: MusicPlatform) {
         viewModelScope.launch {
+            if (platform == MusicPlatform.APPLE_MUSIC) {
+                playerEngine.resetAppleMusicWebSession(clearAuthData = true)
+                _forceCleanAppleRelogin.value = false
+            }
             streamingRepository.logoutPlatform(platform)
             controls.update { it.copy(statusMessage = "已退出 ${platform.displayName} 账号。") }
         }
     }
 
     fun setAppleStorefront(storefront: String) {
+        playerEngine.resetAppleMusicWebSession(clearAuthData = false)
         viewModelScope.launch {
             val updated = streamingRepository.updateAppleStorefront(storefront)
             controls.update {

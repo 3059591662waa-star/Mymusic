@@ -70,7 +70,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
@@ -787,8 +788,6 @@ fun ShareTrackContent(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    @Suppress("DEPRECATION")
-    val clipboard = LocalClipboardManager.current
     var isPreparingAudio by remember { mutableStateOf(false) }
     var shareStatusText by remember { mutableStateOf<String?>(null) }
 
@@ -833,10 +832,17 @@ fun ShareTrackContent(
         }
     }
 
+    fun copyShareTextNow() {
+        runCatching {
+            val cm = context.getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText("music_share", shareText))
+        }
+    }
+
     fun launchShare(targetPackage: String?, appDisplayName: String) {
         if (isPreparingAudio) return
-        // Automatically copy share text so users can paste it directly in WeChat/QQ/etc.
-        clipboard.setText(AnnotatedString(shareText))
+        // Copy immediately so text is available even during preparation
+        copyShareTextNow()
         val fallbackTextIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_SUBJECT, "分享歌曲：${track.title}")
@@ -858,6 +864,8 @@ fun ShareTrackContent(
             }
             val result = preparer(track)
             isPreparingAudio = false
+            // Refresh clipboard right before leaving the app so WeChat gets the latest clip item
+            copyShareTextNow()
             result.onSuccess { prepared ->
                 val note = prepared.noticeMessage?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
                 shareStatusText = "已准备：${prepared.fileName}$note · 文案已复制到剪贴板"
@@ -1000,7 +1008,7 @@ fun ShareTrackContent(
                 tint = BlushPink,
                 testTag = "share_copy",
                 onClick = {
-                    clipboard.setText(AnnotatedString(shareText))
+                    copyShareTextNow()
                     Toast.makeText(context, "已复制歌曲与链接分享文案", Toast.LENGTH_SHORT).show()
                     onClose()
                 },

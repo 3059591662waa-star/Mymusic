@@ -294,6 +294,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
     val desktopLyricsColorArgb by viewModel.desktopLyricsColorArgb.collectAsStateWithLifecycle()
     val cacheBreakdown by viewModel.cacheBreakdown.collectAsStateWithLifecycle()
     val expiredPlatformsPrompt by viewModel.expiredPlatformsPrompt.collectAsStateWithLifecycle()
+    val forceCleanAppleRelogin by viewModel.forceCleanAppleRelogin.collectAsStateWithLifecycle()
     val isRefreshingMine by viewModel.isRefreshingMine.collectAsStateWithLifecycle()
     val lightBackgroundPreset by viewModel.lightBackgroundPreset.collectAsStateWithLifecycle()
     val lightBackgroundCustomColorArgb by viewModel.lightBackgroundCustomColorArgb.collectAsStateWithLifecycle()
@@ -495,13 +496,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     AnimatedVisibility(
                                         visible = showMiniPlayer,
                                         enter = expandVertically(
-                                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                            animationSpec = tween(260, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
                                             expandFrom = Alignment.Bottom,
-                                        ) + fadeIn(tween(180, easing = FastOutSlowInEasing)),
+                                        ) + fadeIn(tween(200, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))),
                                         exit = shrinkVertically(
-                                            animationSpec = tween(180, easing = FastOutSlowInEasing),
+                                            animationSpec = tween(200, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
                                             shrinkTowards = Alignment.Bottom,
-                                        ) + fadeOut(tween(150, easing = FastOutSlowInEasing)),
+                                        ) + fadeOut(tween(150, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))),
                                     ) {
                                         MiniPlayerBar(
                                             playerState = effectivePlayerState,
@@ -530,13 +531,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                     AnimatedVisibility(
                                         visible = !isFullScreenRoute,
                                         enter = expandVertically(
-                                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                            animationSpec = tween(260, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
                                             expandFrom = Alignment.Bottom,
-                                        ) + fadeIn(tween(180, easing = FastOutSlowInEasing)),
+                                        ) + fadeIn(tween(200, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))),
                                         exit = shrinkVertically(
-                                            animationSpec = tween(180, easing = FastOutSlowInEasing),
+                                            animationSpec = tween(200, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
                                             shrinkTowards = Alignment.Bottom,
-                                        ) + fadeOut(tween(150, easing = FastOutSlowInEasing)),
+                                        ) + fadeOut(tween(150, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))),
                                     ) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
@@ -883,6 +884,24 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                             navController.popBackStack()
                                         },
                                         initialAppleStorefront = accountSessions[MusicPlatform.APPLE_MUSIC]?.effectiveStorefront() ?: "cn",
+                                        forceCleanRelogin = forceCleanAppleRelogin,
+                                        onCleanAppleAuthState = { storefront ->
+                                            viewModel.prepareAppleCleanRelogin(storefront)
+                                        },
+                                        onRegionChanged = { storefront ->
+                                            viewModel.setAppleStorefront(storefront)
+                                        },
+                                        onCompleteAppleWithResult = { payload, onSuccess, onError ->
+                                            viewModel.completeWebLogin(
+                                                platform = MusicPlatform.APPLE_MUSIC,
+                                                cookiesOrToken = payload,
+                                                onSuccess = {
+                                                    onSuccess()
+                                                    navController.popBackStack()
+                                                },
+                                                onError = onError,
+                                            )
+                                        },
                                     )
                                 }
 
@@ -1403,13 +1422,13 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                             AnimatedVisibility(
                                 visible = useRail && showMiniPlayer,
                                 enter = expandVertically(
-                                    animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                    animationSpec = tween(260, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
                                     expandFrom = Alignment.Top,
-                                ) + fadeIn(tween(180)),
+                                ) + fadeIn(tween(200, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))),
                                 exit = shrinkVertically(
-                                    animationSpec = tween(180, easing = FastOutSlowInEasing),
+                                    animationSpec = tween(200, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f)),
                                     shrinkTowards = Alignment.Top,
-                                ) + fadeOut(tween(140)),
+                                ) + fadeOut(tween(150, easing = CubicBezierEasing(0.2f, 0f, 0f, 1f))),
                             ) {
                                 MiniPlayerBar(
                                     playerState = effectivePlayerState,
@@ -1471,7 +1490,10 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                         Button(
                             onClick = {
                                 viewModel.dismissExpiredPlatformPrompt()
-                                viewModel.selectLoginPlatform(primaryExpired)
+                                viewModel.selectLoginPlatform(
+                                    platform = primaryExpired,
+                                    forceCleanRelogin = primaryExpired == MusicPlatform.APPLE_MUSIC,
+                                )
                                 navController.navigate(ROUTE_PLATFORM_LOGIN) {
                                     launchSingleTop = true
                                 }

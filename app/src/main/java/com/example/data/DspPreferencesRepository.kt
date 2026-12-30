@@ -82,6 +82,7 @@ class DspPreferencesRepository(private val context: Context) {
         val EOCO_EQ_CLARITY = floatPreferencesKey("eoco_eq_clarity")
         val EOCO_EQ_SPATIAL = floatPreferencesKey("eoco_eq_spatial")
         val ENABLED_PLATFORMS = stringPreferencesKey("enabled_platforms")
+        val SODA_DEFAULT_OFF_MIGRATED = booleanPreferencesKey("soda_default_off_migrated_v1")
         val REPEAT_MODE = stringPreferencesKey("repeat_mode")
         val SHUFFLE_ENABLED = booleanPreferencesKey("shuffle_enabled")
         val DESKTOP_LYRICS_ENABLED = booleanPreferencesKey("desktop_lyrics_enabled")
@@ -176,13 +177,18 @@ class DspPreferencesRepository(private val context: Context) {
 
     val enabledPlatforms: Flow<Set<MusicPlatform>> = context.dataStore.data.map { prefs ->
         val raw = prefs[Keys.ENABLED_PLATFORMS]
-        if (raw.isNullOrBlank()) {
+        val parsed = if (raw.isNullOrBlank()) {
             MusicPlatform.DEFAULT_ENABLED_PLATFORMS
         } else {
-            val parsed = raw.split(",")
+            raw.split(",")
                 .mapNotNull { token -> runCatching { MusicPlatform.valueOf(token.trim()) }.getOrNull() }
                 .toSet()
-            parsed.ifEmpty { MusicPlatform.DEFAULT_ENABLED_PLATFORMS }
+                .ifEmpty { MusicPlatform.DEFAULT_ENABLED_PLATFORMS }
+        }
+        if (prefs[Keys.SODA_DEFAULT_OFF_MIGRATED] != true) {
+            (parsed - MusicPlatform.SODA).ifEmpty { MusicPlatform.DEFAULT_ENABLED_PLATFORMS }
+        } else {
+            parsed
         }
     }
 
@@ -318,12 +324,36 @@ class DspPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun ensureDefaultPlatformsMigrated() {
+        context.dataStore.edit { prefs ->
+            if (prefs[Keys.SODA_DEFAULT_OFF_MIGRATED] != true) {
+                val raw = prefs[Keys.ENABLED_PLATFORMS]
+                val current = if (raw.isNullOrBlank()) {
+                    MusicPlatform.DEFAULT_ENABLED_PLATFORMS
+                } else {
+                    raw.split(",")
+                        .mapNotNull { token -> runCatching { MusicPlatform.valueOf(token.trim()) }.getOrNull() }
+                        .toSet()
+                        .ifEmpty { MusicPlatform.DEFAULT_ENABLED_PLATFORMS }
+                }
+                val migrated = (current - MusicPlatform.SODA).ifEmpty {
+                    MusicPlatform.DEFAULT_ENABLED_PLATFORMS
+                }
+                prefs[Keys.ENABLED_PLATFORMS] = MusicPlatform.entries
+                    .filter { it in migrated }
+                    .joinToString(",") { it.name }
+                prefs[Keys.SODA_DEFAULT_OFF_MIGRATED] = true
+            }
+        }
+    }
+
     suspend fun setEnabledPlatforms(platforms: Set<MusicPlatform>) {
         val safe = platforms.ifEmpty { MusicPlatform.DEFAULT_ENABLED_PLATFORMS }
         context.dataStore.edit { prefs ->
             prefs[Keys.ENABLED_PLATFORMS] = MusicPlatform.entries
                 .filter { it in safe }
                 .joinToString(",") { it.name }
+            prefs[Keys.SODA_DEFAULT_OFF_MIGRATED] = true
         }
     }
 

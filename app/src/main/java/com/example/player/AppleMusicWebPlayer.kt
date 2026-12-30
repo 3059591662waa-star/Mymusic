@@ -20,7 +20,7 @@ import org.json.JSONObject
  * so the caller prompts the user to re-login.
  */
 class ApplePreviewRetryTracker(
-    private val maxRetries: Int = 3,
+    private val maxRetries: Int = 1,
 ) {
     private val failureCounts = HashMap<String, Int>()
 
@@ -67,6 +67,11 @@ class AppleMusicWebPlayer(
             sessionId: Long,
             reason: String,
             previewOnly: Boolean,
+            failureType: ApplePlaybackFailureType = if (previewOnly) {
+                ApplePlaybackFailureType.PREVIEW_DOWNGRADE
+            } else {
+                ApplePlaybackFailureType.GENERAL_ERROR
+            },
         )
     }
 
@@ -107,6 +112,7 @@ class AppleMusicWebPlayer(
         val storefront: String,
         val developerToken: String,
         val userToken: String,
+        val tokenValidated: Boolean,
         val startPositionMs: Long,
         val autoPlay: Boolean,
         val listener: Listener,
@@ -144,6 +150,7 @@ class AppleMusicWebPlayer(
         storefront: String,
         developerToken: String,
         userToken: String,
+        tokenValidated: Boolean = false,
         startPositionMs: Long,
         autoPlay: Boolean,
         listener: Listener,
@@ -157,6 +164,7 @@ class AppleMusicWebPlayer(
         flushedForCurrentSession = false
         isActive = true
 
+        val safeUserToken = if (tokenValidated) userToken.trim() else ""
         val request = PendingPlayRequest(
             sessionId = sessionId,
             trackId = trackId.trim(),
@@ -165,7 +173,8 @@ class AppleMusicWebPlayer(
             expectedDurationMs = expectedDurationMs,
             storefront = normalizedSf,
             developerToken = developerToken.trim(),
-            userToken = userToken.trim(),
+            userToken = safeUserToken,
+            tokenValidated = tokenValidated,
             startPositionMs = startPositionMs.coerceAtLeast(0L),
             autoPlay = autoPlay,
             listener = listener,
@@ -175,13 +184,18 @@ class AppleMusicWebPlayer(
             if (activeSessionId != sessionId) return@post
             pendingRequest = request
             pendingCommandToken++
-            syncAppleCookies(normalizedSf, request.userToken)
+            // Sync existing auth cookies from authorize/mediaauth domains without overwriting with stale tokens
+            AppleMusicWebViewConfig.syncAppleAuthCookiesToRootDomains(normalizedSf)
+            val regionChanged = loadedStorefront.isNotBlank() && loadedStorefront != normalizedSf
+            if (regionChanged) {
+                destroyCurrentWebViewInternal(clearAuthData = false)
+            }
             val wv = ensureWebView()
             val targetUrl = AppleMusicWebViewConfig.buildStorefrontUrl(normalizedSf)
-            if (forceReload || !pageReady || loadedStorefront != normalizedSf || wv.url.isNullOrBlank()) {
+            if (forceReload || regionChanged || !pageReady || loadedStorefront != normalizedSf || wv.url.isNullOrBlank()) {
                 pageReady = false
                 loadedStorefront = normalizedSf
-                // Rebuild / cold-start / retry loads music.apple.com/{storefront}/ fresh; never reuse stale DRM URLs.
+                // Fresh navigation to music.apple.com/{storefront}/ without reusing stale DRM URLs.
                 wv.loadUrl(targetUrl)
             } else {
                 dispatchPlayScript(wv, request, pendingCommandToken)
@@ -238,6 +252,7 @@ class AppleMusicWebPlayer(
             webView?.evaluateJavascript(
                 """
                 try {
+                  if (typeof window.__mmAppleCleanup === "function") { window.__mmAppleCleanup(); }
                   if (window.__mmApplePollTimer) { clearInterval(window.__mmApplePollTimer); window.__mmApplePollTimer = null; }
                   if (window.MusicKit && window.MusicKit.getInstance) {
                     var i = window.MusicKit.getInstance();
@@ -250,36 +265,32 @@ class AppleMusicWebPlayer(
         }
     }
 
-    fun release() {
+    fun resetSessionAndDestroy(clearAuthData: Boolean = false) {
         stop()
         mainHandler.post {
-            val wv = webView ?: return@post
-            webView = null
-            pageReady = false
-            loadedStorefront = ""
-            (wv.parent as? ViewGroup)?.removeView(wv)
-            runCatching {
-                wv.stopLoading()
-                wv.removeJavascriptInterface("AndroidAppleBridge")
-                wv.destroy()
-            }
+            destroyCurrentWebViewInternal(clearAuthData = clearAuthData)
         }
+    }
+
+    fun release() {
+        resetSessionAndDestroy(clearAuthData = false)
     }
 
     fun flushCookies() {
         AppleMusicWebViewConfig.flushCookies()
     }
 
-    private fun syncAppleCookies(storefront: String, userToken: String) {
-        if (userToken.isBlank()) return
-        runCatching {
-            val cm = CookieManager.getInstance()
-            cm.setAcceptCookie(true)
-            val encoded = java.net.URLEncoder.encode(userToken, "UTF-8")
-            val cookieStr = "media-user-token=$encoded; Domain=.apple.com; Path=/; Secure"
-            cm.setCookie("https://music.apple.com", cookieStr)
-            cm.setCookie(AppleMusicWebViewConfig.buildStorefrontUrl(storefront), cookieStr)
-            cm.flush()
+    private fun destroyCurrentWebViewInternal(clearAuthData: Boolean) {
+        val wv = webView
+        webView = null
+        pageReady = false
+        loadedStorefront = ""
+        if (clearAuthData) {
+            AppleMusicWebViewConfig.clearAppleAuthData(wv)
+        }
+        if (wv != null) {
+            runCatching { wv.removeJavascriptInterface("AndroidAppleBridge") }
+            AppleMusicWebViewConfig.destroyWebViewSafely(wv)
         }
     }
 
@@ -304,7 +315,8 @@ class AppleMusicWebPlayer(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
-            AppleMusicWebViewConfig.configureDrmWebView(this, desktopMode = true)
+            // Keep UA consistent with mobile-only Apple Music web login
+            AppleMusicWebViewConfig.configureDrmWebView(this, desktopMode = false)
             addJavascriptInterface(JsBridge(), "AndroidAppleBridge")
             webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest?) {
@@ -324,10 +336,25 @@ class AppleMusicWebPlayer(
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     pageReady = true
+                    AppleMusicWebViewConfig.syncAppleAuthCookiesToRootDomains(activeStorefront)
                     AppleMusicWebViewConfig.flushCookies()
                     val currentUrl = url.orEmpty()
                     val req = pendingRequest ?: return
                     if (req.sessionId != activeSessionId) return
+
+                    if (AppleMusicWebViewConfig.isAppleLoginPageUrl(currentUrl)) {
+                        val listener = activeListener
+                        stop()
+                        mainHandler.post {
+                            listener?.onFailure(
+                                req.sessionId,
+                                "Apple Music 登录会话已失效，请重新登录。",
+                                false,
+                                ApplePlaybackFailureType.AUTH_EXPIRED,
+                            )
+                        }
+                        return
+                    }
 
                     val detectedSf = AppleMusicWebViewConfig.extractStorefrontFromUrl(currentUrl)
                     if (!detectedSf.isNullOrBlank() && detectedSf != req.storefront && !req.cookieReloadAttempted) {
@@ -353,6 +380,7 @@ class AppleMusicWebPlayer(
         val songIdJs = JSONObject.quote(req.trackId)
         val devTokJs = JSONObject.quote(req.developerToken)
         val userTokJs = JSONObject.quote(req.userToken)
+        val tokenValidatedBool = if (req.tokenValidated && req.userToken.isNotBlank()) "true" else "false"
         val sfJs = JSONObject.quote(req.storefront)
         val titleJs = JSONObject.quote(req.title)
         val artistJs = JSONObject.quote(req.artist)
@@ -366,6 +394,7 @@ class AppleMusicWebPlayer(
               var songId = $songIdJs;
               var devToken = $devTokJs;
               var userToken = $userTokJs;
+              var tokenValidated = $tokenValidatedBool;
               var targetSf = $sfJs;
               var trackTitle = $titleJs;
               var trackArtist = $artistJs;
@@ -374,15 +403,81 @@ class AppleMusicWebPlayer(
               var targetVol = ${activeVolume};
 
               window.__mmActiveCmd = cmdToken;
+              if (typeof window.__mmAppleCleanup === "function") {
+                try { window.__mmAppleCleanup(); } catch (e) {}
+              }
               if (window.__mmApplePollTimer) {
                 clearInterval(window.__mmApplePollTimer);
                 window.__mmApplePollTimer = null;
               }
 
-              if (userToken) {
+              // Never overwrite an existing fresh WebView cookie with a stored token
+              if (tokenValidated && userToken && document.cookie.indexOf("media-user-token=") < 0) {
                 try {
                   document.cookie = "media-user-token=" + encodeURIComponent(userToken) + "; domain=.apple.com; path=/; Secure";
                 } catch (e) {}
+              }
+
+              function classifyError(err) {
+                var msg = (err && (err.message || err.description || String(err))) || "";
+                var lower = String(msg).toLowerCase();
+                var status = (err && (err.status || err.statusCode)) || 0;
+                if (status === 401 || status === 403 || lower.indexOf("401") >= 0 || lower.indexOf("403") >= 0 ||
+                    lower.indexOf("unauthorized") >= 0 || lower.indexOf("not authorized") >= 0 ||
+                    lower.indexOf("invalid token") >= 0 || lower.indexOf("expired") >= 0) {
+                  return "AUTH_EXPIRED";
+                }
+                if (lower.indexOf("subscription") >= 0 || lower.indexOf("not subscribed") >= 0 ||
+                    lower.indexOf("membership") >= 0 || lower.indexOf("not eligible") >= 0) {
+                  return "NO_SUBSCRIPTION";
+                }
+                if (lower.indexOf("storefront") >= 0 || lower.indexOf("territory") >= 0 ||
+                    lower.indexOf("not available in your country") >= 0 || lower.indexOf("region") >= 0) {
+                  return "REGION_OR_VPN_MISMATCH";
+                }
+                if (lower.indexOf("network") >= 0 || lower.indexOf("failed to fetch") >= 0 ||
+                    lower.indexOf("timeout") >= 0 || lower.indexOf("offline") >= 0 ||
+                    lower.indexOf("load failed") >= 0) {
+                  return "NETWORK_ERROR";
+                }
+                return "GENERAL_ERROR";
+              }
+
+              function safeMs(sec) {
+                var n = Number(sec);
+                if (!Number.isFinite(n) || n < 0) return 0;
+                return Math.round(n * 1000);
+              }
+
+              function findMediaElement(root, depth) {
+                if (!root || depth > 3) return null;
+                var list = null;
+                try { list = root.querySelectorAll("audio, video"); } catch (e) {}
+                if (list) {
+                  var fallback = null;
+                  for (var i = 0; i < list.length; i++) {
+                    var el = list[i];
+                    if (!el) continue;
+                    if (!el.paused && !el.ended) return el;
+                    if ((el.currentTime || 0) > 0 && !fallback) fallback = el;
+                  }
+                  if (fallback) return fallback;
+                }
+                if (depth < 3) {
+                  var all = null;
+                  try { all = root.querySelectorAll("*"); } catch (e) {}
+                  if (all) {
+                    var limit = Math.min(all.length, 250);
+                    for (var j = 0; j < limit; j++) {
+                      var sr = all[j] && all[j].shadowRoot;
+                      if (sr) {
+                        var found = findMediaElement(sr, depth + 1);
+                        if (found) return found;
+                      }
+                    }
+                  }
+                }
+                return null;
               }
 
               var attempts = 0;
@@ -411,21 +506,36 @@ class AppleMusicWebPlayer(
                   if (attempts < 45) {
                     setTimeout(bootAndPlay, 250);
                   } else {
-                    AndroidAppleBridge.onPlaybackError(sessionId, "Apple Music 网页播放器初始化超时", false);
+                    AndroidAppleBridge.onPlaybackFailure(
+                      sessionId,
+                      "网络较慢，Apple Music 网页播放器初始化超时，请检查网络或 VPN",
+                      false,
+                      "NETWORK_ERROR"
+                    );
                   }
                   return;
                 }
 
                 try {
-                  if (userToken && !inst.isAuthorized) {
+                  if (tokenValidated && userToken && !inst.isAuthorized) {
                     try { inst.musicUserToken = userToken; } catch (e) {}
                   }
                   var actualSf = String(inst.storefrontId || targetSf || "cn").toLowerCase();
                   if (!inst.isAuthorized) {
-                    AndroidAppleBridge.onPlaybackError(
+                    AndroidAppleBridge.onPlaybackFailure(
                       sessionId,
-                      "Apple Music 未授权或订阅地区(" + actualSf.toUpperCase() + ")不匹配，无法播放完整曲目",
-                      true
+                      "Apple Music 未登录或登录已失效，请重新登录",
+                      false,
+                      "AUTH_EXPIRED"
+                    );
+                    return;
+                  }
+                  if (targetSf && actualSf && actualSf !== targetSf) {
+                    AndroidAppleBridge.onPlaybackFailure(
+                      sessionId,
+                      "地区不一致：页面地区为 " + targetSf.toUpperCase() + "，账号实际地区为 " + actualSf.toUpperCase() + "，请切换一致或检查 VPN",
+                      false,
+                      "REGION_OR_VPN_MISMATCH"
                     );
                     return;
                   }
@@ -436,6 +546,16 @@ class AppleMusicWebPlayer(
                     await inst.setQueue({ song: songId });
                     queued = true;
                   } catch (qErr) {
+                    var qKind = classifyError(qErr);
+                    if (qKind === "AUTH_EXPIRED" || qKind === "NO_SUBSCRIPTION" || qKind === "NETWORK_ERROR") {
+                      AndroidAppleBridge.onPlaybackFailure(
+                        sessionId,
+                        "Apple Music 无法播放该曲目：" + (qErr && qErr.message ? qErr.message : String(qErr)),
+                        false,
+                        qKind
+                      );
+                      return;
+                    }
                     // Fallback: search catalog in the user's actual storefront by title + artist
                     try {
                       if (inst.api && inst.api.music) {
@@ -453,55 +573,180 @@ class AppleMusicWebPlayer(
                       }
                     } catch (sErr) {}
                     if (!queued) {
-                      AndroidAppleBridge.onPlaybackError(
+                      AndroidAppleBridge.onPlaybackFailure(
                         sessionId,
-                        "Apple Music (" + actualSf.toUpperCase() + ") 无法加载该曲目：" + (qErr && qErr.message ? qErr.message : String(qErr)),
-                        true
+                        "Apple Music (" + actualSf.toUpperCase() + ") 暂未找到或无法加载该曲目：" + (qErr && qErr.message ? qErr.message : String(qErr)),
+                        false,
+                        qKind
                       );
                       return;
                     }
                   }
 
                   if (window.__mmActiveCmd !== cmdToken) return;
-                  if (autoPlay) {
-                    await inst.play();
-                  }
-                  if (startSec > 0.5 && typeof inst.seekToTime === "function") {
-                    try { await inst.seekToTime(startSec); } catch (e) {}
-                  }
 
                   var endedSent = false;
                   var prevWasPlaying = false;
-                  window.__mmApplePollTimer = setInterval(function() {
-                    if (window.__mmActiveCmd !== cmdToken) {
-                      clearInterval(window.__mmApplePollTimer);
-                      window.__mmApplePollTimer = null;
-                      return;
-                    }
-                    try {
-                      var playing = !!inst.isPlaying;
-                      var posMs = Math.max(0, Math.round((inst.currentPlaybackTime || 0) * 1000));
-                      var durMs = Math.max(0, Math.round((inst.currentPlaybackDuration || 0) * 1000));
-                      var pState = inst.playbackState;
-                      AndroidAppleBridge.onPlaybackTick(sessionId, playing, posMs, durMs, actualSf);
+                  var hasEverPlayed = false;
+                  var lastEvtPosMs = 0;
+                  var lastEvtDurMs = 0;
+                  var seekDone = false;
 
-                      // MusicKit PlaybackStates: completed = 10, ended = 5/10 depending on v1/v3
-                      var completedState = (mk && mk.PlaybackStates && (pState === mk.PlaybackStates.completed || pState === mk.PlaybackStates.ended));
-                      var naturalNearEnd = (durMs > 5000 && posMs >= durMs - 600 && !playing && prevWasPlaying);
-                      if (!endedSent && (completedState || naturalNearEnd)) {
-                        endedSent = true;
-                        clearInterval(window.__mmApplePollTimer);
-                        window.__mmApplePollTimer = null;
+                  function readAndEmit(forceCompleted) {
+                    if (window.__mmActiveCmd !== cmdToken) return false;
+                    var mediaEl = findMediaElement(document, 0);
+                    var pState = inst.playbackState;
+                    var playingStateCode = (mk && mk.PlaybackStates && mk.PlaybackStates.playing != null)
+                      ? mk.PlaybackStates.playing
+                      : 2;
+                    var mediaPlaying = !!(mediaEl && !mediaEl.paused && !mediaEl.ended &&
+                      (mediaEl.readyState >= 2 || (mediaEl.currentTime || 0) > 0));
+                    var playing = !!(inst.isPlaying || pState === playingStateCode || mediaPlaying);
+
+                    var posMs = safeMs(inst.currentPlaybackTime);
+                    if (posMs <= 0 && mediaEl) posMs = safeMs(mediaEl.currentTime);
+                    if (posMs <= 0 && lastEvtPosMs > 0) posMs = lastEvtPosMs;
+
+                    var durMs = safeMs(inst.currentPlaybackDuration);
+                    if (durMs <= 0 && mediaEl) durMs = safeMs(mediaEl.duration);
+                    if (durMs <= 0 && inst.nowPlayingItem && inst.nowPlayingItem.attributes && inst.nowPlayingItem.attributes.durationInMillis) {
+                      var attrDur = Number(inst.nowPlayingItem.attributes.durationInMillis);
+                      if (Number.isFinite(attrDur) && attrDur > 0) durMs = Math.round(attrDur);
+                    }
+                    if (durMs <= 0 && lastEvtDurMs > 0) durMs = lastEvtDurMs;
+
+                    if (playing || posMs > 0) {
+                      hasEverPlayed = true;
+                      if (!seekDone && startSec > 0.5 && typeof inst.seekToTime === "function") {
+                        seekDone = true;
+                        try { inst.seekToTime(startSec); } catch (e) {}
+                      }
+                    }
+
+                    if (typeof AndroidAppleBridge !== "undefined" && AndroidAppleBridge.onPlaybackTick) {
+                      AndroidAppleBridge.onPlaybackTick(sessionId, playing, posMs, durMs, actualSf);
+                    }
+
+                    var completedState = !!(forceCompleted || (mk && mk.PlaybackStates &&
+                      (pState === mk.PlaybackStates.completed || pState === mk.PlaybackStates.ended)));
+                    var naturalNearEnd = (durMs > 5000 && posMs >= durMs - 600 && !playing && prevWasPlaying);
+                    if (!endedSent && (completedState || naturalNearEnd)) {
+                      endedSent = true;
+                      cleanup();
+                      if (typeof AndroidAppleBridge !== "undefined" && AndroidAppleBridge.onPlaybackEnded) {
                         AndroidAppleBridge.onPlaybackEnded(sessionId, durMs, posMs);
                       }
-                      prevWasPlaying = playing;
-                    } catch (tickErr) {}
-                  }, 300);
+                    }
+                    prevWasPlaying = playing;
+                    return playing;
+                  }
+
+                  function onTimeEvent(evt) {
+                    try {
+                      if (evt && evt.currentPlaybackTime != null) {
+                        lastEvtPosMs = safeMs(evt.currentPlaybackTime);
+                      }
+                      if (evt && evt.currentPlaybackDuration != null) {
+                        var ed = safeMs(evt.currentPlaybackDuration);
+                        if (ed > 0) lastEvtDurMs = ed;
+                      }
+                      readAndEmit(false);
+                    } catch (e) {}
+                  }
+
+                  function onStateEvent() {
+                    try { readAndEmit(false); } catch (e) {}
+                  }
+
+                  var boundEvents = [];
+                  function bindEvt(name, handler) {
+                    try {
+                      if (inst && typeof inst.addEventListener === "function") {
+                        inst.addEventListener(name, handler);
+                        boundEvents.push([name, handler]);
+                      }
+                    } catch (e) {}
+                  }
+
+                  function cleanup() {
+                    if (window.__mmApplePollTimer) {
+                      clearInterval(window.__mmApplePollTimer);
+                      window.__mmApplePollTimer = null;
+                    }
+                    for (var i = 0; i < boundEvents.length; i++) {
+                      try {
+                        if (inst && typeof inst.removeEventListener === "function") {
+                          inst.removeEventListener(boundEvents[i][0], boundEvents[i][1]);
+                        }
+                      } catch (e) {}
+                    }
+                    boundEvents = [];
+                    if (window.__mmAppleCleanup === cleanup) {
+                      window.__mmAppleCleanup = null;
+                    }
+                  }
+                  window.__mmAppleCleanup = cleanup;
+
+                  bindEvt("playbackTimeDidChange", onTimeEvent);
+                  bindEvt("playbackStateDidChange", onStateEvent);
+                  bindEvt("mediaItemDidChange", onStateEvent);
+                  bindEvt("nowPlayingItemDidChange", onStateEvent);
+
+                  // Start polling BEFORE calling play() so hung play() promises never freeze UI/progress
+                  window.__mmApplePollTimer = setInterval(function() {
+                    if (window.__mmActiveCmd !== cmdToken) {
+                      cleanup();
+                      return;
+                    }
+                    try { readAndEmit(false); } catch (tickErr) {}
+                  }, 250);
+
+                  if (autoPlay) {
+                    try {
+                      Promise.resolve(inst.play()).then(function() {
+                        if (window.__mmActiveCmd !== cmdToken) return;
+                        if (!seekDone && startSec > 0.5 && typeof inst.seekToTime === "function") {
+                          seekDone = true;
+                          try { inst.seekToTime(startSec); } catch (e) {}
+                        }
+                        try { readAndEmit(false); } catch (e) {}
+                      }).catch(function(playErr) {
+                        if (window.__mmActiveCmd !== cmdToken) return;
+                        setTimeout(function() {
+                          if (window.__mmActiveCmd !== cmdToken) return;
+                          if (hasEverPlayed || readAndEmit(false)) return;
+                          var kind = classifyError(playErr);
+                          cleanup();
+                          AndroidAppleBridge.onPlaybackFailure(
+                            sessionId,
+                            "Apple Music 播放失败：" + (playErr && playErr.message ? playErr.message : String(playErr)),
+                            false,
+                            kind
+                          );
+                        }, 1200);
+                      });
+                    } catch (syncPlayErr) {
+                      setTimeout(function() {
+                        if (window.__mmActiveCmd !== cmdToken) return;
+                        if (hasEverPlayed || readAndEmit(false)) return;
+                        var kind = classifyError(syncPlayErr);
+                        cleanup();
+                        AndroidAppleBridge.onPlaybackFailure(
+                          sessionId,
+                          "Apple Music 播放失败：" + (syncPlayErr && syncPlayErr.message ? syncPlayErr.message : String(syncPlayErr)),
+                          false,
+                          kind
+                        );
+                      }, 1200);
+                    }
+                  }
                 } catch (err) {
-                  AndroidAppleBridge.onPlaybackError(
+                  var kind = classifyError(err);
+                  AndroidAppleBridge.onPlaybackFailure(
                     sessionId,
-                    "Apple Music DRM 播放失败：" + (err && err.message ? err.message : String(err)),
-                    true
+                    "Apple Music 播放失败：" + (err && err.message ? err.message : String(err)),
+                    false,
+                    kind
                   );
                 }
               }
@@ -531,15 +776,20 @@ class AppleMusicWebPlayer(
                 mainHandler.post {
                     listener?.onFailure(
                         sessionId,
-                        "Apple Music 仅返回 30 秒试听流，请确认会员状态及地区(${storefront.uppercase()})与账号一致",
+                        "Apple Music 仅返回 30 秒试听流，请确认会员状态及地区(${storefront.uppercase()})与 VPN 一致",
                         true,
+                        ApplePlaybackFailureType.PREVIEW_DOWNGRADE,
                     )
                 }
                 return
             }
             if (playing && !flushedForCurrentSession) {
                 flushedForCurrentSession = true
-                AppleMusicWebViewConfig.flushCookies()
+                val sfToSync = activeStorefront
+                mainHandler.post {
+                    AppleMusicWebViewConfig.syncAppleAuthCookiesToRootDomains(sfToSync)
+                    AppleMusicWebViewConfig.flushCookies()
+                }
             }
             activeListener?.onStateChanged(
                 sessionId = sessionId,
@@ -560,8 +810,9 @@ class AppleMusicWebPlayer(
                 mainHandler.post {
                     listener?.onFailure(
                         sessionId,
-                        "Apple Music 在 30 秒处停止，账号订阅地区与网页地区(${activeStorefront.uppercase()})可能不一致",
+                        "Apple Music 在 30 秒处停止，账号订阅地区与网页地区(${activeStorefront.uppercase()})或 VPN 可能不一致",
                         true,
+                        ApplePlaybackFailureType.PREVIEW_DOWNGRADE,
                     )
                 }
                 return
@@ -571,10 +822,34 @@ class AppleMusicWebPlayer(
         }
 
         @JavascriptInterface
-        fun onPlaybackError(sessionId: Long, reason: String, previewOnly: Boolean) {
+        fun onPlaybackFailure(
+            sessionId: Long,
+            reason: String,
+            previewOnly: Boolean,
+            failureTypeName: String,
+        ) {
             if (sessionId != activeSessionId) return
             isActive = false
-            activeListener?.onFailure(sessionId, reason, previewOnly)
+            val type = runCatching { ApplePlaybackFailureType.valueOf(failureTypeName) }
+                .getOrElse {
+                    if (previewOnly) ApplePlaybackFailureType.PREVIEW_DOWNGRADE
+                    else ApplePlaybackFailureType.GENERAL_ERROR
+                }
+            activeListener?.onFailure(sessionId, reason, previewOnly, type)
+        }
+
+        @JavascriptInterface
+        fun onPlaybackError(sessionId: Long, reason: String, previewOnly: Boolean) {
+            onPlaybackFailure(
+                sessionId = sessionId,
+                reason = reason,
+                previewOnly = previewOnly,
+                failureTypeName = if (previewOnly) {
+                    ApplePlaybackFailureType.PREVIEW_DOWNGRADE.name
+                } else {
+                    ApplePlaybackFailureType.GENERAL_ERROR.name
+                },
+            )
         }
     }
 }

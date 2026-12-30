@@ -2,6 +2,8 @@ package com.example.ui.components
 
 import android.annotation.SuppressLint
 import android.graphics.BitmapFactory
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.view.MotionEvent
 import android.view.View
@@ -15,6 +17,7 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -60,7 +63,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -101,13 +107,20 @@ fun PlatformLoginScreen(
     onBack: () -> Unit,
     onCompleteWithCookies: (MusicPlatform, String) -> Unit,
     initialAppleStorefront: String = "cn",
+    forceCleanRelogin: Boolean = false,
+    onCleanAppleAuthState: (String) -> Unit = {},
+    onRegionChanged: (String) -> Unit = {},
+    onCompleteAppleWithResult: ((String, onSuccess: () -> Unit, onError: (String) -> Unit) -> Unit)? = null,
 ) {
     BackHandler { onBack() }
+
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var selectedStorefront by remember(platform, initialAppleStorefront) {
         mutableStateOf(AppleMusicWebViewConfig.normalizeStorefront(initialAppleStorefront))
     }
-    val initialUrl = remember(platform, initialAppleStorefront) {
+    var webViewGeneration by remember(platform) { mutableIntStateOf(0) }
+    val activeAppleUrl = remember(platform, selectedStorefront) {
         if (platform == MusicPlatform.APPLE_MUSIC) {
             AppleMusicWebViewConfig.buildStorefrontUrl(selectedStorefront)
         } else {
@@ -116,16 +129,57 @@ fun PlatformLoginScreen(
     }
 
     var loadProgress by remember(platform) { mutableIntStateOf(0) }
-    var currentUrl by remember(platform) { mutableStateOf(initialUrl) }
+    var currentUrl by remember(platform) { mutableStateOf(activeAppleUrl) }
     var canGoBack by remember(platform) { mutableStateOf(false) }
     var webViewRef by remember(platform) { mutableStateOf<WebView?>(null) }
 
-    // Default to Desktop Chrome UA for QQ/Kugou/NetEase/Apple so desktop login buttons & QR views show
-    var useDesktopMode by remember(platform) { mutableStateOf(true) }
+    // Apple Music clean relogin & verification state
+    var isPreparingCleanSession by remember(platform, forceCleanRelogin) {
+        mutableStateOf(platform == MusicPlatform.APPLE_MUSIC && forceCleanRelogin)
+    }
+    var isVerifyingLogin by remember(platform) { mutableStateOf(false) }
+    var appleLoginError by remember(platform) { mutableStateOf<String?>(null) }
+    var pendingReloadExtract by remember(platform) { mutableStateOf<(() -> Unit)?>(null) }
+    var pendingReloadTimeout by remember(platform) { mutableStateOf<Runnable?>(null) }
+
+    // Default to Desktop Chrome UA for non-Apple platforms; Apple Music is strictly mobile-only
+    var useDesktopMode by remember(platform) {
+        mutableStateOf(platform != MusicPlatform.APPLE_MUSIC)
+    }
 
     // Soda Music supports libresoda QR login + Desktop web fallback
     var sodaUseApiMode by remember(platform) { mutableStateOf(true) }
     var sodaServerUrl by remember(platform) { mutableStateOf(libresodaLoginState.serverUrl) }
+
+    LaunchedEffect(platform, forceCleanRelogin) {
+        if (platform == MusicPlatform.APPLE_MUSIC && forceCleanRelogin) {
+            isPreparingCleanSession = true
+            appleLoginError = null
+            val targetSf = selectedStorefront
+            onCleanAppleAuthState(targetSf)
+            AppleMusicWebViewConfig.clearAppleAuthData(webViewRef)
+            AppleMusicWebViewConfig.destroyWebViewSafely(webViewRef)
+            webViewRef = null
+            currentUrl = AppleMusicWebViewConfig.buildStorefrontUrl(targetSf)
+            canGoBack = false
+            loadProgress = 0
+            webViewGeneration += 1
+            isPreparingCleanSession = false
+        }
+    }
+
+    DisposableEffect(platform) {
+        onDispose {
+            pendingReloadTimeout?.let { mainHandler.removeCallbacks(it) }
+            pendingReloadTimeout = null
+            pendingReloadExtract = null
+            if (platform == MusicPlatform.APPLE_MUSIC) {
+                AppleMusicWebViewConfig.flushCookies()
+                AppleMusicWebViewConfig.destroyWebViewSafely(webViewRef)
+                webViewRef = null
+            }
+        }
+    }
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -156,7 +210,7 @@ fun PlatformLoginScreen(
                             )
                             Text(
                                 text = when (platform) {
-                                    MusicPlatform.APPLE_MUSIC -> "网页端临时凭证自动同步"
+                                    MusicPlatform.APPLE_MUSIC -> "手机版网页登录"
                                     MusicPlatform.SODA -> if (sodaUseApiMode) "libresoda 扫码同步" else "桌面浏览器模式"
                                     else -> if (useDesktopMode) "桌面浏览器模式" else "手机浏览器模式"
                                 },
@@ -211,7 +265,7 @@ fun PlatformLoginScreen(
                 ) {
                     Text(
                         text = when (platform) {
-                            MusicPlatform.APPLE_MUSIC -> "网页登录 Apple ID 后点击「完成同步」提取临时凭证"
+                            MusicPlatform.APPLE_MUSIC -> "网页登录 Apple Music 后点击「完成同步」"
                             MusicPlatform.SODA -> if (sodaUseApiMode) "扫码确认后点击完成同步" else "网页登录后点击「完成同步」"
                             else -> "登录后点击右侧「完成同步」"
                         },
@@ -223,19 +277,63 @@ fun PlatformLoginScreen(
                     )
                     Spacer(Modifier.width(12.dp))
                     Button(
+                        enabled = !isVerifyingLogin && !isPreparingCleanSession,
                         onClick = {
                             when (platform) {
                                 MusicPlatform.APPLE_MUSIC -> {
-                                    extractAppleTempTokensAndComplete(
-                                        webView = webViewRef,
-                                        currentUrl = currentUrl,
-                                        loginUrl = AppleMusicWebViewConfig.buildStorefrontUrl(selectedStorefront),
-                                        cookieDomainHint = platform.cookieDomainHint,
-                                        selectedStorefront = selectedStorefront,
-                                        onResult = { payload ->
-                                            onCompleteWithCookies(MusicPlatform.APPLE_MUSIC, payload)
-                                        },
-                                    )
+                                    if (isVerifyingLogin || isPreparingCleanSession) return@Button
+                                    isVerifyingLogin = true
+                                    appleLoginError = null
+                                    val targetWebView = webViewRef
+                                    val sf = selectedStorefront
+                                    AppleMusicWebViewConfig.syncAppleAuthCookiesToRootDomains(sf)
+                                    AppleMusicWebViewConfig.flushCookies()
+
+                                    val finishExtract = {
+                                        extractAppleTempTokensAndComplete(
+                                            webView = webViewRef,
+                                            currentUrl = currentUrl,
+                                            selectedStorefront = sf,
+                                            onResult = { payload ->
+                                                if (onCompleteAppleWithResult != null) {
+                                                    onCompleteAppleWithResult(
+                                                        payload,
+                                                        {
+                                                            isVerifyingLogin = false
+                                                            appleLoginError = null
+                                                        },
+                                                        { errMsg ->
+                                                            isVerifyingLogin = false
+                                                            appleLoginError = errMsg
+                                                        },
+                                                    )
+                                                } else {
+                                                    isVerifyingLogin = false
+                                                    onCompleteWithCookies(MusicPlatform.APPLE_MUSIC, payload)
+                                                }
+                                            },
+                                        )
+                                    }
+
+                                    if (targetWebView != null && !AppleMusicWebViewConfig.isAppleLoginPageUrl(currentUrl)) {
+                                        val fired = AtomicBoolean(false)
+                                        val runOnce = {
+                                            if (fired.compareAndSet(false, true)) {
+                                                pendingReloadTimeout?.let { mainHandler.removeCallbacks(it) }
+                                                pendingReloadTimeout = null
+                                                pendingReloadExtract = null
+                                                finishExtract()
+                                            }
+                                        }
+                                        val timeoutRunnable = Runnable { runOnce() }
+                                        pendingReloadTimeout?.let { mainHandler.removeCallbacks(it) }
+                                        pendingReloadTimeout = timeoutRunnable
+                                        pendingReloadExtract = runOnce
+                                        mainHandler.postDelayed(timeoutRunnable, 3000L)
+                                        targetWebView.reload()
+                                    } else {
+                                        finishExtract()
+                                    }
                                 }
 
                                 MusicPlatform.SODA -> {
@@ -303,7 +401,7 @@ fun PlatformLoginScreen(
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text("完成同步", maxLines = 1)
+                        Text(if (isVerifyingLogin) "验证中..." else "完成同步", maxLines = 1)
                     }
                 }
             }
@@ -329,7 +427,7 @@ fun PlatformLoginScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = "请确保所选地区与 Apple ID 订阅地区一致（如美区选 US，国区选 CN），不一致会被强制降级为 30 秒试听。",
+                                text = "请保持页面地区、Apple ID 订阅地区与 VPN 出口地区一致（如美区选 US，国区选 CN）。切换地区将销毁旧会话并重新加载对应地区页。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -345,10 +443,22 @@ fun PlatformLoginScreen(
                                     FilterChip(
                                         selected = isSelected,
                                         onClick = {
-                                            selectedStorefront = option.code
-                                            val targetUrl = AppleMusicWebViewConfig.buildStorefrontUrl(option.code)
-                                            currentUrl = targetUrl
-                                            webViewRef?.loadUrl(targetUrl)
+                                            if (option.code != selectedStorefront) {
+                                                pendingReloadTimeout?.let { mainHandler.removeCallbacks(it) }
+                                                pendingReloadTimeout = null
+                                                pendingReloadExtract = null
+                                                isVerifyingLogin = false
+                                                appleLoginError = null
+                                                AppleMusicWebViewConfig.clearAppleAuthData(webViewRef)
+                                                AppleMusicWebViewConfig.destroyWebViewSafely(webViewRef)
+                                                webViewRef = null
+                                                selectedStorefront = option.code
+                                                currentUrl = AppleMusicWebViewConfig.buildStorefrontUrl(option.code)
+                                                canGoBack = false
+                                                loadProgress = 0
+                                                onRegionChanged(option.code)
+                                                webViewGeneration += 1
+                                            }
                                         },
                                         shape = RectangleShape,
                                         label = { Text(option.label, maxLines = 1) },
@@ -362,29 +472,61 @@ fun PlatformLoginScreen(
                             }
                         }
                     }
-                    DesktopAwareWebViewSection(
-                        platform = platform,
-                        initialUrl = initialUrl,
-                        useDesktopMode = useDesktopMode,
-                        onToggleDesktopMode = { desktop ->
-                            useDesktopMode = desktop
-                            webViewRef?.apply {
-                                AppleMusicWebViewConfig.configureDrmWebView(this, desktopMode = desktop)
-                                reload()
-                            }
-                        },
-                        loadProgress = loadProgress,
-                        onProgressChange = { loadProgress = it },
-                        onPageStateChange = { url, back ->
-                            currentUrl = url
-                            canGoBack = back
-                            AppleMusicWebViewConfig.flushCookies()
-                            AppleMusicWebViewConfig.extractStorefrontFromUrl(url)?.let { detected ->
-                                selectedStorefront = detected
-                            }
-                        },
-                        onWebViewReady = { webViewRef = it },
-                    )
+
+                    if (!appleLoginError.isNullOrBlank()) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp)
+                                .testTag("apple_login_error_banner"),
+                            shape = RectangleShape,
+                            color = MaterialTheme.colorScheme.errorContainer,
+                        ) {
+                            Text(
+                                text = appleLoginError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+
+                    if (isPreparingCleanSession) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "正在清理过期登录状态并重建安全会话...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else {
+                        AppleMusicMobileWebViewSection(
+                            generation = webViewGeneration,
+                            initialUrl = AppleMusicWebViewConfig.buildStorefrontUrl(selectedStorefront),
+                            loadProgress = loadProgress,
+                            onProgressChange = { loadProgress = it },
+                            onPageFinished = { url, back ->
+                                currentUrl = url
+                                canGoBack = back
+                                if (!AppleMusicWebViewConfig.isAppleLoginPageUrl(url)) {
+                                    AppleMusicWebViewConfig.syncAppleAuthCookiesToRootDomains(selectedStorefront)
+                                    AppleMusicWebViewConfig.flushCookies()
+                                    AppleMusicWebViewConfig.extractStorefrontFromUrl(url)?.let { detected ->
+                                        selectedStorefront = detected
+                                    }
+                                } else {
+                                    AppleMusicWebViewConfig.flushCookies()
+                                }
+                                pendingReloadExtract?.invoke()
+                            },
+                            onWebViewReady = { webViewRef = it },
+                        )
+                    }
                 }
 
                 MusicPlatform.SODA -> {
@@ -865,25 +1007,113 @@ private fun DesktopAwareWebViewSection(
     }
 }
 
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+@Composable
+private fun AppleMusicMobileWebViewSection(
+    generation: Int,
+    initialUrl: String,
+    loadProgress: Int,
+    onProgressChange: (Int) -> Unit,
+    onPageFinished: (String, Boolean) -> Unit,
+    onWebViewReady: (WebView) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (loadProgress in 1..99) {
+            LinearProgressIndicator(
+                progress = { loadProgress / 100f },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp),
+                color = BlushPink,
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            key(generation) {
+                AndroidView(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("apple_mobile_login_webview"),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                            // Strictly mobile-only login UA for Apple Music, no popups/window reuse
+                            AppleMusicWebViewConfig.configureDrmWebView(
+                                webView = this,
+                                desktopMode = false,
+                            )
+                            settings.apply {
+                                setSupportZoom(true)
+                                builtInZoomControls = true
+                                displayZoomControls = false
+                            }
+                            isVerticalScrollBarEnabled = true
+                            isHorizontalScrollBarEnabled = true
+                            overScrollMode = View.OVER_SCROLL_ALWAYS
+                            isFocusable = true
+                            isFocusableInTouchMode = true
+                            setOnTouchListener { v, event ->
+                                when (event.actionMasked) {
+                                    MotionEvent.ACTION_DOWN,
+                                    MotionEvent.ACTION_MOVE,
+                                    -> v.parent?.requestDisallowInterceptTouchEvent(true)
+                                }
+                                false
+                            }
+                            webChromeClient = object : WebChromeClient() {
+                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                    onProgressChange(newProgress)
+                                }
+
+                                override fun onPermissionRequest(request: PermissionRequest?) {
+                                    if (!AppleMusicWebViewConfig.handlePermissionRequest(request, this@apply)) {
+                                        super.onPermissionRequest(request)
+                                    }
+                                }
+                            }
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                ): Boolean {
+                                    val url = request?.url?.toString().orEmpty()
+                                    return !(url.startsWith("http://") || url.startsWith("https://"))
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    onPageFinished(url.orEmpty(), view?.canGoBack() == true)
+                                }
+                            }
+                            loadUrl(initialUrl)
+                            onWebViewReady(this)
+                        }
+                    },
+                    onRelease = { view ->
+                        AppleMusicWebViewConfig.destroyWebViewSafely(view)
+                    },
+                )
+            }
+        }
+    }
+}
+
 private fun extractAppleTempTokensAndComplete(
     webView: WebView?,
     currentUrl: String,
-    loginUrl: String,
-    cookieDomainHint: String,
     selectedStorefront: String,
     onResult: (String) -> Unit,
 ) {
-    val cm = CookieManager.getInstance()
-    cm.flush()
     val urlStorefront = AppleMusicWebViewConfig.extractStorefrontFromUrl(currentUrl)
     val fallbackStorefront = AppleMusicWebViewConfig.normalizeStorefront(urlStorefront, fallback = selectedStorefront)
-    val cookies = listOfNotNull(
-        cm.getCookie(currentUrl),
-        cm.getCookie(loginUrl),
-        cm.getCookie("https://music.apple.com"),
-        cm.getCookie("https://music.apple.com/$fallbackStorefront/"),
-        cm.getCookie("https://$cookieDomainHint"),
-    ).filter { it.isNotBlank() }.joinToString("; ")
+    AppleMusicWebViewConfig.syncAppleAuthCookiesToRootDomains(fallbackStorefront)
+    val cookies = AppleMusicWebViewConfig.mergeCookiesForAppleSync(fallbackStorefront, currentUrl)
 
     if (webView == null) {
         onResult("APPLE_WEB_TEMP_V2::::::$fallbackStorefront:::$cookies")
@@ -954,7 +1184,10 @@ private fun extractAppleTempTokensAndComplete(
             jsStorefront.ifBlank { urlStorefront },
             fallback = fallbackStorefront,
         )
+        AppleMusicWebViewConfig.syncAppleAuthCookiesToRootDomains(finalStorefront)
+        val mergedCookies = AppleMusicWebViewConfig.mergeCookiesForAppleSync(finalStorefront, currentUrl)
+            .ifBlank { cookies }
         AppleMusicWebViewConfig.flushCookies()
-        onResult("APPLE_WEB_TEMP_V2:::$devTok:::$userTok:::$finalStorefront:::$cookies")
+        onResult("APPLE_WEB_TEMP_V2:::$devTok:::$userTok:::$finalStorefront:::$mergedCookies")
     }
 }

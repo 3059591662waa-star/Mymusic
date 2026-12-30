@@ -1,12 +1,18 @@
-# Keep annotations, Room entities/DAOs, and app data/DSP models for R8 release shrinking
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+# Keep annotations, Room entities/DAOs, and WebView JS bridge for R8 release shrinking
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,JavascriptInterface
 
--keep class com.example.data.** { *; }
--keep class com.example.dsf.** { *; }
--keep class com.example.update.** { *; }
+-keep @androidx.room.Entity class * {
+    <init>(...);
+}
 -keepclassmembers class * {
     @androidx.room.* <methods>;
 }
+
+# Keep WebView JS bridge methods for Apple Music playback progress/state callbacks
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.example.player.AppleMusicWebPlayer$JsBridge { *; }
 
 # OkHttp / Okio optional platform warnings
 -dontwarn okio.**

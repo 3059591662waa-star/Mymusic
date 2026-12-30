@@ -167,6 +167,79 @@ class StreamingPlatformRepository(
         return rawId.takeIf { it.length == 2 && it.all { c -> c in 'a'..'z' || c in 'A'..'Z' } }?.lowercase()
     }
 
+    sealed interface AppleTokenValidationResult {
+        data class Valid(val storefront: String?) : AppleTokenValidationResult
+        data object Unauthorized : AppleTokenValidationResult
+        data class NetworkError(val detail: String) : AppleTokenValidationResult
+        data class OtherHttpError(val code: Int) : AppleTokenValidationResult
+    }
+
+    fun validateAppleUserToken(
+        developerToken: String,
+        userToken: String,
+        storefrontHint: String = "cn",
+    ): AppleTokenValidationResult {
+        if (userToken.isBlank()) return AppleTokenValidationResult.Unauthorized
+        var devTok = developerToken.trim()
+        if (devTok.isBlank()) {
+            devTok = fetchAppleWebDeveloperToken(forceRefresh = true, preferredStorefront = storefrontHint)
+        }
+        if (devTok.isBlank()) {
+            return AppleTokenValidationResult.NetworkError("无法获取 Apple Music 网页授权配置")
+        }
+        val firstReq = Request.Builder()
+            .url("https://api.music.apple.com/v1/me/storefront")
+            .header("Authorization", "Bearer $devTok")
+            .header("Music-User-Token", userToken)
+            .header("Origin", "https://music.apple.com")
+            .header("Referer", AppleMusicWebViewConfig.buildStorefrontUrl(storefrontHint))
+            .header("User-Agent", AppleMusicWebViewConfig.MOBILE_CHROME_UA)
+            .build()
+        val (code1, json1) = executeJsonWithStatus(firstReq)
+        if (code1 in 200..299) {
+            val sf = json1?.optJSONArray("data")?.optJSONObject(0)?.optString("id")
+                ?.trim()?.lowercase()
+                ?.takeIf { it.length == 2 && it.all { c -> c in 'a'..'z' } }
+            return AppleTokenValidationResult.Valid(sf)
+        }
+        if (code1 == 401 || code1 == 403) {
+            val freshDev = fetchAppleWebDeveloperToken(forceRefresh = true, preferredStorefront = storefrontHint)
+            if (freshDev.isNotBlank() && freshDev != devTok) {
+                val retryReq = Request.Builder()
+                    .url("https://api.music.apple.com/v1/me/storefront")
+                    .header("Authorization", "Bearer $freshDev")
+                    .header("Music-User-Token", userToken)
+                    .header("Origin", "https://music.apple.com")
+                    .header("Referer", AppleMusicWebViewConfig.buildStorefrontUrl(storefrontHint))
+                    .header("User-Agent", AppleMusicWebViewConfig.MOBILE_CHROME_UA)
+                    .build()
+                val (code2, json2) = executeJsonWithStatus(retryReq)
+                if (code2 in 200..299) {
+                    val sf2 = json2?.optJSONArray("data")?.optJSONObject(0)?.optString("id")
+                        ?.trim()?.lowercase()
+                        ?.takeIf { it.length == 2 && it.all { c -> c in 'a'..'z' } }
+                    return AppleTokenValidationResult.Valid(sf2)
+                }
+                return if (code2 == 401 || code2 == 403) {
+                    AppleTokenValidationResult.Unauthorized
+                } else if (code2 < 0) {
+                    AppleTokenValidationResult.NetworkError("网络异常，无法验证 Apple Music 凭证")
+                } else {
+                    AppleTokenValidationResult.OtherHttpError(code2)
+                }
+            }
+            return AppleTokenValidationResult.Unauthorized
+        }
+        if (code1 < 0) {
+            return AppleTokenValidationResult.NetworkError("网络异常，无法连接 Apple Music")
+        }
+        return AppleTokenValidationResult.OtherHttpError(code1)
+    }
+
+    suspend fun clearAppleAuthOnly(keepStorefront: String? = null) = withContext(Dispatchers.IO) {
+        accountStore.clearAuthStateKeepSettings(MusicPlatform.APPLE_MUSIC, keepStorefront)
+    }
+
     suspend fun updateAppleStorefront(storefront: String): PlatformAccountSession = withContext(Dispatchers.IO) {
         val normalized = AppleMusicWebViewConfig.normalizeStorefront(storefront)
         accountStore.updateStorefront(MusicPlatform.APPLE_MUSIC, normalized)
@@ -176,25 +249,43 @@ class StreamingPlatformRepository(
     suspend fun getApplePlaybackSession(): PlatformAccountSession = withContext(Dispatchers.IO) {
         val session = accountStore.getSession(MusicPlatform.APPLE_MUSIC)
         if (!session.isLoggedIn || session.isSessionExpired || session.authCookieOrToken.isBlank()) {
-            return@withContext session
+            return@withContext session.copy(authCookieOrToken = "")
         }
         var updated = session
         var devTok = effectiveAppleDeveloperToken(session)
         if (devTok.isBlank()) {
             devTok = fetchAppleWebDeveloperToken(forceRefresh = true, preferredStorefront = session.effectiveStorefront())
         }
-        if (devTok.isNotBlank() && session.refreshToken != devTok) {
-            updated = updated.copy(refreshToken = devTok)
-            accountStore.saveSession(updated)
-        }
-        if (updated.storefrontCode.isBlank() && devTok.isNotBlank()) {
-            val apiSf = fetchAppleAccountStorefront(devTok, updated.authCookieOrToken)
-            if (!apiSf.isNullOrBlank()) {
-                accountStore.updateStorefront(MusicPlatform.APPLE_MUSIC, apiSf)
-                updated = accountStore.getSession(MusicPlatform.APPLE_MUSIC)
+        // Always validate the local user token before ever exposing it to WebView
+        when (val check = validateAppleUserToken(devTok, updated.authCookieOrToken, updated.effectiveStorefront())) {
+            is AppleTokenValidationResult.Unauthorized -> {
+                // Immediately discard expired local token so it never gets injected or overwrites fresh cookies
+                accountStore.clearAuthStateKeepSettings(MusicPlatform.APPLE_MUSIC, updated.effectiveStorefront())
+                accountStore.updateSessionExpiry(MusicPlatform.APPLE_MUSIC, true)
+                return@withContext accountStore.getSession(MusicPlatform.APPLE_MUSIC).copy(
+                    isLoggedIn = false,
+                    isSessionExpired = true,
+                    authCookieOrToken = "",
+                )
+            }
+            is AppleTokenValidationResult.Valid -> {
+                if (devTok.isNotBlank() && session.refreshToken != devTok) {
+                    updated = updated.copy(refreshToken = devTok, isSessionExpired = false)
+                    accountStore.saveSession(updated)
+                }
+                if (!check.storefront.isNullOrBlank() && updated.storefrontCode.isBlank()) {
+                    accountStore.updateStorefront(MusicPlatform.APPLE_MUSIC, check.storefront)
+                    updated = accountStore.getSession(MusicPlatform.APPLE_MUSIC)
+                }
+                return@withContext updated
+            }
+            is AppleTokenValidationResult.NetworkError,
+            is AppleTokenValidationResult.OtherHttpError,
+            -> {
+                // Do not inject an unverified token when offline/error; let WebView use its persisted cookie jar
+                return@withContext updated.copy(authCookieOrToken = "")
             }
         }
-        updated
     }
 
     suspend fun completeWebLogin(
@@ -250,14 +341,48 @@ class StreamingPlatformRepository(
                     val parsed = parseAppleWebAuthPayloadWithStorefront(cookie)
                     storedToken = parsed.userToken
                     val hintSf = AppleMusicWebViewConfig.normalizeStorefront(parsed.storefrontCode)
+                    require(storedToken.isNotBlank()) {
+                        "未检测到 Apple Music 登录状态，请先完成登录后再点击「完成同步」。"
+                    }
                     storedRefresh = parsed.developerToken.ifBlank {
                         fetchAppleWebDeveloperToken(forceRefresh = true, preferredStorefront = hintSf)
                     }
-                    require(storedToken.isNotBlank()) {
-                        "未获取到 Apple Music 网页会话凭证，请先在页面内登录 Apple ID 后再点击完成同步。"
+                    val validation = validateAppleUserToken(storedRefresh, storedToken, hintSf)
+                    val apiStorefront = when (validation) {
+                        is AppleTokenValidationResult.Valid -> validation.storefront
+                        is AppleTokenValidationResult.Unauthorized -> {
+                            accountStore.clearAuthStateKeepSettings(MusicPlatform.APPLE_MUSIC, hintSf)
+                            throw IllegalStateException("Apple Music 登录凭证已失效（401/403），请重新登录。")
+                        }
+                        is AppleTokenValidationResult.NetworkError -> {
+                            throw IllegalStateException("网络异常，无法验证 Apple Music 登录状态，请检查网络或 VPN 后重试。")
+                        }
+                        is AppleTokenValidationResult.OtherHttpError -> {
+                            throw IllegalStateException("Apple Music 登录验证失败（HTTP ${validation.code}），请稍后重试。")
+                        }
                     }
-                    val apiStorefront = fetchAppleAccountStorefront(storedRefresh, storedToken)
+                    if (!apiStorefront.isNullOrBlank() && apiStorefront != hintSf) {
+                        throw IllegalStateException(
+                            "地区或 VPN 出口不一致：当前页面为 ${hintSf.uppercase()} 区，账号地区为 ${apiStorefront.uppercase()} 区，请切换至 ${apiStorefront.uppercase()} 区并保持 VPN 一致后重试。",
+                        )
+                    }
                     storedStorefront = AppleMusicWebViewConfig.normalizeStorefront(apiStorefront ?: hintSf)
+                    // Check active subscription explicitly so non-subscribers get accurate feedback
+                    val subReq = Request.Builder()
+                        .url("https://api.music.apple.com/v1/me/account?meta=subscription")
+                        .header("Authorization", "Bearer $storedRefresh")
+                        .header("Music-User-Token", storedToken)
+                        .header("Origin", "https://music.apple.com")
+                        .header("Referer", AppleMusicWebViewConfig.buildStorefrontUrl(storedStorefront))
+                        .header("User-Agent", AppleMusicWebViewConfig.MOBILE_CHROME_UA)
+                        .build()
+                    val (subCode, subJson) = executeJsonWithStatus(subReq)
+                    if (subCode in 200..299 && subJson != null) {
+                        val vipCheck = parseAppleVipInfo(subJson)
+                        if (!vipCheck.isVip) {
+                            throw IllegalStateException("已登录 Apple Music，但该账号未开通有效订阅（无法播放完整曲目）。")
+                        }
+                    }
                     displayName = "Apple Music (${storedStorefront.uppercase()})"
                 }
 
@@ -579,38 +704,17 @@ class StreamingPlatformRepository(
             }
 
             MusicPlatform.APPLE_MUSIC -> {
-                var devTok = effectiveAppleDeveloperToken(session)
-                if (devTok.isBlank()) {
-                    devTok = fetchAppleWebDeveloperToken(forceRefresh = true)
-                }
-                if (devTok.isBlank()) return true // 无法获取网页端公钥时不误杀
-                val req1 = Request.Builder()
-                    .url("https://api.music.apple.com/v1/me/library/playlists?limit=1")
-                    .header("Authorization", "Bearer $devTok")
-                    .header("Music-User-Token", token)
-                    .header("Origin", "https://music.apple.com")
-                    .build()
-                val (code1, _) = executeJsonWithStatus(req1)
-                if (code1 in 200..299) return true
-                if (code1 == 401 || code1 == 403) {
-                    val freshDev = fetchAppleWebDeveloperToken(forceRefresh = true)
-                    if (freshDev.isNotBlank() && freshDev != devTok) {
-                        val req2 = Request.Builder()
-                            .url("https://api.music.apple.com/v1/me/library/playlists?limit=1")
-                            .header("Authorization", "Bearer $freshDev")
-                            .header("Music-User-Token", token)
-                            .header("Origin", "https://music.apple.com")
-                            .build()
-                        val (code2, _) = executeJsonWithStatus(req2)
-                        if (code2 in 200..299) {
-                            accountStore.saveSession(session.copy(refreshToken = freshDev, isSessionExpired = false))
-                            return true
-                        }
-                        return code2 != 401 && code2 != 403
+                val devTok = effectiveAppleDeveloperToken(session)
+                when (validateAppleUserToken(devTok, token, session.effectiveStorefront())) {
+                    is AppleTokenValidationResult.Valid -> true
+                    is AppleTokenValidationResult.Unauthorized -> {
+                        accountStore.clearAuthStateKeepSettings(MusicPlatform.APPLE_MUSIC, session.effectiveStorefront())
+                        false
                     }
-                    return false
+                    is AppleTokenValidationResult.NetworkError,
+                    is AppleTokenValidationResult.OtherHttpError,
+                    -> true // 网络异常不误判为登录失效
                 }
-                true
             }
 
             MusicPlatform.QQ_MUSIC -> {

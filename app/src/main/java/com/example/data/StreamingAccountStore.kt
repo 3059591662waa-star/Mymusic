@@ -103,6 +103,27 @@ class StreamingAccountStore(private val context: Context) {
         }
     }
 
+    suspend fun clearAuthStateKeepSettings(
+        platform: MusicPlatform,
+        overrideStorefront: String? = null,
+    ) {
+        context.streamingAccountsDataStore.edit { prefs ->
+            prefs[keyLoggedIn(platform)] = false
+            prefs.remove(keyName(platform))
+            prefs.remove(keyUid(platform))
+            prefs.remove(keyAvatar(platform))
+            prefs.remove(keyToken(platform))
+            prefs.remove(keyRefresh(platform))
+            prefs[keyExpired(platform)] = false
+            prefs.remove(keyIsVip(platform))
+            prefs.remove(keyVipLevelLabel(platform))
+            prefs.remove(keyVipCheckedAt(platform))
+            if (!overrideStorefront.isNullOrBlank()) {
+                prefs[keyStorefront(platform)] = overrideStorefront.trim().lowercase()
+            }
+        }
+    }
+
     suspend fun clearSession(platform: MusicPlatform) {
         context.streamingAccountsDataStore.edit { prefs ->
             prefs[keyLoggedIn(platform)] = false

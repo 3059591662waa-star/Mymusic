@@ -113,11 +113,10 @@ class PersistenceAndShareTest {
     }
 
     @Test
-    fun `apple preview retry tracker retries exactly 3 times before signaling expiry`() {
-        val tracker = ApplePreviewRetryTracker(maxRetries = 3)
+    fun `apple preview retry tracker prompts expiry on 2nd cumulative preview`() {
+        val tracker = ApplePreviewRetryTracker(maxRetries = 1)
         assertEquals(1, tracker.recordFailureAndNextRetry("song_1"))
-        assertEquals(2, tracker.recordFailureAndNextRetry("song_1"))
-        assertEquals(3, tracker.recordFailureAndNextRetry("song_1"))
+        // 2nd cumulative preview detection returns null -> prompts login expired dialog
         assertEquals(null, tracker.recordFailureAndNextRetry("song_1"))
 
         assertEquals(1, tracker.recordFailureAndNextRetry("song_2"))
@@ -131,9 +130,9 @@ class PersistenceAndShareTest {
         val context = ApplicationProvider.getApplicationContext<PureDsfApplication>()
         val fileName = TrackShareHelper.sanitizeFileName("七里香", "周杰伦", "mp3")
         assertEquals("七里香 - 周杰伦.mp3", fileName)
-        val outputFile = TrackShareHelper.createConfinedOutputFile(context, "a1b2c3d4e5", fileName)
+        val outputFile = TrackShareHelper.createConfinedOutputFile(context, fileName)
         assertEquals("七里香 - 周杰伦.mp3", outputFile.name)
-        assertEquals("a1b2c3d4e5", outputFile.parentFile?.name)
+        assertEquals("shared_audio", outputFile.parentFile?.name)
 
         val res = runBlocking {
             TrackShareHelper.downloadOnlineTrackForShare(
@@ -156,7 +155,7 @@ class PersistenceAndShareTest {
     @Test
     fun `pending shared audio file is deleted after host pauses and resumes`() {
         val context = ApplicationProvider.getApplicationContext<PureDsfApplication>()
-        val file = TrackShareHelper.createConfinedOutputFile(context, "cleanup123", "测试歌曲 - 歌手.mp3")
+        val file = TrackShareHelper.createConfinedOutputFile(context, "测试歌曲 - 歌手.mp3")
         file.writeBytes(ByteArray(128) { 1 })
         assertTrue(file.exists())
 
@@ -168,7 +167,6 @@ class PersistenceAndShareTest {
         TrackShareHelper.onHostPaused()
         assertEquals(1, TrackShareHelper.consumeAndDeletePendingShares(context))
         assertTrue(!file.exists())
-        assertTrue(file.parentFile?.exists() != true)
     }
 
     @Test

@@ -9,7 +9,6 @@ import com.example.data.DsfTrackEntity
 import com.example.data.ResolvedStreamInfo
 import java.io.File
 import java.io.FileOutputStream
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -29,7 +28,7 @@ object TrackShareHelper {
     private const val SHARED_AUDIO_DIR = "shared_audio"
     private const val STALE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
     private const val MIN_AUDIO_BYTES = 4_096L
-    private val pendingDeleteSubDirs = ConcurrentHashMap.newKeySet<String>()
+    private val pendingDeleteNames = ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var shareLeftForeground = false
 
@@ -112,9 +111,7 @@ object TrackShareHelper {
                 ?: track.fileName.substringAfterLast('.', "mp3").lowercase()
             val fileName = sanitizeFileName(track.title, track.artist, ext)
             val mimeType = inferMimeType(ext, track.mimeType)
-            val cacheKey = shortHash(track.uriString)
-            // Keep the clean filename without any hash prefix by isolating inside a hash subdirectory
-            val outFile = createConfinedOutputFile(context, subDir = cacheKey, rawLeafName = fileName)
+            val outFile = createConfinedOutputFile(context, rawLeafName = fileName)
 
             if (!outFile.exists() || outFile.length() == 0L) {
                 when (rawUri.scheme?.lowercase()) {
@@ -145,7 +142,7 @@ object TrackShareHelper {
                 throw IllegalStateException("本地音频文件为空")
             }
 
-            cleanupOldShareDirs(context, keepSubDir = cacheKey)
+            cleanupOldShareFiles(context, keepFileName = fileName)
             val contentUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
@@ -185,9 +182,8 @@ object TrackShareHelper {
             val ext = inferExtensionFromStream(resolved)
             val mimeType = inferMimeType(ext, track.mimeType)
             val fileName = sanitizeFileName(track.title, track.artist, ext)
-            val cacheKey = shortHash("${track.platformSource.orEmpty()}:${track.platformTrackId ?: track.uriString}:$ext")
-            val outFile = createConfinedOutputFile(context, subDir = cacheKey, rawLeafName = fileName)
-            val tmpFile = createConfinedOutputFile(context, subDir = cacheKey, rawLeafName = "$fileName.part")
+            val outFile = createConfinedOutputFile(context, rawLeafName = fileName)
+            val tmpFile = createConfinedOutputFile(context, rawLeafName = "$fileName.part")
 
             try {
                 val reqBuilder = Request.Builder().url(streamUrl)
@@ -221,7 +217,7 @@ object TrackShareHelper {
                 if (tmpFile.exists()) tmpFile.delete()
             }
 
-            cleanupOldShareDirs(context, keepSubDir = cacheKey)
+            cleanupOldShareFiles(context, keepFileName = fileName)
             val contentUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",
@@ -238,53 +234,48 @@ object TrackShareHelper {
         }
     }
 
-    internal fun createConfinedOutputFile(context: Context, subDir: String, rawLeafName: String): File {
+    internal fun createConfinedOutputFile(context: Context, rawLeafName: String): File {
         val rootCanonical = File(context.cacheDir, SHARED_AUDIO_DIR).apply { mkdirs() }.canonicalFile
-        val safeSub = subDir.replace(Regex("[^a-zA-Z0-9_-]"), "").ifBlank { "default" }
-        val subCanonical = File(rootCanonical, safeSub).apply { mkdirs() }.canonicalFile
-        require(subCanonical.path.startsWith(rootCanonical.path + File.separator)) {
-            "Invalid share subdirectory"
-        }
         val safeLeaf = rawLeafName.replace(Regex("[\\\\/:*?\"<>|]+"), "_").ifBlank { "track.mp3" }
-        val target = File(subCanonical, safeLeaf).canonicalFile
-        require(target.path.startsWith(subCanonical.path + File.separator)) {
+        val target = File(rootCanonical, safeLeaf).canonicalFile
+        require(target.path.startsWith(rootCanonical.path + File.separator)) {
             "Invalid share file path"
         }
         return target
     }
 
     fun markPendingDeleteAfterShare(file: File?) {
-        val subDirName = file?.parentFile?.name ?: return
-        if (subDirName.isNotBlank()) {
-            pendingDeleteSubDirs.add(subDirName)
+        val name = file?.name ?: return
+        if (name.isNotBlank()) {
+            pendingDeleteNames.add(name)
             shareLeftForeground = false
         }
     }
 
     fun onHostPaused() {
-        if (pendingDeleteSubDirs.isNotEmpty()) {
+        if (pendingDeleteNames.isNotEmpty()) {
             shareLeftForeground = true
         }
     }
 
     fun consumeAndDeletePendingShares(context: Context): Int {
-        if (!shareLeftForeground || pendingDeleteSubDirs.isEmpty()) return 0
-        val toDelete = pendingDeleteSubDirs.toList()
-        pendingDeleteSubDirs.removeAll(toDelete.toSet())
+        if (!shareLeftForeground || pendingDeleteNames.isEmpty()) return 0
+        val toDelete = pendingDeleteNames.toList()
+        pendingDeleteNames.removeAll(toDelete.toSet())
         shareLeftForeground = false
-        return deleteShareSubDirs(context, toDelete)
+        return deleteShareFiles(context, toDelete)
     }
 
-    fun deleteShareSubDirs(context: Context, subDirs: Collection<String>): Int {
-        if (subDirs.isEmpty()) return 0
+    fun deleteShareFiles(context: Context, fileNames: Collection<String>): Int {
+        if (fileNames.isEmpty()) return 0
         return runCatching {
             val rootCanonical = File(context.cacheDir, SHARED_AUDIO_DIR).canonicalFile
             if (!rootCanonical.exists()) return@runCatching 0
             var removed = 0
-            for (sub in subDirs) {
-                val safeSub = sub.replace(Regex("[^a-zA-Z0-9_-]"), "")
-                if (safeSub.isBlank()) continue
-                val target = File(rootCanonical, safeSub).canonicalFile
+            for (name in fileNames) {
+                val safeLeaf = name.replace(Regex("[\\\\/:*?\"<>|]+"), "_")
+                if (safeLeaf.isBlank()) continue
+                val target = File(rootCanonical, safeLeaf).canonicalFile
                 if (target.path.startsWith(rootCanonical.path + File.separator) && target.exists()) {
                     if (target.deleteRecursively()) {
                         removed++
@@ -296,7 +287,7 @@ object TrackShareHelper {
     }
 
     fun cleanupAllSharedAudio(context: Context) {
-        pendingDeleteSubDirs.clear()
+        pendingDeleteNames.clear()
         shareLeftForeground = false
         runCatching {
             val root = File(context.cacheDir, SHARED_AUDIO_DIR)
@@ -306,22 +297,17 @@ object TrackShareHelper {
         }
     }
 
-    private fun cleanupOldShareDirs(context: Context, keepSubDir: String) {
+    private fun cleanupOldShareFiles(context: Context, keepFileName: String) {
         runCatching {
             val root = File(context.cacheDir, SHARED_AUDIO_DIR)
             val cutoff = System.currentTimeMillis() - STALE_MAX_AGE_MS
             root.listFiles()?.forEach { child ->
-                if (child.name != keepSubDir && child.lastModified() < cutoff) {
+                if (child.name != keepFileName && child.lastModified() < cutoff) {
                     child.deleteRecursively()
-                } else if (child.isFile && child.name.endsWith(".part")) {
+                } else if (child.isFile && child.name.endsWith(".part") && child.name != "$keepFileName.part") {
                     child.delete()
                 }
             }
         }
-    }
-
-    private fun shortHash(input: String): String {
-        val digest = MessageDigest.getInstance("SHA-1").digest(input.toByteArray())
-        return digest.take(5).joinToString("") { "%02x".format(it) }
     }
 }

@@ -154,7 +154,7 @@ class DsfPlayerEngine(
     private var activeMediaPlayer: MediaPlayer? = null
 
     private val appleWebPlayer = AppleMusicWebPlayer(context = context)
-    private val applePreviewRetryTracker = ApplePreviewRetryTracker(maxRetries = 3)
+    private val applePreviewRetryTracker = ApplePreviewRetryTracker(maxRetries = 1)
 
     private val _appleLoginExpiredEvent = MutableStateFlow(0L)
     val appleLoginExpiredEvent: StateFlow<Long> = _appleLoginExpiredEvent.asStateFlow()
@@ -173,6 +173,10 @@ class DsfPlayerEngine(
 
     fun attachAppleWebHostContainer(container: ViewGroup?) {
         appleWebPlayer.attachHostContainer(container)
+    }
+
+    fun resetAppleMusicWebSession(clearAuthData: Boolean = false) {
+        appleWebPlayer.resetSessionAndDestroy(clearAuthData)
     }
 
     private var vipSwitchCountdownJob: Job? = null
@@ -1058,8 +1062,12 @@ class DsfPlayerEngine(
         isAppleWebPlaybackActive = true
         var appleTick = 0L
         var lastSyncedPlaying: Boolean? = null
+        var hasConfirmedActive = false
 
         appleWebPlayer.setVolume(if (isAudioFocusDucked) 0.25f else 1.0f)
+        val hasValidatedToken = appleSession.isLoggedIn &&
+            !appleSession.isSessionExpired &&
+            appleSession.authCookieOrToken.isNotBlank()
         appleWebPlayer.playTrack(
             sessionId = taskId,
             trackId = trackId,
@@ -1068,7 +1076,8 @@ class DsfPlayerEngine(
             expectedDurationMs = track.durationMs,
             storefront = storefront,
             developerToken = appleSession.refreshToken,
-            userToken = appleSession.authCookieOrToken,
+            userToken = if (hasValidatedToken) appleSession.authCookieOrToken else "",
+            tokenValidated = hasValidatedToken,
             startPositionMs = startPositionMs,
             autoPlay = autoPlay,
             forceReload = forceReload,
@@ -1085,6 +1094,9 @@ class DsfPlayerEngine(
                         appleWebPlayer.pause()
                     }
                     val effectivePlaying = !isPausedFlag.get() && isPlaying
+                    if (effectivePlaying || positionMs > 0L) {
+                        hasConfirmedActive = true
+                    }
                     val effectiveDuration = durationMs.takeIf { it > 0L } ?: track.durationMs
                     val bars = if (effectivePlaying) {
                         val phase = appleTick * 0.28
@@ -1097,15 +1109,19 @@ class DsfPlayerEngine(
                     }
                     _state.update { cur ->
                         cur.copy(
-                            isBuffering = false,
-                            isPlaying = effectivePlaying,
+                            isBuffering = !hasConfirmedActive,
+                            isPlaying = if (hasConfirmedActive) effectivePlaying else !isPausedFlag.get() && autoPlay,
                             positionMs = positionMs.coerceIn(0L, effectiveDuration.coerceAtLeast(positionMs)),
                             durationMs = effectiveDuration,
                             outputPcmSampleRateHz = 44_100,
                             decimationRatio = 1,
                             lpfCutoffHz = 0,
                             sacdGainBoost6Db = false,
-                            activeStreamQualityLabel = "Apple Music · DRM 完整播放 (${storefront.uppercase()})",
+                            activeStreamQualityLabel = if (hasConfirmedActive) {
+                                "Apple Music · DRM 完整播放 (${storefront.uppercase()})"
+                            } else {
+                                cur.activeStreamQualityLabel
+                            },
                             actualSourceBitrateBps = 256_000,
                             actualSourceSampleRateHz = 44_100,
                             actualSourceMime = "audio/mp4",
@@ -1133,61 +1149,104 @@ class DsfPlayerEngine(
                     scope.launch { handleTrackCompleted(taskId) }
                 }
 
-                override fun onFailure(sessionId: Long, reason: String, previewOnly: Boolean) {
+                override fun onFailure(
+                    sessionId: Long,
+                    reason: String,
+                    previewOnly: Boolean,
+                    failureType: ApplePlaybackFailureType,
+                ) {
                     if (sessionId != activeTrackTaskId || cancelFlag.get()) return
                     isAppleWebPlaybackActive = false
-                    if (previewOnly) {
-                        val key = track.platformTrackId ?: track.uriString
-                        val retryNum = applePreviewRetryTracker.recordFailureAndNextRetry(key)
-                        if (retryNum != null) {
+                    val key = track.platformTrackId ?: track.uriString
+                    when (failureType) {
+                        ApplePlaybackFailureType.PREVIEW_DOWNGRADE -> {
+                            val retryNum = applePreviewRetryTracker.recordFailureAndNextRetry(key)
+                            if (retryNum != null) {
+                                _state.update {
+                                    it.copy(
+                                        isPlaying = false,
+                                        isBuffering = true,
+                                        errorMessage = "Apple Music 跳回试听，正在自动重试...",
+                                    )
+                                }
+                                scope.launch {
+                                    delay(900L)
+                                    if (isTaskCancelled(taskId, cancelFlag)) return@launch
+                                    startAppleMusicWebPlayback(
+                                        taskId = taskId,
+                                        cancelFlag = cancelFlag,
+                                        track = track,
+                                        appleSession = appleSession,
+                                        startPositionMs = startPositionMs,
+                                        autoPlay = autoPlay,
+                                        allowVipSearchFallback = allowVipSearchFallback,
+                                        forceReload = true,
+                                    )
+                                }
+                                return
+                            }
+                            // 2nd cumulative preview detection: prompt user that Apple Music login may have expired
+                            releasePlaybackLocks()
+                            applePreviewRetryTracker.reset(key)
+                            _appleLoginExpiredEvent.update { it + 1L }
                             _state.update {
                                 it.copy(
                                     isPlaying = false,
-                                    isBuffering = true,
-                                    errorMessage = "Apple Music 跳回试听，正在自动重试（$retryNum/3）...",
+                                    isBuffering = false,
+                                    errorMessage = "Apple Music 累计 2 次跳回试听，登录可能已失效，请重新登录。",
                                 )
                             }
-                            scope.launch {
-                                delay(900L * retryNum)
-                                if (isTaskCancelled(taskId, cancelFlag)) return@launch
-                                startAppleMusicWebPlayback(
-                                    taskId = taskId,
-                                    cancelFlag = cancelFlag,
-                                    track = track,
-                                    appleSession = appleSession,
-                                    startPositionMs = startPositionMs,
-                                    autoPlay = autoPlay,
-                                    allowVipSearchFallback = allowVipSearchFallback,
-                                    forceReload = true,
-                                )
-                            }
+                            DsfPlaybackService.sync(context, _state.value)
                             return
                         }
-                        // All 3 retries failed: notify UI that Apple Music login session may have expired
-                        releasePlaybackLocks()
-                        applePreviewRetryTracker.reset(key)
-                        _appleLoginExpiredEvent.update { it + 1L }
-                        _state.update {
-                            it.copy(
-                                isPlaying = false,
-                                isBuffering = false,
-                                errorMessage = "Apple Music 连续 3 次跳回试听，登录可能已失效，请重新登录。",
-                            )
+
+                        ApplePlaybackFailureType.AUTH_EXPIRED -> {
+                            releasePlaybackLocks()
+                            applePreviewRetryTracker.reset(key)
+                            _appleLoginExpiredEvent.update { it + 1L }
+                            _state.update {
+                                it.copy(
+                                    isPlaying = false,
+                                    isBuffering = false,
+                                    errorMessage = reason.ifBlank { "Apple Music 登录已失效，请重新登录。" },
+                                )
+                            }
+                            DsfPlaybackService.sync(context, _state.value)
+                            return
                         }
-                        DsfPlaybackService.sync(context, _state.value)
-                        return
-                    }
-                    if (!allowVipSearchFallback) {
-                        releasePlaybackLocks()
-                        _state.update {
-                            it.copy(
-                                isPlaying = false,
-                                isBuffering = false,
-                                errorMessage = reason,
-                            )
+
+                        ApplePlaybackFailureType.REGION_OR_VPN_MISMATCH,
+                        ApplePlaybackFailureType.NO_SUBSCRIPTION,
+                        ApplePlaybackFailureType.NETWORK_ERROR,
+                        -> {
+                            releasePlaybackLocks()
+                            applePreviewRetryTracker.reset(key)
+                            _state.update {
+                                it.copy(
+                                    isPlaying = false,
+                                    isBuffering = false,
+                                    errorMessage = reason,
+                                )
+                            }
+                            DsfPlaybackService.sync(context, _state.value)
+                            return
                         }
-                        DsfPlaybackService.sync(context, _state.value)
-                        return
+
+                        ApplePlaybackFailureType.GENERAL_ERROR -> {
+                            // Ordinary playback error must NOT trigger login-expired dialog
+                            if (!allowVipSearchFallback) {
+                                releasePlaybackLocks()
+                                _state.update {
+                                    it.copy(
+                                        isPlaying = false,
+                                        isBuffering = false,
+                                        errorMessage = reason,
+                                    )
+                                }
+                                DsfPlaybackService.sync(context, _state.value)
+                                return
+                            }
+                        }
                     }
                     audioExecutor.execute {
                         if (isTaskCancelled(taskId, cancelFlag)) return@execute

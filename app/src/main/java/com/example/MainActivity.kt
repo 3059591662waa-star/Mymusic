@@ -46,7 +46,7 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         TrackShareHelper.onHostPaused()
-        com.example.player.AppleMusicWebViewConfig.flushCookies()
+        com.example.player.AppleMusicWebViewConfig.flushCookiesIfInitialized()
         (application as PureDsfApplication).container.playerEngine.persistQueueNow()
     }
 

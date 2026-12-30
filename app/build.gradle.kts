@@ -21,6 +21,9 @@ android {
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
+  androidResources {
+    localeFilters += listOf("zh", "zh-rCN", "zh-rTW", "zh-rHK", "en")
+  }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
   // and updating Android apps in AI Studio.
@@ -67,11 +70,19 @@ android {
     resources {
       excludes += setOf(
         "META-INF/*.kotlin_module",
+        "META-INF/*.version",
         "META-INF/LICENSE*",
         "META-INF/NOTICE*",
+        "META-INF/DEPENDENCIES",
         "META-INF/AL2.0",
         "META-INF/LGPL2.1",
+        "META-INF/androidx/**",
+        "META-INF/versions/**",
+        "META-INF/proguard/**",
+        "META-INF/native-image/**",
+        "META-INF/com.android.tools/**",
         "DebugProbesKt.bin",
+        "kotlin-tooling-metadata.json",
         "**/*.proto",
       )
     }
@@ -109,7 +120,7 @@ dependencies {
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.graphics)
-  implementation(libs.androidx.compose.ui.tooling.preview)
+  // implementation(libs.androidx.compose.ui.tooling.preview)
   implementation(libs.androidx.core.ktx)
   implementation(libs.androidx.datastore.preferences)
   implementation(libs.androidx.lifecycle.runtime.compose)
