@@ -46,7 +46,9 @@ import com.example.player.DsfPlayerEngine
 import com.example.player.PlayerUiState
 import com.example.update.AppUpdateManager
 import com.example.update.AppUpdateUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -99,6 +101,9 @@ data class OnlineSearchUiState(
     val onlineResults: List<OnlineTrackItem> = emptyList(),
     val recentQueries: List<String> = emptyList(),
     val hasSearched: Boolean = false,
+    val currentPage: Int = 1,
+    val isLoadingMore: Boolean = false,
+    val hasMoreResults: Boolean = true,
 )
 
 data class OnlinePlaylistViewState(
@@ -179,6 +184,7 @@ class PureDsfViewModel(
     val pendingDownloadTrack: StateFlow<DsfTrackEntity?> = _pendingDownloadTrack.asStateFlow()
 
     private val _syncedPlaylistTracksCache = MutableStateFlow<Map<String, List<DsfTrackEntity>>>(emptyMap())
+    private val _neteaseCloudTracks = MutableStateFlow<List<DsfTrackEntity>>(emptyList())
     private val _loadingPlaylistId = MutableStateFlow<String?>(null)
     val loadingPlaylistId: StateFlow<String?> = _loadingPlaylistId.asStateFlow()
 
@@ -211,6 +217,7 @@ class PureDsfViewModel(
     private var lyricsFetchJob: Job? = null
     private var homeFetchJob: Job? = null
     private var searchJob: Job? = null
+    private var searchLoadMoreJob: Job? = null
     private var discoverFetchJob: Job? = null
 
     val accountSessions: StateFlow<Map<MusicPlatform, PlatformAccountSession>> =
@@ -261,12 +268,15 @@ class PureDsfViewModel(
         )
 
     val favoritePlaylists: StateFlow<List<FavoritePlaylistCard>> = combine(
-        allPlatformFavorites,
-        libraryRepository.allTracks,
-        customPlaylists,
-        platformSyncedPlaylists,
-        _syncedPlaylistTracksCache,
-    ) { platformFavs, localTracks, customPls, syncedPlatformPls, cachedMap ->
+        combine(allPlatformFavorites, libraryRepository.allTracks) { favs, locals -> favs to locals },
+        combine(customPlaylists, platformSyncedPlaylists, _syncedPlaylistTracksCache) { custom, synced, cache ->
+            Triple(custom, synced, cache)
+        },
+        combine(_neteaseCloudTracks, accountSessions) { cloudTracks, sessions ->
+            val neteaseReady = sessions[MusicPlatform.NETEASE]?.let { it.isLoggedIn && !it.isSessionExpired } == true
+            cloudTracks to neteaseReady
+        },
+    ) { (platformFavs, localTracks), (customPls, syncedPlatformPls, cachedMap), (cloudTracks, neteaseReady) ->
         val platformTrackMap = platformFavs.associate { fav ->
             fav.idKey to fav.toOnlineTrackItem().toPlayableTrackEntity().copy(isFavorite = true)
         }
@@ -274,9 +284,10 @@ class PureDsfViewModel(
         val localFavTracks = localTracks.filter { it.isFavorite }
         val allFavTracks = (platformTrackMap.values.toList() + localFavTracks)
             .distinctBy { it.uriString }
+        val resolvedCloudTracks = cachedMap[NETEASE_CLOUD_CARD_ID] ?: cloudTracks
 
         buildList {
-            // 1. 本地音乐 (Placed FIRST above 我喜欢的音乐)
+            // 1. 本地音乐 (Placed FIRST above 云盘音乐 / 我喜欢的音乐)
             add(
                 FavoritePlaylistCard(
                     id = LOCAL_MUSIC_CARD_ID,
@@ -289,7 +300,27 @@ class PureDsfViewModel(
                 ),
             )
 
-            // 2. 我喜欢的音乐 (本地红心 + 各平台自动同步的喜欢歌曲)
+            // 2. 网易云音乐网盘（云盘音乐，位于本地音乐下一排）
+            add(
+                FavoritePlaylistCard(
+                    id = NETEASE_CLOUD_CARD_ID,
+                    title = "云盘音乐",
+                    subtitle = if (resolvedCloudTracks.isEmpty() && !neteaseReady) {
+                        "未登录网易云"
+                    } else {
+                        "${resolvedCloudTracks.size} 首"
+                    },
+                    coverUrl = resolvedCloudTracks.firstNotNullOfOrNull { it.artworkPath },
+                    trackCount = resolvedCloudTracks.size,
+                    isCustom = false,
+                    customPlaylistId = NETEASE_CLOUD_CARD_ID,
+                    platform = MusicPlatform.NETEASE,
+                    isPlatformSynced = true,
+                    tracks = resolvedCloudTracks,
+                ),
+            )
+
+            // 3. 我喜欢的音乐 (本地红心 + 各平台自动同步的喜欢歌曲)
             add(
                 FavoritePlaylistCard(
                     id = LIKED_MUSIC_CARD_ID,
@@ -302,7 +333,7 @@ class PureDsfViewModel(
                 ),
             )
 
-            // 3. 应用内自建歌单
+            // 4. 应用内自建歌单
             customPls.forEach { custom ->
                 val resolvedTracks = custom.trackKeys.mapNotNull { key ->
                     platformTrackMap[key] ?: localTrackMap[key]
@@ -321,7 +352,7 @@ class PureDsfViewModel(
                 )
             }
 
-            // 4. 来自已登录音乐平台的自定义歌单
+            // 5. 来自已登录音乐平台的自定义歌单
             syncedPlatformPls.forEach { pl ->
                 val cardId = "synced_${pl.platform.name}_${pl.id}"
                 val cachedTracks = cachedMap[cardId] ?: pl.tracks.map { it.toPlayableTrackEntity() }
@@ -1139,7 +1170,7 @@ class PureDsfViewModel(
         }
         val seed = homeRefreshSeed
         homeFetchJob?.cancel()
-        homeFetchJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             val enabled = enabledOverride ?: dspPreferences.enabledPlatforms.first()
             val effectivePlatform = platform?.takeIf { it in enabled }
             _homeFeedState.update {
@@ -1149,13 +1180,40 @@ class PureDsfViewModel(
                     errorMessage = null,
                 )
             }
-            val feed = streamingRepository.fetchHomeFeed(
-                preferredPlatform = effectivePlatform,
-                refreshSeed = seed,
-                enabledPlatforms = enabled,
-            )
-            _homeFeedState.value = feed
+            try {
+                val feed = withTimeoutOrNull(18_000L) {
+                    streamingRepository.fetchHomeFeed(
+                        preferredPlatform = effectivePlatform,
+                        refreshSeed = seed,
+                        enabledPlatforms = enabled,
+                    )
+                }
+                if (feed != null) {
+                    _homeFeedState.value = feed
+                } else {
+                    _homeFeedState.update {
+                        it.copy(
+                            isLoading = false,
+                            errorMessage = it.errorMessage ?: "加载超时，请稍后下拉重试",
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                _homeFeedState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = it.errorMessage ?: "网络异常，请稍后下拉重试",
+                    )
+                }
+            } finally {
+                if (homeFetchJob === coroutineContext[Job]) {
+                    _homeFeedState.update { cur -> if (cur.isLoading) cur.copy(isLoading = false) else cur }
+                }
+            }
         }
+        homeFetchJob = job
     }
 
     fun selectLoginPlatform(
@@ -1212,6 +1270,9 @@ class PureDsfViewModel(
                 val s = sessions[platform]
                 if (s != null && s.isLoggedIn && !s.isSessionExpired) {
                     runCatching { streamingRepository.syncPlatformFavoritesAndLikes(platform) }
+                    if (platform == MusicPlatform.NETEASE) {
+                        loadNeteaseCloudTracks(notifyIfLoggedOut = false)
+                    }
                 }
             }
         }
@@ -1221,42 +1282,61 @@ class PureDsfViewModel(
         if (_isRefreshingMine.value) return
         viewModelScope.launch {
             _isRefreshingMine.value = true
-            runCatching {
-                val expired = streamingRepository.validateAllLoggedInSessions()
-                val sessions = streamingRepository.accountSessions.first()
-                var totalSynced = 0
-                var totalLikes = 0
-                MusicPlatform.entries.forEach { platform ->
-                    val s = sessions[platform]
-                    if (s != null && s.isLoggedIn && platform !in expired) {
-                        streamingRepository.syncPlatformFavoritesAndLikes(platform)
-                            .onSuccess { (plCount, likeCount) ->
-                                totalSynced += plCount
-                                totalLikes += likeCount
+            try {
+                val finished = withTimeoutOrNull(20_000L) {
+                    val expired = streamingRepository.validateAllLoggedInSessions()
+                    val sessions = streamingRepository.accountSessions.first()
+                    var totalSynced = 0
+                    var totalLikes = 0
+                    var neteaseActive = false
+                    MusicPlatform.entries.forEach { platform ->
+                        val s = sessions[platform]
+                        if (s != null && s.isLoggedIn && platform !in expired) {
+                            if (platform == MusicPlatform.NETEASE) {
+                                neteaseActive = true
                             }
+                            runCatching { streamingRepository.syncPlatformFavoritesAndLikes(platform) }
+                                .getOrNull()
+                                ?.onSuccess { (plCount, likeCount) ->
+                                    totalSynced += plCount
+                                    totalLikes += likeCount
+                                }
+                        }
                     }
-                }
-                _syncedPlaylistTracksCache.value = emptyMap()
-                if (expired.isNotEmpty()) {
-                    _expiredPlatformsPrompt.value = expired
-                } else {
-                    val loggedCount = sessions.values.count { it.isLoggedIn }
-                    controls.update {
-                        it.copy(
-                            statusMessage = if (loggedCount > 0) {
-                                "歌单已更新：同步 $totalSynced 个歌单、$totalLikes 首喜欢音乐。"
-                            } else {
-                                "本地歌单列表已刷新。"
-                            },
-                        )
+                    _syncedPlaylistTracksCache.value = emptyMap()
+                    if (neteaseActive) {
+                        loadNeteaseCloudTracks(notifyIfLoggedOut = false)
+                    } else {
+                        _neteaseCloudTracks.value = emptyList()
                     }
+                    if (expired.isNotEmpty()) {
+                        _expiredPlatformsPrompt.value = expired
+                    } else {
+                        val loggedCount = sessions.values.count { it.isLoggedIn }
+                        controls.update {
+                            it.copy(
+                                statusMessage = if (loggedCount > 0) {
+                                    "歌单已更新：同步 $totalSynced 个歌单、$totalLikes 首喜欢音乐。"
+                                } else {
+                                    "本地歌单列表已刷新。"
+                                },
+                            )
+                        }
+                    }
+                    true
                 }
-            }.onFailure { err ->
+                if (finished == null) {
+                    controls.update { it.copy(statusMessage = "刷新超时，请检查网络后重试。") }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Throwable) {
                 controls.update {
                     it.copy(statusMessage = "刷新歌单失败：${err.message ?: "请检查网络"}")
                 }
+            } finally {
+                _isRefreshingMine.value = false
             }
-            _isRefreshingMine.value = false
         }
     }
 
@@ -1389,6 +1469,9 @@ class PureDsfViewModel(
             if (platform == MusicPlatform.APPLE_MUSIC) {
                 playerEngine.resetAppleMusicWebSession(clearAuthData = true)
                 _forceCleanAppleRelogin.value = false
+            } else if (platform == MusicPlatform.NETEASE) {
+                _neteaseCloudTracks.value = emptyList()
+                _syncedPlaylistTracksCache.update { it - NETEASE_CLOUD_CARD_ID }
             }
             streamingRepository.logoutPlatform(platform)
             controls.update { it.copy(statusMessage = "已退出 ${platform.displayName} 账号。") }
@@ -1508,13 +1591,45 @@ class PureDsfViewModel(
 
     fun selectPlaylistForDetail(playlistId: String) {
         _activePlaylistId.value = playlistId
+        if (playlistId == NETEASE_CLOUD_CARD_ID) {
+            if (_neteaseCloudTracks.value.isEmpty()) {
+                loadNeteaseCloudTracks(notifyIfLoggedOut = true)
+            }
+            return
+        }
         val card = favoritePlaylists.value.firstOrNull { it.id == playlistId }
         if (card != null && card.isPlatformSynced && card.tracks.isEmpty()) {
             loadSyncedPlaylistTracks(card)
         }
     }
 
+    fun loadNeteaseCloudTracks(notifyIfLoggedOut: Boolean = false) {
+        viewModelScope.launch {
+            val session = streamingRepository.accountSessions.first()[MusicPlatform.NETEASE]
+            if (session == null || !session.isLoggedIn || session.isSessionExpired) {
+                _neteaseCloudTracks.value = emptyList()
+                if (notifyIfLoggedOut) {
+                    controls.update { it.copy(statusMessage = "请先登录网易云音乐后查看云盘音乐。") }
+                }
+                return@launch
+            }
+            _loadingPlaylistId.value = NETEASE_CLOUD_CARD_ID
+            val loaded = runCatching {
+                streamingRepository.fetchNeteaseCloudTracks()
+            }.getOrDefault(emptyList()).map { it.toPlayableTrackEntity() }
+            _neteaseCloudTracks.value = loaded
+            _syncedPlaylistTracksCache.update { it + (NETEASE_CLOUD_CARD_ID to loaded) }
+            if (_loadingPlaylistId.value == NETEASE_CLOUD_CARD_ID) {
+                _loadingPlaylistId.value = null
+            }
+        }
+    }
+
     fun loadSyncedPlaylistTracks(card: FavoritePlaylistCard) {
+        if (card.id == NETEASE_CLOUD_CARD_ID) {
+            loadNeteaseCloudTracks(notifyIfLoggedOut = true)
+            return
+        }
         val platform = card.platform ?: return
         val remoteId = card.customPlaylistId ?: return
         viewModelScope.launch {
@@ -1648,19 +1763,33 @@ class PureDsfViewModel(
     }
 
     fun updateSearchQueryOnline(query: String) {
+        if (query.isBlank()) {
+            searchJob?.cancel()
+            searchLoadMoreJob?.cancel()
+        }
         _onlineSearchState.update {
             it.copy(
                 query = query,
                 hasSearched = if (query.isBlank()) false else it.hasSearched,
                 onlineResults = if (query.isBlank()) emptyList() else it.onlineResults,
+                isSearching = if (query.isBlank()) false else it.isSearching,
+                currentPage = if (query.isBlank()) 1 else it.currentPage,
+                isLoadingMore = if (query.isBlank()) false else it.isLoadingMore,
+                hasMoreResults = if (query.isBlank()) true else it.hasMoreResults,
             )
         }
     }
 
     fun selectSearchPlatform(platform: MusicPlatform) {
         if (platform !in enabledPlatforms.value) return
+        searchLoadMoreJob?.cancel()
         _onlineSearchState.update {
-            it.copy(selectedPlatform = platform)
+            it.copy(
+                selectedPlatform = platform,
+                currentPage = 1,
+                isLoadingMore = false,
+                hasMoreResults = true,
+            )
         }
         val currentQuery = _onlineSearchState.value.query.trim()
         if (currentQuery.isNotBlank()) {
@@ -1676,7 +1805,8 @@ class PureDsfViewModel(
         val updatedRecent = (listOf(trimmed) + currentState.recentQueries.filterNot { it == trimmed }).take(10)
 
         searchJob?.cancel()
-        searchJob = viewModelScope.launch {
+        searchLoadMoreJob?.cancel()
+        val job = viewModelScope.launch {
             val enabled = dspPreferences.enabledPlatforms.first()
             val targetPlatform = if (currentState.selectedPlatform in enabled) {
                 currentState.selectedPlatform
@@ -1690,14 +1820,88 @@ class PureDsfViewModel(
                     recentQueries = updatedRecent,
                     isSearching = true,
                     hasSearched = true,
+                    currentPage = 1,
+                    isLoadingMore = false,
+                    hasMoreResults = true,
                 )
             }
-            val online = streamingRepository.search(trimmed, targetPlatform, enabled)
-            _onlineSearchState.update {
-                it.copy(
-                    onlineResults = online,
-                    isSearching = false,
-                    hasSearched = true,
+            try {
+                val online = withTimeoutOrNull(15_000L) {
+                    streamingRepository.search(
+                        query = trimmed,
+                        platform = targetPlatform,
+                        enabledPlatforms = enabled,
+                        page = 1,
+                        pageSize = SEARCH_PAGE_SIZE,
+                    )
+                } ?: emptyList()
+                _onlineSearchState.update {
+                    it.copy(
+                        onlineResults = online,
+                        isSearching = false,
+                        hasSearched = true,
+                        currentPage = 1,
+                        isLoadingMore = false,
+                        hasMoreResults = online.isNotEmpty(),
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                _onlineSearchState.update {
+                    it.copy(
+                        isSearching = false,
+                        hasSearched = true,
+                        isLoadingMore = false,
+                        hasMoreResults = false,
+                    )
+                }
+            } finally {
+                if (searchJob === coroutineContext[Job]) {
+                    _onlineSearchState.update { cur -> if (cur.isSearching) cur.copy(isSearching = false) else cur }
+                }
+            }
+        }
+        searchJob = job
+    }
+
+    fun loadMoreSearchResults() {
+        val state = _onlineSearchState.value
+        val trimmed = state.query.trim()
+        if (
+            trimmed.isBlank() ||
+            !state.hasSearched ||
+            state.isSearching ||
+            state.isLoadingMore ||
+            !state.hasMoreResults
+        ) {
+            return
+        }
+        val nextPage = state.currentPage + 1
+        val targetPlatform = state.selectedPlatform
+
+        searchLoadMoreJob?.cancel()
+        searchLoadMoreJob = viewModelScope.launch {
+            _onlineSearchState.update { it.copy(isLoadingMore = true) }
+            val enabled = dspPreferences.enabledPlatforms.first()
+            val nextBatch = streamingRepository.search(
+                query = trimmed,
+                platform = targetPlatform,
+                enabledPlatforms = enabled,
+                page = nextPage,
+                pageSize = SEARCH_PAGE_SIZE,
+            )
+            _onlineSearchState.update { current ->
+                if (current.query.trim() != trimmed || current.selectedPlatform != targetPlatform) {
+                    return@update current
+                }
+                val existingKeys = current.onlineResults.mapTo(HashSet()) { "${it.platform.name}:${it.id}" }
+                val newlyAdded = nextBatch.filter { existingKeys.add("${it.platform.name}:${it.id}") }
+                current.copy(
+                    onlineResults = current.onlineResults + newlyAdded,
+                    currentPage = nextPage,
+                    isLoadingMore = false,
+                    hasMoreResults = newlyAdded.isNotEmpty(),
                 )
             }
         }
@@ -1709,11 +1913,39 @@ class PureDsfViewModel(
 
     fun refreshSearchDiscoverBoards(enabledOverride: Set<MusicPlatform>? = null) {
         discoverFetchJob?.cancel()
-        discoverFetchJob = viewModelScope.launch {
+        val job = viewModelScope.launch {
             val enabled = enabledOverride ?: dspPreferences.enabledPlatforms.first()
             _searchDiscoverState.update { it.copy(isLoading = true, errorMessage = null) }
-            _searchDiscoverState.value = streamingRepository.fetchSearchDiscoverBoards(enabled)
+            try {
+                val boards = withTimeoutOrNull(18_000L) {
+                    streamingRepository.fetchSearchDiscoverBoards(enabled)
+                }
+                if (boards != null) {
+                    _searchDiscoverState.value = boards
+                } else {
+                    _searchDiscoverState.update {
+                        it.copy(
+                            isLoading = false,
+                            errorMessage = it.errorMessage ?: "榜单加载超时，请下拉重试",
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                _searchDiscoverState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = it.errorMessage ?: "榜单加载异常，请下拉重试",
+                    )
+                }
+            } finally {
+                if (discoverFetchJob === coroutineContext[Job]) {
+                    _searchDiscoverState.update { cur -> if (cur.isLoading) cur.copy(isLoading = false) else cur }
+                }
+            }
         }
+        discoverFetchJob = job
     }
 
     fun openRadarPlaylist(card: HomePlaylistCard) {
@@ -1778,7 +2010,15 @@ class PureDsfViewModel(
                     streamingRepository.fetchQuickPlaylistTracks(playlist)
                 }.getOrDefault(emptyList())
                 _activeOnlinePlaylist.update { cur ->
-                    if (cur?.id == playlist.id) cur.copy(tracks = loaded, isLoading = false) else cur
+                    if (cur?.id == playlist.id) {
+                        cur.copy(
+                            coverUrl = cur.coverUrl ?: loaded.firstNotNullOfOrNull { it.coverUrl },
+                            tracks = loaded,
+                            isLoading = false,
+                        )
+                    } else {
+                        cur
+                    }
                 }
             }
         }
@@ -1798,7 +2038,9 @@ class PureDsfViewModel(
 
     companion object {
         const val LOCAL_MUSIC_CARD_ID = "local_music_all"
+        const val NETEASE_CLOUD_CARD_ID = StreamingPlatformRepository.NETEASE_CLOUD_PLAYLIST_ID
         const val LIKED_MUSIC_CARD_ID = "fav_all_liked"
+        private const val SEARCH_PAGE_SIZE = 30
 
         fun factory(container: AppContainer): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {

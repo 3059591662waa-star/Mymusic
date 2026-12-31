@@ -668,64 +668,65 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                 startDestination = ROUTE_HOME,
                                 modifier = Modifier.weight(1f),
                                 enterTransition = {
-                                    val emphasized = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                    val decel = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeIn(tween(200, easing = emphasized)) +
-                                                scaleIn(tween(220, easing = emphasized), initialScale = 0.985f)
+                                            fadeIn(tween(220, easing = decel)) +
+                                                scaleIn(tween(240, easing = decel), initialScale = 0.98f)
                                         to == ROUTE_NOW_PLAYING ->
-                                            slideInVertically(tween(300, easing = emphasized)) { it / 3 } +
-                                                fadeIn(tween(240, easing = emphasized))
+                                            slideInVertically(tween(340, easing = decel)) { it / 2 } +
+                                                fadeIn(tween(260, easing = decel))
                                         else ->
-                                            slideInHorizontally(tween(260, easing = emphasized)) { it / 4 } +
-                                                fadeIn(tween(220, easing = emphasized))
+                                            slideInHorizontally(tween(280, easing = decel)) { it / 5 } +
+                                                fadeIn(tween(220, easing = decel))
                                     }
                                 },
                                 exitTransition = {
-                                    val emphasized = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                    val decel = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeOut(tween(150, easing = emphasized))
+                                            fadeOut(tween(150, easing = decel)) +
+                                                scaleOut(tween(180, easing = decel), targetScale = 0.99f)
                                         to == ROUTE_NOW_PLAYING ->
-                                            fadeOut(tween(220, easing = emphasized)) +
-                                                scaleOut(tween(240, easing = emphasized), targetScale = 0.96f)
+                                            fadeOut(tween(240, easing = decel)) +
+                                                scaleOut(tween(280, easing = decel), targetScale = 0.95f)
                                         else ->
-                                            slideOutHorizontally(tween(220, easing = emphasized)) { -it / 6 } +
-                                                fadeOut(tween(180, easing = emphasized))
+                                            slideOutHorizontally(tween(240, easing = decel)) { -it / 8 } +
+                                                fadeOut(tween(180, easing = decel))
                                     }
                                 },
                                 popEnterTransition = {
-                                    val emphasized = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                    val decel = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeIn(tween(180, easing = emphasized))
+                                            fadeIn(tween(200, easing = decel))
                                         from == ROUTE_NOW_PLAYING ->
-                                            fadeIn(tween(240, easing = emphasized)) +
-                                                scaleIn(tween(260, easing = emphasized), initialScale = 0.96f)
+                                            fadeIn(tween(260, easing = decel)) +
+                                                scaleIn(tween(300, easing = decel), initialScale = 0.95f)
                                         else ->
-                                            slideInHorizontally(tween(240, easing = emphasized)) { -it / 6 } +
-                                                fadeIn(tween(200, easing = emphasized))
+                                            slideInHorizontally(tween(260, easing = decel)) { -it / 8 } +
+                                                fadeIn(tween(220, easing = decel))
                                     }
                                 },
                                 popExitTransition = {
-                                    val emphasized = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+                                    val decel = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
                                     val from = initialState.destination.route
                                     val to = targetState.destination.route
                                     when {
                                         from in TOP_LEVEL_ROUTES && to in TOP_LEVEL_ROUTES ->
-                                            fadeOut(tween(150, easing = emphasized))
+                                            fadeOut(tween(150, easing = decel))
                                         from == ROUTE_NOW_PLAYING ->
-                                            slideOutVertically(tween(260, easing = emphasized)) { it / 3 } +
-                                                fadeOut(tween(220, easing = emphasized))
+                                            slideOutVertically(tween(300, easing = decel)) { it / 2 } +
+                                                fadeOut(tween(240, easing = decel))
                                         else ->
-                                            slideOutHorizontally(tween(240, easing = emphasized)) { it / 4 } +
-                                                fadeOut(tween(200, easing = emphasized))
+                                            slideOutHorizontally(tween(260, easing = decel)) { it / 5 } +
+                                                fadeOut(tween(200, easing = decel))
                                     }
                                 },
                             ) {
@@ -801,6 +802,7 @@ fun PureDsfApp(viewModel: PureDsfViewModel) {
                                         onAddOnlineToQueue = viewModel::addOnlineTrackToQueue,
                                         onToggleOnlineBookmark = viewModel::bookmarkOnlineTrack,
                                         onDownloadOnlineTrack = viewModel::downloadOnlineTrack,
+                                        onLoadMore = viewModel::loadMoreSearchResults,
                                     )
                                 }
 

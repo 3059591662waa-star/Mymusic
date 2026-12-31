@@ -13,7 +13,7 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.applet.hbkfhd"
+    applicationId = "com.musicplayer.anan"
     minSdk = 24
     targetSdk = 36
     versionCode = 1
@@ -81,6 +81,9 @@ android {
         "META-INF/proguard/**",
         "META-INF/native-image/**",
         "META-INF/com.android.tools/**",
+        "META-INF/INDEX.LIST",
+        "META-INF/*.properties",
+        "META-INF/*.txt",
         "DebugProbesKt.bin",
         "kotlin-tooling-metadata.json",
         "**/*.proto",

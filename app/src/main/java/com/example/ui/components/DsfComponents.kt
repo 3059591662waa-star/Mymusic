@@ -1,9 +1,15 @@
 package com.example.ui.components
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -11,6 +17,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -40,14 +47,21 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -56,6 +70,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.R
 import com.example.data.DsfTrackEntity
 import com.example.dsf.OutputBitFormat
@@ -66,6 +81,7 @@ import com.example.ui.theme.MonoTimeStyle
 import com.example.ui.theme.SignalTeal
 import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 fun formatDurationMs(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
@@ -112,9 +128,16 @@ fun DsfArtwork(
         val isRemoteUrl = !artworkPath.isNullOrBlank() &&
             (artworkPath.startsWith("http://", ignoreCase = true) || artworkPath.startsWith("https://", ignoreCase = true))
         val file = if (!isRemoteUrl) artworkPath?.let { File(it) }?.takeIf { it.exists() } else null
+        val context = LocalContext.current
         if (isRemoteUrl) {
+            val imageModel = remember(context, artworkPath) {
+                ImageRequest.Builder(context)
+                    .data(artworkPath)
+                    .crossfade(220)
+                    .build()
+            }
             AsyncImage(
-                model = artworkPath,
+                model = imageModel,
                 contentDescription = stringResource(R.string.cd_album_art),
                 placeholder = painterResource(id = R.drawable.img_sacd_default_cover),
                 error = painterResource(id = R.drawable.img_sacd_default_cover),
@@ -122,8 +145,14 @@ fun DsfArtwork(
                 contentScale = ContentScale.Crop,
             )
         } else if (file != null) {
+            val imageModel = remember(context, file.path) {
+                ImageRequest.Builder(context)
+                    .data(file)
+                    .crossfade(200)
+                    .build()
+            }
             AsyncImage(
-                model = file,
+                model = imageModel,
                 contentDescription = stringResource(R.string.cd_album_art),
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
@@ -228,32 +257,43 @@ fun MiniPlayerBar(
                     highlightBorder = false,
                 )
                 Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = track?.title ?: "未在播放",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (track != null) {
-                            DsdRateBadge(
-                                label = track.dsdRateLabel,
-                                isSignalActive = false,
-                            )
-                        }
+                AnimatedContent(
+                    targetState = track,
+                    transitionSpec = {
+                        (fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 4 }) togetherWith
+                            (fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it / 4 })
+                    },
+                    contentKey = { it?.uriString ?: "empty" },
+                    label = "mini_player_track_info",
+                    modifier = Modifier.weight(1f),
+                ) { displayTrack ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
-                            text = track?.artist ?: "点击选择歌曲播放",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = displayTrack?.title ?: "未在播放",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (displayTrack != null) {
+                                DsdRateBadge(
+                                    label = displayTrack.dsdRateLabel,
+                                    isSignalActive = false,
+                                )
+                            }
+                            Text(
+                                text = displayTrack?.artist ?: "点击选择歌曲播放",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
                 IconButton(
@@ -461,3 +501,66 @@ private fun TelemetryRow(label: String, value: String) {
         )
     }
 }
+
+/**
+ * 统一的下拉刷新容器：
+ * 1. 仅在用户主动下拉手势触发时显示顶部刷新圈，避免与按钮搜索或首次加载的页面内加载圈重复出现；
+ * 2. 内置完成状态监听与兜底超时自动收起，防止网络异常/取消协程导致刷新圈卡死。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SafePullToRefreshBox(
+    isLoading: Boolean,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+    maxRefreshDurationMs: Long = 15_000L,
+    content: @Composable BoxScope.(isPullRefreshing: Boolean) -> Unit,
+) {
+    val pullState = rememberPullToRefreshState()
+    var isUserPulling by remember { mutableStateOf(false) }
+    var sawLoadingStart by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isUserPulling, isLoading) {
+        if (!isUserPulling) {
+            sawLoadingStart = false
+            return@LaunchedEffect
+        }
+        if (isLoading) {
+            sawLoadingStart = true
+        } else if (sawLoadingStart) {
+            isUserPulling = false
+            sawLoadingStart = false
+            runCatching { pullState.animateToHidden() }
+        } else {
+            delay(220L)
+            if (isUserPulling && !isLoading) {
+                isUserPulling = false
+                runCatching { pullState.animateToHidden() }
+            }
+        }
+    }
+
+    LaunchedEffect(isUserPulling) {
+        if (isUserPulling) {
+            delay(maxRefreshDurationMs)
+            if (isUserPulling) {
+                isUserPulling = false
+                sawLoadingStart = false
+                runCatching { pullState.animateToHidden() }
+            }
+        }
+    }
+
+    PullToRefreshBox(
+        isRefreshing = isUserPulling,
+        onRefresh = {
+            isUserPulling = true
+            sawLoadingStart = isLoading
+            onRefresh()
+        },
+        state = pullState,
+        modifier = modifier,
+        content = { content(isUserPulling) },
+    )
+}
+

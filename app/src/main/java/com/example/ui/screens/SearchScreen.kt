@@ -1,7 +1,12 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -26,6 +31,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -49,9 +55,10 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,8 +85,10 @@ import com.example.ui.OnlineSearchUiState
 import com.example.ui.components.AppIcons
 import com.example.ui.components.DsfArtwork
 import com.example.ui.components.PlatformBrandIcon
+import com.example.ui.components.SafePullToRefreshBox
 import com.example.ui.theme.BlushPink
 import com.example.ui.theme.SignalTeal
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -101,9 +110,37 @@ fun SearchScreen(
     onAddOnlineToQueue: (OnlineTrackItem) -> Unit,
     onToggleOnlineBookmark: (OnlineTrackItem) -> Unit,
     onDownloadOnlineTrack: (OnlineTrackItem) -> Unit,
+    onLoadMore: () -> Unit = {},
 ) {
     val focusManager = LocalFocusManager.current
+    val listState = rememberLazyListState()
     val isSearchActive = searchState.hasSearched && searchState.query.isNotBlank()
+
+    LaunchedEffect(
+        listState,
+        searchState.onlineResults.size,
+        searchState.hasMoreResults,
+        searchState.isSearching,
+        searchState.isLoadingMore,
+        searchState.hasSearched,
+    ) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
+            .distinctUntilChanged()
+            .collect { lastVisible ->
+                val totalCount = listState.layoutInfo.totalItemsCount
+                if (
+                    searchState.hasSearched &&
+                    !searchState.isSearching &&
+                    !searchState.isLoadingMore &&
+                    searchState.hasMoreResults &&
+                    searchState.onlineResults.isNotEmpty() &&
+                    totalCount > 0 &&
+                    lastVisible >= totalCount - 5
+                ) {
+                    onLoadMore()
+                }
+            }
+    }
 
     Column(
         modifier = Modifier
@@ -245,8 +282,8 @@ fun SearchScreen(
             }
         }
 
-        PullToRefreshBox(
-            isRefreshing = if (isSearchActive) searchState.isSearching else discoverState.isLoading,
+        SafePullToRefreshBox(
+            isLoading = if (isSearchActive) searchState.isSearching else discoverState.isLoading,
             onRefresh = {
                 if (isSearchActive) {
                     onExecuteSearch(searchState.query)
@@ -255,14 +292,19 @@ fun SearchScreen(
                 }
             },
             modifier = Modifier.weight(1f),
-        ) {
+        ) { isPullRefreshing ->
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.Top,
             ) {
-                if (searchState.isSearching) {
-                    item {
+                item(key = "search_inline_loading") {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = searchState.isSearching && !isPullRefreshing,
+                        enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+                        exit = fadeOut(tween(140)) + shrinkVertically(tween(180)),
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -353,7 +395,7 @@ fun SearchScreen(
                         visibleLanguageGenres.isNotEmpty() ||
                         visiblePlatformCharts.isNotEmpty()
 
-                    if (discoverState.isLoading && !hasVisibleDiscoverContent) {
+                    if (discoverState.isLoading && !hasVisibleDiscoverContent && !isPullRefreshing) {
                         item {
                             Row(
                                 modifier = Modifier
@@ -375,7 +417,7 @@ fun SearchScreen(
                                 )
                             }
                         }
-                    } else if (!hasVisibleDiscoverContent) {
+                    } else if (!hasVisibleDiscoverContent && !discoverState.isLoading) {
                         item {
                             Surface(
                                 modifier = Modifier
@@ -522,14 +564,6 @@ fun SearchScreen(
 
                 // 在线平台结果
                 if (searchState.onlineResults.isNotEmpty()) {
-                    item {
-                        Text(
-                            text = "${searchState.selectedPlatform.displayName} 结果 (${searchState.onlineResults.size})",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(bottom = 8.dp),
-                        )
-                    }
                     itemsIndexed(
                         searchState.onlineResults,
                         key = { idx, it -> "online_${it.platform.name}_${it.id}_$idx" },
@@ -643,6 +677,59 @@ fun SearchScreen(
                             }
                         }
                     }
+                    item(key = "search_load_more_footer") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            when {
+                                searchState.isLoadingMore -> {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            color = BlushPink,
+                                            strokeWidth = 2.dp,
+                                        )
+                                        Text(
+                                            text = "正在加载更多...",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                searchState.hasMoreResults -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable(onClick = onLoadMore)
+                                            .padding(horizontal = 20.dp, vertical = 10.dp)
+                                            .testTag("search_load_more_button"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = "加载更多",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = BlushPink,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    Text(
+                                        text = "已加载全部 ${searchState.onlineResults.size} 首结果",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 } else if (searchState.hasSearched && !searchState.isSearching && searchState.onlineResults.isEmpty()) {
                     item {
                         Box(
@@ -702,9 +789,14 @@ private fun PlatformChartSquareGridRow(
             val cleanTitle = board.title
                 .removePrefix("${board.platform.displayName} · ")
                 .removePrefix("${board.platform.shortName} · ")
+            val badgeLabel = when {
+                board.tracks.isNotEmpty() -> "${board.tracks.size}首"
+                board.trackCount > 0 -> "${board.trackCount}首"
+                else -> "精选"
+            }
             ChartSquareGridTile(
                 title = cleanTitle,
-                badge = "${board.tracks.size}首",
+                badge = badgeLabel,
                 coverUrl = board.coverUrl ?: board.tracks.firstNotNullOfOrNull { it.coverUrl },
                 testTag = "platform_chart_${board.id}",
                 onClick = { onSelectBoard(board) },

@@ -34,7 +34,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -55,6 +54,7 @@ import com.example.ui.PureDsfViewModel
 import com.example.ui.components.AppIcons
 import com.example.ui.components.DsfArtwork
 import com.example.ui.components.PlatformBrandIcon
+import com.example.ui.components.SafePullToRefreshBox
 import com.example.ui.theme.BlushPink
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -79,14 +79,14 @@ fun MineScreen(
         loggedInSessions.firstOrNull { !it.avatarUrl.isNullOrBlank() } ?: loggedInSessions.firstOrNull()
     }
 
-    PullToRefreshBox(
-        isRefreshing = isRefreshing,
+    SafePullToRefreshBox(
+        isLoading = isRefreshing,
         onRefresh = onRefreshPlaylists,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding(),
-    ) {
+    ) { _ ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -250,7 +250,7 @@ fun MineScreen(
             }
         }
 
-        // 收藏的歌单列表（首项为「本地音乐」，其后为「我喜欢的音乐」、自建歌单与平台同步歌单）
+        // 收藏的歌单列表（依次为「本地音乐」、「云盘音乐」、「我喜欢的音乐」、自建歌单与平台同步歌单）
         itemsIndexed(favoritePlaylists, key = { _, it -> it.id }) { index, playlist ->
             val isLocalCard = playlist.id == PureDsfViewModel.LOCAL_MUSIC_CARD_ID
             Column(modifier = Modifier.animateItem()) {
@@ -291,6 +291,7 @@ private fun FavoritePlaylistRowCard(
     onDelete: (() -> Unit)?,
 ) {
     val isLocalCard = playlist.id == PureDsfViewModel.LOCAL_MUSIC_CARD_ID
+    val isCloudCard = playlist.id == PureDsfViewModel.NETEASE_CLOUD_CARD_ID
     val isLikedCard = playlist.id == PureDsfViewModel.LIKED_MUSIC_CARD_ID
 
     Row(
@@ -315,6 +316,14 @@ private fun FavoritePlaylistRowCard(
                             artworkPath = playlist.coverUrl,
                             modifier = Modifier.fillMaxSize(),
                             cornerRadius = 0.dp,
+                        )
+                    }
+                    isCloudCard -> {
+                        Icon(
+                            imageVector = AppIcons.CloudQueue,
+                            contentDescription = null,
+                            tint = BlushPink,
+                            modifier = Modifier.size(26.dp),
                         )
                     }
                     playlist.platform != null -> {
@@ -360,14 +369,17 @@ private fun FavoritePlaylistRowCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (playlist.isPlatformSynced && playlist.platform != null) {
+                    if (playlist.isPlatformSynced && playlist.platform != null && !isCloudCard) {
                         PlatformBrandIcon(platform = playlist.platform, size = 16.dp)
                     }
                 }
-                val subText = if (playlist.isPlatformSynced && playlist.platform != null) {
-                    "${playlist.trackCount} 首 · ${playlist.platform.shortName}"
-                } else {
-                    "${playlist.trackCount} 首"
+                val subText = when {
+                    isCloudCard && playlist.trackCount == 0 && playlist.subtitle.isNotBlank() ->
+                        playlist.subtitle.removeSuffix(" · 点击同步")
+                    isCloudCard -> "${playlist.trackCount} 首"
+                    playlist.isPlatformSynced && playlist.platform != null ->
+                        "${playlist.trackCount} 首 · ${playlist.platform.shortName}"
+                    else -> "${playlist.trackCount} 首"
                 }
                 Text(
                     text = subText,

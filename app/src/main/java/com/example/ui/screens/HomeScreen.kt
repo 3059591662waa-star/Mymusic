@@ -33,7 +33,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -56,6 +55,7 @@ import com.example.data.HomePlaylistCard
 import com.example.data.OnlineTrackItem
 import com.example.ui.components.AppIcons
 import com.example.ui.components.DsfArtwork
+import com.example.ui.components.SafePullToRefreshBox
 import com.example.ui.theme.BlushPink
 import com.example.ui.theme.SignalTeal
 
@@ -74,14 +74,14 @@ fun HomeScreen(
     onPlayRoaming: () -> Unit,
     onPlayHeartbeat: () -> Unit,
 ) {
-    PullToRefreshBox(
-        isRefreshing = homeFeedState.isLoading,
+    SafePullToRefreshBox(
+        isLoading = homeFeedState.isLoading,
         onRefresh = onRefreshFeed,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding(),
-    ) {
+    ) { isPullRefreshing ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -152,7 +152,7 @@ fun HomeScreen(
             }
         }
 
-        if (homeFeedState.isLoading && homeFeedState.radarPlaylists.isEmpty()) {
+        if (homeFeedState.isLoading && homeFeedState.radarPlaylists.isEmpty() && !isPullRefreshing) {
             item {
                 Row(
                     modifier = Modifier

@@ -484,4 +484,108 @@ class VipDetectionAndSwitchTest {
         assertFalse("Playback must pause immediately on ACTION_AUDIO_BECOMING_NOISY", engine.state.value.isPlaying)
         assertTrue("Internal pause flag must be set immediately", pausedFlag.get())
     }
+
+    @Test
+    fun `qq music parser rejects non vip expired and gray icon false positives`() {
+        val nowSec = 1_800_000_000L
+
+        // Historical level / vip_name with explicit inactive flags must NOT show as VIP
+        val nonVipHistorical = JSONObject(
+            """
+            {
+              "vip": {
+                "code": 0,
+                "data": {
+                  "is_vip": 0,
+                  "greenvip": 0,
+                  "green_level": 3,
+                  "level": 7,
+                  "vip_name": "绿钻豪华版"
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        val (nonVipInfo, _) = StreamingPlatformRepository.parseQqVipInfo(nonVipHistorical, null, null, nowSec)
+        assertFalse("Non-VIP user with historical green_level and vip_name must not be VIP", nonVipInfo.isVip)
+
+        // Active flag with expired end timestamp must NOT show as VIP
+        val expiredVip = JSONObject(
+            """
+            {
+              "vip": {
+                "code": 0,
+                "data": {
+                  "is_vip": 1,
+                  "greenvip": 1,
+                  "vip_level": 5,
+                  "end_time": ${nowSec - 3600L}
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        val (expiredInfo, _) = StreamingPlatformRepository.parseQqVipInfo(expiredVip, null, null, nowSec)
+        assertFalse("Expired QQ VIP must not be marked active", expiredInfo.isVip)
+
+        // Free user with only account level must NOT show as VIP
+        val freeAccount = JSONObject(
+            """
+            {
+              "user": {
+                "code": 0,
+                "data": {
+                  "level": 5,
+                  "nickname": "普通听众"
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        val (freeInfo, freeNick) = StreamingPlatformRepository.parseQqVipInfo(freeAccount, null, null, nowSec)
+        assertFalse("Free user with only account level must not be VIP", freeInfo.isVip)
+        assertEquals("普通听众", freeNick)
+
+        // Gray/unlit lvinfo icon URL must NOT show as VIP
+        val grayIconHomepage = JSONObject(
+            """
+            {
+              "data": {
+                "creator": {
+                  "nick": "未开通用户",
+                  "lvinfo": [
+                    { "iconurl": "https://y.qq.com/mediastyle/y/img/svip_gray_v5.png" }
+                  ]
+                }
+              }
+            }
+            """.trimIndent(),
+        )
+        val (grayIconInfo, _) = StreamingPlatformRepository.parseQqVipInfo(null, null, grayIconHomepage, nowSec)
+        assertFalse("Gray/unlit lvinfo icon must not be treated as active VIP", grayIconInfo.isVip)
+
+        // Non-zero sub-response code must be ignored
+        val errorSub = JSONObject(
+            """
+            {
+              "vip": {
+                "code": 1000,
+                "data": { "is_vip": 1, "greenvip": 1, "vip_level": 8 }
+              }
+            }
+            """.trimIndent(),
+        )
+        val (errorInfo, _) = StreamingPlatformRepository.parseQqVipInfo(errorSub, null, null, nowSec)
+        assertFalse("Sub-response with non-zero code must be ignored", errorInfo.isVip)
+    }
+
+    @Test
+    fun `online search ui state defaults support infinite pagination`() {
+        val state = com.example.ui.OnlineSearchUiState()
+        assertEquals(1, state.currentPage)
+        assertFalse(state.isLoadingMore)
+        assertTrue(state.hasMoreResults)
+        assertEquals("netease_cloud_disk", com.example.ui.PureDsfViewModel.NETEASE_CLOUD_CARD_ID)
+    }
 }
+

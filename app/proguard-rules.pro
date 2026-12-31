@@ -21,3 +21,10 @@
 -dontwarn org.openjsse.**
 -dontwarn org.bouncycastle.**
 -dontwarn javax.annotation.**
+
+# Strip verbose/debug log calls in release builds to reduce DEX size
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+}
+
